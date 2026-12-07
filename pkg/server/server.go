@@ -5,11 +5,11 @@ import (
 	"log"
 	"math/rand"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sauerbraten/maitred/v2/pkg/auth"
 	mserver "github.com/sauerbraten/maitred/v2/pkg/client"
-	mprotocol "github.com/sauerbraten/maitred/v2/pkg/protocol"
 
 	"github.com/sauerbraten/waiter/internal/relay"
 	"github.com/sauerbraten/waiter/pkg/bans"
@@ -21,6 +21,7 @@ import (
 	"github.com/sauerbraten/waiter/pkg/protocol"
 	"github.com/sauerbraten/waiter/pkg/protocol/cubecode"
 	"github.com/sauerbraten/waiter/pkg/protocol/disconnectreason"
+	"github.com/sauerbraten/waiter/pkg/protocol/gamemode"
 	"github.com/sauerbraten/waiter/pkg/protocol/mastermode"
 	"github.com/sauerbraten/waiter/pkg/protocol/nmc"
 	"github.com/sauerbraten/waiter/pkg/protocol/playerstate"
@@ -42,6 +43,18 @@ type Server struct {
 	PendingMapChange *time.Timer
 	callbacks        chan<- func()
 	rng              *rand.Rand
+
+	// match lifecycle: the single authoritative state of the current match.
+	// matchMu guards matchPhase/matchEpoch and the pending intermission
+	// target/timer. Every deferred map/pause action is bound to matchEpoch
+	// and becomes a no-op once StartGame starts a newer match.
+	matchMu             sync.Mutex
+	matchPhase          MatchPhase
+	matchEpoch          uint64
+	intermissionNextMap string
+	intermissionMode    gamemode.ID
+	intermissionStarted time.Time
+	intermissionDelay   time.Duration // 0 → defaultIntermissionWait (10s)
 
 	// non-standard stuff
 	Commands        *ServerCommands
@@ -263,27 +276,13 @@ func (s *Server) Unsupervised() {
 	s.ReportStats = true
 }
 
+// Empty resets the server to the configured fallback mode and map when the
+// last client disconnects. Like every other map change it goes through
+// StartGame, which invalidates the previous match's intermission timer and
+// pause/resume countdown before the new match begins.
 func (s *Server) Empty() {
 	s.MapRotation.ClearQueue()
 	s.StartGame(s.StartMode(s.FallbackGameModeID), s.Map)
-}
-
-func (s *Server) Intermission() {
-	s.Clock.Stop()
-
-	nextMap := s.MapRotation.NextMap(s.GameMode, s.GameMode, s.Map)
-
-	s.PendingMapChange = time.AfterFunc(10*time.Second, func() {
-		s.StartGame(s.StartMode(s.GameMode.ID()), nextMap)
-	})
-
-	s.Clients.Broadcast(nmc.ServerMessage, "next up: "+nextMap)
-
-	if s.StatsServer != nil && s.ReportStats && s.NumClients() > 0 {
-		if s.StatsServer.HasExtension(mprotocol.SuccStats) {
-			s.ReportEndgameStats()
-		}
-	}
 }
 
 // Returns the number of connected clients playgin (i.e. joined and not spectating)
@@ -331,40 +330,6 @@ func (s *Server) ReAuthClients(domain string) {
 			c.Send(nmc.RequestAuth, domain)
 		}
 	})
-}
-
-func (s *Server) StartGame(mode game.Mode, mapname string) {
-	if s.Clock != nil {
-		s.Clock.Stop()
-	}
-
-	if s.PendingMapChange != nil {
-		s.PendingMapChange.Stop()
-		s.PendingMapChange = nil
-	}
-
-	if mapname == "" {
-		mapname = s.MapRotation.NextMap(mode, s.GameMode, s.Map)
-	}
-
-	s.Map = mapname
-	s.GameMode = mode
-
-	if teamedMode, ok := s.GameMode.(game.TeamMode); ok {
-		s.ForEachPlayer(teamedMode.Join)
-	}
-
-	if s.CompetitiveMode {
-		s.Clock = game.NewCompetitiveClock(s, s.GameMode)
-	} else {
-		s.Clock = game.NewCasualClock(s, s.GameMode)
-	}
-
-	s.Broadcast(nmc.MapChange, s.Map, s.GameMode.ID(), s.GameMode.NeedsMapInfo())
-	s.Clock.Start()
-	s.MapChange()
-
-	s.Clients.Broadcast(nmc.ServerMessage, s.MessageOfTheDay)
 }
 
 func (s *Server) SetMasterMode(c *Client, mm mastermode.ID) {

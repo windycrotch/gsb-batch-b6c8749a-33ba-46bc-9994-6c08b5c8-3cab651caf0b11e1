@@ -103,13 +103,18 @@ func (cm *ClientManager) Relay(from *Client, typ nmc.ID, args ...any) {
 
 // Sends 'welcome' information to a newly joined client like map, mode, time left, other players, etc.
 func (s *Server) SendWelcome(c *Client) {
+	// The map/mode/time/pause values must come from the single authoritative
+	// current state: while the server is in intermission these describe the
+	// pending next match, not the voided previous game.
+	welcomeMap, welcomeMode, welcomeNeedsMapInfo, welcomeTimeLeft, welcomePaused := s.welcomeState()
+
 	typ, p := nmc.Welcome, []any{
-		nmc.MapChange, s.Map, s.GameMode.ID(), s.GameMode.NeedsMapInfo(), // currently played mode & map
+		nmc.MapChange, welcomeMap, welcomeMode, welcomeNeedsMapInfo, // currently played (or pending) mode & map
 	}
 
-	p = append(p, nmc.TimeLeft, int32(s.Clock.TimeLeft()/time.Second)) // time left in this round
+	p = append(p, nmc.TimeLeft, int32(welcomeTimeLeft/time.Second)) // time left in this round / intermission
 
-	if !s.GameMode.NeedsMapInfo() {
+	if !welcomeNeedsMapInfo {
 		if pkt := s.GameMode.InitPlayer(); len(pkt) > 0 {
 			p = append(p, s.GameMode.InitPlayer()...)
 		}
@@ -121,7 +126,7 @@ func (s *Server) SendWelcome(c *Client) {
 		p = append(p, pupTyp, pup)
 	}
 
-	if s.Clock.Paused() {
+	if welcomePaused {
 		p = append(p, nmc.PauseGame, 1, -1)
 	}
 

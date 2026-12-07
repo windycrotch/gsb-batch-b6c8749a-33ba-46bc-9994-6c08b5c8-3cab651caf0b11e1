@@ -289,12 +289,15 @@ var SetTimeLeft = &ServerCommand{
 		}
 
 		if d == 0 {
-			d = 1 * time.Second // 0 forces intermission without updating the client's game timer
-			s.Broadcast(nmc.ServerMessage, fmt.Sprintf("%s forced intermission", s.Clients.UniqueName(c)))
-		} else {
-			s.Broadcast(nmc.ServerMessage, fmt.Sprintf("%s set the time remaining to %s", s.Clients.UniqueName(c), d))
+			// 0 forces intermission immediately: converge the authoritative
+			// match state (and arm the single epoch-bound map-change timer)
+			// instead of re-arming the old game clock with a one-second delay
+			// that could outlive a manual map change.
+			s.ForceIntermission(c)
+			return
 		}
 
+		s.Broadcast(nmc.ServerMessage, fmt.Sprintf("%s set the time remaining to %s", s.Clients.UniqueName(c), d))
 		s.Clock.SetTimeLeft(d)
 	},
 }
