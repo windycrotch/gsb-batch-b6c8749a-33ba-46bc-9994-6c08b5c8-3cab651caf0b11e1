@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/LadsonDavid/Malveon/pkg/skipdirs"
 )
@@ -44,31 +45,75 @@ func walkFiles(root string, stopOnError bool) ([]fileEntry, error) {
 	return out, err
 }
 
-// parallelOrdered runs work(i) for every i in [0, n) on several goroutines and gives each
-// result to emit in index order, on the calling goroutine. Only a bounded number of results
-// wait at once, so the memory held for files not yet merged stays small. Because emit sees
-// the results in the same order a plain loop would, everything built from them is identical
-// to the sequential run's.
+// parallelOrdered runs work(i) for every i in [0, n) on a bounded pool of worker
+// goroutines and gives each result to emit in index order, on the calling goroutine.
+// Only a bounded number of files are ever in flight, so the memory held for results
+// not yet merged stays small. Because emit sees the results in the same order a plain
+// loop would, everything built from them is identical to the sequential run's,
+// whatever the workers' timing or the machine's core count.
+//
+// A panic inside one file's work is contained: that file yields the zero value
+// (for the extractor's closures, nil — "no findings to merge") and every other
+// file is scanned normally. A panicking file therefore can never leave a half-built
+// node or import, and one bad file can never bring a whole scan down.
 func parallelOrdered[T any](n int, work func(i int) T, emit func(i int, r T)) {
 	workers := runtime.GOMAXPROCS(0)
 	if workers < 2 || n < 2 {
 		for i := 0; i < n; i++ {
-			emit(i, work(i))
+			emit(i, safeWork(work, i))
 		}
 		return
 	}
-	order := make(chan chan T, workers*3)
-	go func() {
-		for i := 0; i < n; i++ {
-			ch := make(chan T, 1)
-			go func(i int) { ch <- work(i) }(i)
-			order <- ch
-		}
-		close(order)
-	}()
-	i := 0
-	for ch := range order {
-		emit(i, <-ch)
-		i++
+	if workers > n {
+		workers = n
 	}
+
+	// A ticket pairs an index with a buffered one-slot result channel. The buffer
+	// is what keeps the pool deadlock-free: a worker always completes its file and
+	// moves on even when the ordered consumer has not reclaimed that ticket yet,
+	// so an in-flight ticket can never block the worker that another ticket is
+	// waiting on. Tickets are created and reclaimed here in index order, which
+	// fixes the emit sequence before any work runs; the jobs channel and its buffer
+	// bound how many files are worked on at once.
+	type ticket struct {
+		i  int
+		ch chan T
+	}
+	tickets := make([]ticket, n)
+	for i := range tickets {
+		tickets[i] = ticket{i: i, ch: make(chan T, 1)}
+	}
+	jobs := make(chan ticket, workers)
+	var pool sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		pool.Add(1)
+		go func() {
+			defer pool.Done()
+			for j := range jobs {
+				j.ch <- safeWork(work, j.i)
+			}
+		}()
+	}
+	for _, t := range tickets {
+		jobs <- t
+	}
+	close(jobs)
+	for i, t := range tickets {
+		emit(i, <-t.ch)
+	}
+	pool.Wait()
+}
+
+// safeWork runs one index's work and converts a panic into the zero result, so a
+// file that makes a parser panic is skipped wholesale instead of crashing the scan.
+// It is used on every code path (sequential and pooled), which keeps a one-core run
+// and a many-core run identical even in the presence of a panicking file.
+func safeWork[T any](work func(i int) T, i int) (result T) {
+	defer func() {
+		if recover() != nil {
+			var zero T
+			result = zero
+		}
+	}()
+	return work(i)
 }

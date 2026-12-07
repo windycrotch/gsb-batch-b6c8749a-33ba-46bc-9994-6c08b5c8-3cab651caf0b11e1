@@ -7,7 +7,6 @@
 package extractor
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -17,11 +16,22 @@ import (
 
 // Extract walks root and returns the code graph for every supported
 // source file found.
+//
+// Every file is read exactly once, up front, into an immutable snapshot; all
+// later passes read that snapshot, so a file changed on disk mid-scan is taken
+// whole (all old or all new), never mixed. A file that cannot be read, or that
+// fails to parse, contributes no findings at all — not half of them — while the
+// other files are scanned normally. All per-scan scratch (imports, exports,
+// mounts, template calls, the line/facts cache, ...) is local to this call and
+// the shared facts cache is reset at both ends, so repeated scans start clean
+// and cannot leak state into each other.
 func Extract(root string) (*graph.Graph, error) {
+	resetFactsCache()
+	defer resetFactsCache()
+
 	g := &graph.Graph{}
 	imports := map[string][]rawImport{}
 	exports := map[string]graph.ExportSet{}
-	info := collectJSInfo(root)
 	mounts := map[string][]jsMount{}
 	routerFiles := map[string]int{}
 	pyMounts := map[string][]pyMountRef{}
@@ -36,18 +46,26 @@ func Extract(root string) (*graph.Graph, error) {
 		return nil, err
 	}
 
-	// Each file is read and scanned on its own goroutine; what a scan finds is then added to the
-	// graph here, one file at a time in walk order, so the graph is the one a sequential run builds.
-	// A file's scan returns the function that adds its findings (nil when it has none).
+	// One read of each file, before any parsing. This is the only disk read the
+	// scan performs; everything below consumes these bytes. The snapshot order is
+	// the walk order, and an unreadable file keeps its place with a nil snapshot.
+	snaps := snapshotFiles(entries)
+	info := collectJSInfo(snaps)
+
+	// Each snapshot is scanned on its own goroutine; what a scan finds is then added
+	// to the graph here, one file at a time in walk order, so the graph is the one a
+	// sequential run builds. A file's scan returns the function that adds its findings
+	// (nil when it has none or its snapshot/parse failed — then nothing of it is added).
 	scan := func(i int) func() {
-		e := entries[i]
-		path, rel, ext := e.path, e.rel, e.ext
+		s := snaps[i]
+		rel, ext := s.entry.rel, s.entry.ext
+		if !s.readable() {
+			return nil // unreadable file: skip its findings, don't fail the whole run
+		}
+		path := s.entry.path
+		src := s.text()
 		if ext == ".sql" || ext == ".prisma" {
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return nil
-			}
-			return func() { readSchema(g, rel, ext, string(raw)) }
+			return func() { readSchema(g, rel, ext, src) }
 		}
 		if ext == ".md" || ext == ".mdx" {
 			var nodes []graph.Node
@@ -57,22 +75,13 @@ func Extract(root string) (*graph.Graph, error) {
 			return func() { g.Nodes = append(g.Nodes, nodes...) }
 		}
 		if tplExts[ext] {
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return nil
-			}
-			calls := scanTemplateCalls(rel, string(raw))
+			calls := scanTemplateCalls(rel, src)
 			return func() { tplCalls = append(tplCalls, calls...) }
 		}
 		if !scannedExts[ext] {
 			return nil
 		}
 
-		raw, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return nil // unreadable file: skip, don't fail the whole run
-		}
-		src := string(raw)
 		defs := computeDefs(rel, ext, src)
 
 		var sites []callSite
@@ -117,9 +126,9 @@ func Extract(root string) (*graph.Graph, error) {
 		case ".vue", ".svelte", ".astro":
 			// A single-file component makes requests; it never registers server routes.
 			body := blankStyleBlocks(src)
-			for _, s := range scanJSLikeWith(body, info) {
-				if s.kind != graph.RouteHandler {
-					sites = append(sites, s)
+			for _, st := range scanJSLikeWith(body, info) {
+				if st.kind != graph.RouteHandler {
+					sites = append(sites, st)
 				}
 			}
 			imps = scanJSImports(body)
@@ -140,7 +149,9 @@ func Extract(root string) (*graph.Graph, error) {
 		case ".go":
 			fset, file, perr := parseGoFile(path, src)
 			if perr != nil {
-				return func() { defs.apply(g) } // syntax error in one file shouldn't kill the run
+				// A parse failure means the file's structure is unknown: skip every one
+				// of its findings (nodes, defs, imports) rather than emit a half picture.
+				return nil
 			}
 			sites = scanGo(src, fset, file)
 		case ".rs":
@@ -157,8 +168,8 @@ func Extract(root string) (*graph.Graph, error) {
 			return func() { defs.apply(g) }
 		}
 		nodes := make([]graph.Node, 0, len(sites))
-		for _, s := range sites {
-			nodes = append(nodes, toNode(rel, s))
+		for _, st := range sites {
+			nodes = append(nodes, toNode(rel, st))
 		}
 
 		return func() {
@@ -187,14 +198,14 @@ func Extract(root string) (*graph.Graph, error) {
 			}
 			g.Nodes = append(g.Nodes, nodes...)
 			if stateful != nil {
-				for _, s := range stateful() {
-					g.Nodes = append(g.Nodes, toNode(rel, s))
+				for _, st := range stateful() {
+					g.Nodes = append(g.Nodes, toNode(rel, st))
 				}
 			}
 		}
 	}
-	parallelOrdered(len(entries), scan, func(i int, apply func()) {
-		g.Files = append(g.Files, entries[i].rel)
+	parallelOrdered(len(snaps), scan, func(i int, apply func()) {
+		g.Files = append(g.Files, snaps[i].entry.rel)
 		if apply != nil {
 			apply()
 		}

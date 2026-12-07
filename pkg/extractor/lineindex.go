@@ -40,6 +40,21 @@ var factsCache struct {
 
 const factsBudget = 96 << 20
 
+// resetFactsCache empties the shared facts. The cache is scratch space for one
+// scan: Extract calls this when a scan starts and again when it ends, so the
+// facts (line indexes, function ranges, definition matches) accumulated for a
+// scan's files never bleed into a later scan of a different directory, and the
+// retained source bytes are released back to the heap as soon as the scan is
+// over. Keying by string memory without this reset would also risk serving a
+// previous scan's facts when the allocator reused an address.
+func resetFactsCache() {
+	factsCache.Lock()
+	factsCache.byKey = nil
+	factsCache.order = nil
+	factsCache.bytes = 0
+	factsCache.Unlock()
+}
+
 // factsFor returns the shared facts of src.
 func factsFor(src string) *fileFacts {
 	k := factsKey{unsafe.StringData(src), len(src)}

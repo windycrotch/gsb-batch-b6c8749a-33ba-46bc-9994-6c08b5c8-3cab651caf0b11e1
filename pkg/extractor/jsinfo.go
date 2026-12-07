@@ -1,12 +1,10 @@
 package extractor
 
 import (
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
-
 )
 
 // Project-wide facts about how the JavaScript/TypeScript code makes requests,
@@ -48,21 +46,24 @@ var (
 		`\b(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:function\s*\(([^)]*)\)\s*(?::\s*[^{;]+)?\{|(?:<[^()]*>\s*)?\(([^)]*)\)\s*(?::\s*[^=;{]+)?=>\s*\{?|([\w$]+)\s*=>\s*\{?)`)
 )
 
-// collectJSInfo reads every JavaScript/TypeScript file under root once.
-func collectJSInfo(root string) *jsInfo {
+// collectJSInfo reads every JavaScript/TypeScript file under root once. It works
+// from the scan's snapshots, so its view of each file is the exact bytes the
+// per-file scan will use — the two passes can never disagree about a file's
+// version.
+func collectJSInfo(snaps []fileSnapshot) *jsInfo {
 	info := &jsInfo{clients: map[string]bool{}, wrappers: map[string]wrapper{}, mentions: map[string]int{}, uses: map[string]int{}}
-	entries, _ := walkFiles(root, false) // an unreadable folder is skipped, as it always was
-	var jsEntries []fileEntry
-	for _, e := range entries {
+	var jsSnaps []fileSnapshot
+	for _, s := range snaps {
+		e := s.entry
 		switch {
 		case strings.EqualFold(filepath.Base(e.path), "package.json"), e.ext == ".prisma", templateExts[e.ext]:
-			jsEntries = append(jsEntries, e)
+			jsSnaps = append(jsSnaps, s)
 		case e.ext == ".js", e.ext == ".jsx", e.ext == ".ts", e.ext == ".tsx", e.ext == ".mjs", e.ext == ".cjs":
-			jsEntries = append(jsEntries, e)
+			jsSnaps = append(jsSnaps, s)
 		}
 	}
-	// Each file is read and counted on its own goroutine; the results are added in walk order.
-	parallelOrdered(len(jsEntries), func(i int) func() { return scanInfoFile(info, root, jsEntries[i]) }, func(_ int, apply func()) {
+	// Each file is counted on its own goroutine; the results are added in walk order.
+	parallelOrdered(len(jsSnaps), func(i int) func() { return scanInfoFile(info, jsSnaps[i]) }, func(_ int, apply func()) {
 		if apply != nil {
 			apply()
 		}
@@ -219,33 +220,27 @@ type fnFinding struct {
 	isHelper           bool
 }
 
-// scanInfoFile reads one file for collectJSInfo and returns the function that adds what it found
-// to info. The reading and the counting are the slow part and touch nothing shared; the returned
-// function is run in file order.
-func scanInfoFile(info *jsInfo, root string, e fileEntry) func() {
+// scanInfoFile takes one file's snapshot for collectJSInfo and returns the function that
+// adds what it found to info. The counting is the slow part and touches nothing shared;
+// the returned function is run in file order. A file whose snapshot is unreadable
+// contributes nothing, like a read failure did before.
+func scanInfoFile(info *jsInfo, s fileSnapshot) func() {
+	e := s.entry
 	path, ext := e.path, e.ext
 	rel := filepath.ToSlash(e.rel)
+	if !s.readable() {
+		return nil
+	}
+	raw := s.raw
 	switch {
 	case strings.EqualFold(filepath.Base(path), "package.json"):
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil
-		}
 		return func() { info.addPackage(filepath.ToSlash(filepath.Dir(rel)), raw) }
 	case ext == ".prisma":
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil
-		}
 		return func() { info.addPrisma(string(raw)) }
 	}
 	if templateExts[ext] {
 		// Templates call functions too (onclick="save()", @click="save"):
 		// count what they mention, read nothing else from them.
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil
-		}
 		words := map[string]int{}
 		countWords(string(raw), words)
 		return func() { // plain words, imports included: errs toward "used"
@@ -254,10 +249,6 @@ func scanInfoFile(info *jsInfo, root string, e fileEntry) func() {
 				info.uses[w] += n
 			}
 		}
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil
 	}
 	src := string(raw)
 	cm := newCodeMap(src, jsSyntax)

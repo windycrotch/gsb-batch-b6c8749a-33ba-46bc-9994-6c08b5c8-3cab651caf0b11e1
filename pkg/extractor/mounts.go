@@ -98,8 +98,15 @@ func applyMounts(g *graph.Graph, mounts map[string][]jsMount, routerFiles map[st
 		bySlash[filepath.ToSlash(f)] = f
 	}
 	byTarget := map[string][]mountEdge{}
-	for from, ms := range mounts {
-		for _, m := range ms {
+	// Walk the mount records in file order rather than ranging the map: Go's map
+	// iteration is randomized, and two mounts of the same router file would then
+	// reach its routes in an order that differed between runs (and between one
+	// core and many). g.Files is the walk order and each file's own mounts are
+	// already in source order, so this makes the expanded node order fixed. The
+	// lookup keeps the OS-form rel the map is keyed by (backslash on Windows),
+	// not its slash form.
+	for _, from := range g.Files {
+		for _, m := range mounts[from] {
 			bases, _ := specBases(from, m.spec)
 			if to, ok := firstFile(bySlash, bases); ok && to != from {
 				byTarget[to] = append(byTarget[to], mountEdge{from: from, to: to, prefix: m.prefix})

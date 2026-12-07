@@ -146,8 +146,12 @@ func applyPyMounts(g *graph.Graph, mounts map[string][]pyMountRef) {
 	}
 	type target struct{ file, router string }
 	prefixes := map[target][]string{}
-	for from, ms := range mounts {
-		for _, m := range ms {
+	// Walk in file order: ranging the map would randomize the order of two
+	// prefixes mounted onto the same router, so the same project could expand a
+	// route's nodes differently between runs. The mounts map is keyed by the
+	// OS-form rel in g.Files; specBases/pyModuleFile normalize to slashes inside.
+	for _, from := range g.Files {
+		for _, m := range mounts[from] {
 			file, ok := pyModuleFile(bySlash, from, m.module)
 			if !ok && m.alt != "" {
 				file, ok = pyModuleFile(bySlash, from, m.alt)
