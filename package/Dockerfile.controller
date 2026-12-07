@@ -1,0 +1,17 @@
+FROM docker.io/library/golang:1.27.4 AS builder
+
+WORKDIR /src
+COPY api/ /src/api
+COPY cmd/ /src/cmd
+COPY internal/ /src/internal
+COPY proto/ /src/proto
+COPY go.mod go.sum /src/
+COPY Makefile /src/
+RUN make controller
+
+FROM gcr.io/distroless/static:nonroot
+WORKDIR /
+COPY --from=builder /src/bin/controller /controller
+
+USER 65532:65532
+ENTRYPOINT ["/controller"]

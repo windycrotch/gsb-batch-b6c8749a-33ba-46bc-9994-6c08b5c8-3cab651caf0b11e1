@@ -1,0 +1,9 @@
+coverage:
+  status:
+    project:
+      default:
+        threshold: 1%
+ignore:
+  - pkg/generated
+  - api
+  - "proto/agent/v1/*.pb.go"

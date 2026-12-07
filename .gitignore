@@ -1,0 +1,45 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+bin/*
+Dockerfile.cross
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# Go workspace file
+go.work
+
+# Node.js dependencies (commitlint tooling)
+node_modules/
+
+# Kubernetes Generated files - skip generated files, except for vendored files
+!vendor/**/zz_generated.*
+
+# editor and IDE paraphernalia
+.idea
+.vscode
+*.swp
+*.swo
+*~
+
+# Kubeconfig might contain secrets
+*.kubeconfig
+
+# Tilt settings (may contain local cluster config)
+tilt-settings.yaml
+
+# Helm repository cache (created when HOME is not set during helm dependency update)
+.cache
+
+# Helm built chart dependencies (regenerated from Chart.lock via `helm dependency build`)
+charts/network-enforcer/charts/
+
+# ignore exported logs
+test/e2e/logs

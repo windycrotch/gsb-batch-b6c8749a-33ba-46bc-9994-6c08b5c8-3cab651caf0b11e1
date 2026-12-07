@@ -1,0 +1,27 @@
+name: Build and sign container images (main)
+
+# Builds and signs the images of the `main` branch under the `latest` tag.
+# Tagged releases go through release.yml, which calls the same reusable
+# workflow with a `version`.
+
+# No default token permissions. Each job declares exactly what it needs.
+permissions: {}
+
+on:
+  push:
+    branches:
+      - "main"
+
+jobs:
+  build:
+    permissions:
+      contents: read # Checkout the source
+      packages: write # Pushing images to ghcr.io
+      id-token: write # Signing images with cosign and actions/attest
+      attestations: write # actions/attest (SLSA L3 provenance)
+    uses: kubewarden/github-actions/.github/workflows/container-release.yml@d12b2b18e1f9dbfe15c79c9ecb7149cf956704a7 # v8.1.0
+    with:
+      components: '["controller", "agent"]'
+      image-namespace: network-enforcer
+      dockerfile-dir: package
+      artifact-prefix: NetworkEnforcer-

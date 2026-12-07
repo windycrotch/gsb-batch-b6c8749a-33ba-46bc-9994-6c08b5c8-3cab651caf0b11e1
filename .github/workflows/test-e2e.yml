@@ -1,0 +1,57 @@
+name: E2E Tests
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-e2e:
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        provider: [istio, cilium, calico]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: E2E test (${{ matrix.arch }}, ${{ matrix.provider }})
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+      - name: Running Test e2e
+        run: |
+          make test-e2e E2E_PROVIDER=${{ matrix.provider }}
+      - name: Collect flow debug dump
+        if: failure()
+        run: |
+          NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}') && curl http://$NODE_IP:30080/flow > test/e2e/logs/flow-debug.jsonl
+      - name: Upload cluster logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-test-cluster-logs-${{ matrix.arch }}-${{ matrix.provider }}
+          path: test/e2e/logs
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload flow debug logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-test-flow-debug-${{ matrix.arch }}-${{ matrix.provider }}
+          path: test/e2e/logs/flow-debug.jsonl
+          if-no-files-found: error
+          retention-days: 7

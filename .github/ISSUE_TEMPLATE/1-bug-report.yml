@@ -1,0 +1,65 @@
+name: "Bug report"
+labels: ["bug", "triage"]
+description: Create a report to help network-enforcer to improve
+body:
+  - type: checkboxes
+    attributes:
+      label: Is there an existing issue for this?
+      description: Please search to see if an issue already exists for the bug you encountered.
+      options:
+        - label: I have searched the existing issues
+          required: true
+  - type: textarea
+    attributes:
+      label: Environment
+      description: |
+        examples:
+          - **OS**: Ubuntu
+          - **Architecture**: arm64
+          - **Cluster**: RKE2
+          - **Network provider (CNI)**: Cilium
+      value: |
+        - OS:
+        - Architecture:
+        - Cluster:
+        - Network provider (CNI):
+      render: markdown
+    validations:
+      required: false
+  - type: textarea
+    attributes:
+      label: Installation details
+      description: |
+        How network-enforcer was installed, including the Helm command/values used
+        (e.g. `controller.provider.name`, chart version, etc.)
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    attributes:
+      label: Issue Description
+      description: A concise description of what you're experiencing
+      value: |
+        - Expected behavior:
+        - Current behavior:
+        - Steps to reproduce:
+    validations:
+      required: false
+  - type: textarea
+    attributes:
+      label: Relevant resource status
+      description: |
+        Output of the relevant `WorkloadNetworkPolicy`/`WorkloadNetworkPolicyProposal`
+        objects, e.g. `kubectl get wnp/<name> -o yaml` or `kubectl get wnpp/<name> -o yaml`
+      render: yaml
+    validations:
+      required: false
+  - type: textarea
+    attributes:
+      label: Relevant logs
+      description: |
+        Logs from the controller, e.g.:
+          - `kubectl logs -n network-enforcer deploy/network-enforcer-controller-manager`
+      render: shell
+    validations:
+      required: false

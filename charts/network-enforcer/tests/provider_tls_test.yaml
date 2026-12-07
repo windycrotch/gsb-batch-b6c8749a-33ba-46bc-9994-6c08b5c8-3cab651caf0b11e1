@@ -1,0 +1,478 @@
+suite: Provider TLS in controller deployment
+templates:
+  - templates/controller/deployment.yaml
+chart:
+  version: 1.0.0
+  appVersion: 2.0.0
+release:
+  name: my-release
+  namespace: my-namespace
+tests:
+  - it: keeps Istio agent-hop mTLS while omitting generic provider TLS
+    set:
+      controller:
+        provider:
+          name: istio
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --agent-grpc-mtls-cert-dir=/etc/network-enforcer/certs
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-mode=issuer
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: provider-tls
+          any: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: grpc-certs
+            csi:
+              driver: csi.cert-manager.io
+              readOnly: true
+              volumeAttributes:
+                csi.cert-manager.io/issuer-name: my-release-network-enforcer-ca
+                csi.cert-manager.io/issuer-kind: Issuer
+                csi.cert-manager.io/dns-names: my-release-network-enforcer-controller
+                csi.cert-manager.io/fs-group: "65532"
+
+  - it: defaults Calico to Goldmane's own key pair in calico-system
+    set:
+      controller:
+        provider:
+          name: calico
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-mode=existingSecret
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-cert-secret=calico-system/goldmane-key-pair
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-ca-configmap=calico-system/goldmane-ca-bundle
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-ca-bundle-key=tigera-ca-bundle.crt
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: provider-tls
+
+  - it: defaults Cilium to Cilium's own client Secret in kube-system
+    set:
+      controller:
+        provider:
+          name: cilium
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-cert-secret=kube-system/hubble-relay-client-certs
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-server-name=ui.hubble-relay.cilium.io
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-endpoint=hubble-relay.kube-system.svc:443
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: provider-tls
+
+  - it: overrides the Cilium server name
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              serverName: relay.kube-system.svc.cluster.local
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-server-name=relay.kube-system.svc.cluster.local
+
+  - it: keeps Cilium on plaintext port 80 in insecure mode
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: insecure
+              serverName: ""
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-mode=insecure
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-endpoint=hubble-relay.kube-system.svc:80
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-server-name=ui.hubble-relay.cilium.io
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: provider-tls
+
+  - it: requests a Cilium client certificate from the issuer in issuer mode
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: issuer
+              issuerRef:
+                name: hubble-ca
+                kind: ClusterIssuer
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-mode=issuer
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-cert-dir=/etc/provider/certs
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-server-name=ui.hubble-relay.cilium.io
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: provider-tls
+            csi:
+              driver: csi.cert-manager.io
+              readOnly: true
+              volumeAttributes:
+                csi.cert-manager.io/issuer-name: hubble-ca
+                csi.cert-manager.io/issuer-kind: ClusterIssuer
+                csi.cert-manager.io/issuer-group: cert-manager.io
+                csi.cert-manager.io/dns-names: network-enforcer.hubble-relay.cilium.io
+                csi.cert-manager.io/fs-group: "65532"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: provider-tls
+            mountPath: /etc/provider/certs
+            readOnly: true
+
+  - it: rejects a Cilium server name on an insecure hop
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: insecure
+              serverName: relay.kube-system.svc.cluster.local
+    asserts:
+      - failedTemplate:
+          errorMessage: controller.provider.cilium.tls.serverName is not accepted when controller.provider.cilium.tls.mode=insecure
+
+  - it: rejects insecure TLS for Calico
+    set:
+      controller:
+        provider:
+          name: calico
+          calico:
+            tls:
+              mode: insecure
+    asserts:
+      - failedTemplate:
+          errorPattern: "value must be one of 'issuer', 'existingSecret'"
+
+  - it: uses controller-manager DNS names for Calico issuer certificates
+    set:
+      controller:
+        provider:
+          name: calico
+          calico:
+            tls:
+              mode: issuer
+              issuerRef:
+                name: goldmane-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: provider-tls
+            csi:
+              driver: csi.cert-manager.io
+              readOnly: true
+              volumeAttributes:
+                csi.cert-manager.io/issuer-name: goldmane-ca
+                csi.cert-manager.io/issuer-kind: Issuer
+                csi.cert-manager.io/issuer-group: cert-manager.io
+                csi.cert-manager.io/dns-names: my-release-network-enforcer-controller-manager
+                csi.cert-manager.io/fs-group: "65532"
+
+  - it: passes cross-namespace Calico Secrets as flags
+    set:
+      controller:
+        provider:
+          name: calico
+          calico:
+            tls:
+              mode: existingSecret
+              existingSecret:
+                name: goldmane-key-pair
+                namespace: calico-system
+                caBundleConfigMap: goldmane-ca-bundle
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-cert-secret=calico-system/goldmane-key-pair
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --provider-tls-ca-configmap=calico-system/goldmane-ca-bundle
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: provider-tls
+
+---
+suite: shared chart CA certificate resources
+templates:
+  - templates/cert-manager.yaml
+tests:
+  - it: creates the shared chart CA resources for Istio by default
+    set:
+      controller:
+        provider:
+          name: istio
+    asserts:
+      - hasDocuments:
+          count: 3
+
+  - it: keeps the shared chart CA resources for Cilium issuer mode
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: issuer
+              issuerRef:
+                name: hubble-ca
+    asserts:
+      - hasDocuments:
+          count: 3
+
+  - it: keeps the webhook CA resources when Cilium uses insecure transport
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: insecure
+              serverName: ""
+    asserts:
+      - hasDocuments:
+          count: 3
+
+  - it: keeps the shared chart CA resources when controller telemetry is enabled
+    set:
+      global:
+        otel:
+          endpoint: https://collector:4317
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: insecure
+              serverName: ""
+    asserts:
+      - hasDocuments:
+          count: 3
+
+---
+suite: Provider TLS RBAC
+templates:
+  - templates/controller/provider-tls-rbac.yaml
+chart:
+  version: 1.0.0
+  appVersion: 2.0.0
+release:
+  name: my-release
+  namespace: my-namespace
+tests:
+  - it: renders no RBAC for an insecure Cilium hop
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: insecure
+              serverName: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders no RBAC for issuer mode
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: issuer
+              issuerRef:
+                name: hubble-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: does not evaluate generic TLS for Istio
+    set:
+      controller:
+        provider:
+          name: istio
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders no RBAC for a Cilium Secret mounted from the release namespace
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              mode: existingSecret
+              existingSecret:
+                name: local-client-certs
+                namespace: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: scopes the Role to Cilium's client Secret in kube-system
+    set:
+      controller:
+        provider:
+          name: cilium
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [secrets]
+              resourceNames: [hubble-relay-client-certs]
+              verbs: [get]
+
+  - it: scopes the Role and RoleBinding to Goldmane resources
+    set:
+      controller:
+        provider:
+          name: calico
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: calico-system
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [secrets]
+              resourceNames: [goldmane-key-pair]
+              verbs: [get]
+            - apiGroups: [""]
+              resources: [configmaps]
+              resourceNames: [goldmane-ca-bundle]
+              verbs: [get]
+
+  - it: binds Cilium TLS RBAC to the controller identity in the release namespace
+    set:
+      controller:
+        provider:
+          name: cilium
+    documentSelector:
+      path: kind
+      value: RoleBinding
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: my-release-network-enforcer-controller-manager
+              namespace: my-namespace
+
+  - it: binds Calico TLS RBAC to the controller identity in the release namespace
+    set:
+      controller:
+        provider:
+          name: calico
+    documentSelector:
+      path: kind
+      value: RoleBinding
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: calico-system
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: my-release-network-enforcer-controller-manager
+              namespace: my-namespace
+
+  - it: grants a configured Cilium CA ConfigMap by resource name
+    set:
+      controller:
+        provider:
+          name: cilium
+          cilium:
+            tls:
+              existingSecret:
+                name: hubble-relay-client-certs
+                namespace: kube-system
+                caBundleConfigMap: hubble-ca-bundle
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: [configmaps]
+            resourceNames: [hubble-ca-bundle]
+            verbs: [get]
+
+  - it: applies namespaceOverride to the Cilium TLS RoleBinding subject
+    set:
+      namespaceOverride: provider-controller-ns
+      controller:
+        provider:
+          name: cilium
+    documentSelector:
+      path: kind
+      value: RoleBinding
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: kube-system
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: my-release-network-enforcer-controller-manager
+              namespace: provider-controller-ns

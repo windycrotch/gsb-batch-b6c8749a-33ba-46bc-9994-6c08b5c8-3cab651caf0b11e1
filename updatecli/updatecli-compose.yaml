@@ -1,0 +1,6 @@
+policies:
+  - name: Update dependencies
+    config:
+      - "updatecli.d"
+    values:
+      - values.yaml
