@@ -27,7 +27,7 @@ type serverConfig struct {
 }
 
 type server struct {
-	auth auth
+	auth             auth
 	config           *serverConfig
 	executableSchema graphql.ExecutableSchema
 	repo             *repository.Repository
@@ -78,19 +78,19 @@ func makeAuth(repo repository.Repository) auth {
 	}
 
 	return auth{
-		repo: repo,
+		repo:        repo,
 		jwtLifetime: keyDuration,
-		signingKey: getSigningKey(),
-		bcryptCost: bcryptCost,
+		signingKey:  getSigningKey(),
+		bcryptCost:  bcryptCost,
 	}
 }
 
 func newServer(config *serverConfig, schema graphql.ExecutableSchema, auth auth, repo *repository.Repository) *server {
 	return &server{
-		config: config,
+		config:           config,
 		executableSchema: schema,
-		repo: repo,
-		auth: auth,
+		repo:             repo,
+		auth:             auth,
 	}
 }
 
@@ -118,7 +118,6 @@ func makeRepo() *repository.Repository {
 
 	return repository.NewRepository(db, ps)
 }
-
 
 func makeSchema(repo *repository.Repository, auth auth) graphql.ExecutableSchema {
 	return NewExecutableSchema(Config{

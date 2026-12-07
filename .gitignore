@@ -1,1 +1,4 @@
 tengen
+*.exe
+acceptance/bin/
+*.log

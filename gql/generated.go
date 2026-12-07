@@ -48,6 +48,10 @@ type DirectiveRoot struct {
 }
 
 type ComplexityRoot struct {
+	CancelMatchmakingRequestPayload struct {
+		Request func(childComplexity int) int
+	}
+
 	CreateMatchmakingRequestPayload struct {
 		Request func(childComplexity int) int
 	}
@@ -91,6 +95,7 @@ type ComplexityRoot struct {
 	}
 
 	Mutation struct {
+		CancelMatchmakingRequest func(childComplexity int) int
 		CreateMatchmakingRequest func(childComplexity int, input models.CreateMatchmakingRequestInput) int
 	}
 
@@ -120,6 +125,7 @@ type GameResolver interface {
 }
 type MutationResolver interface {
 	CreateMatchmakingRequest(ctx context.Context, input models.CreateMatchmakingRequestInput) (*models.CreateMatchmakingRequestPayload, error)
+	CancelMatchmakingRequest(ctx context.Context) (*models.CancelMatchmakingRequestPayload, error)
 }
 type QueryResolver interface {
 	Game(ctx context.Context, id *string) (*models.Game, error)
@@ -147,6 +153,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 	ec := executionContext{nil, e}
 	_ = ec
 	switch typeName + "." + field {
+
+	case "CancelMatchmakingRequestPayload.Request":
+		if e.complexity.CancelMatchmakingRequestPayload.Request == nil {
+			break
+		}
+
+		return e.complexity.CancelMatchmakingRequestPayload.Request(childComplexity), true
 
 	case "CreateMatchmakingRequestPayload.Request":
 		if e.complexity.CreateMatchmakingRequestPayload.Request == nil {
@@ -315,6 +328,13 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.MatchmakingRequestCompletionPayload.Game(childComplexity), true
+
+	case "Mutation.CancelMatchmakingRequest":
+		if e.complexity.Mutation.CancelMatchmakingRequest == nil {
+			break
+		}
+
+		return e.complexity.Mutation.CancelMatchmakingRequest(childComplexity), true
 
 	case "Mutation.CreateMatchmakingRequest":
 		if e.complexity.Mutation.CreateMatchmakingRequest == nil {
@@ -619,9 +639,14 @@ type GameUserEdge {
 
 input CreateMatchmakingRequestInput {
     delta: Int!
+    rank: Int
 }
 
 type CreateMatchmakingRequestPayload {
+    request: MatchmakingRequest
+}
+
+type CancelMatchmakingRequestPayload {
     request: MatchmakingRequest
 }
 
@@ -640,6 +665,7 @@ type Query {
 
 type Mutation {
     createMatchmakingRequest(input: CreateMatchmakingRequestInput!): CreateMatchmakingRequestPayload! @hasAuth
+    cancelMatchmakingRequest: CancelMatchmakingRequestPayload! @hasAuth
 }
 
 type Subscription {
@@ -797,6 +823,30 @@ func (ec *executionContext) _CreateMatchmakingRequestPayload_request(ctx context
 	defer func() { ec.Tracer.EndFieldExecution(ctx) }()
 	rctx := &graphql.ResolverContext{
 		Object:   "CreateMatchmakingRequestPayload",
+		Field:    field,
+		Args:     nil,
+		IsMethod: false,
+	}
+	ctx = graphql.WithResolverContext(ctx, rctx)
+	ctx = ec.Tracer.StartFieldResolverExecution(ctx, rctx)
+	resTmp := ec.FieldMiddleware(ctx, obj, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Request, nil
+	})
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*models.MatchmakingRequest)
+	rctx.Result = res
+	ctx = ec.Tracer.StartFieldChildExecution(ctx)
+	return ec.marshalOMatchmakingRequest2ᚖgithubᚗcomᚋtengenᚑioᚋserverᚋmodelsᚐMatchmakingRequest(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) _CancelMatchmakingRequestPayload_request(ctx context.Context, field graphql.CollectedField, obj *models.CancelMatchmakingRequestPayload) graphql.Marshaler {
+	ctx = ec.Tracer.StartFieldExecution(ctx, field)
+	defer func() { ec.Tracer.EndFieldExecution(ctx) }()
+	rctx := &graphql.ResolverContext{
+		Object:   "CancelMatchmakingRequestPayload",
 		Field:    field,
 		Args:     nil,
 		IsMethod: false,
@@ -1454,6 +1504,35 @@ func (ec *executionContext) _Mutation_createMatchmakingRequest(ctx context.Conte
 	rctx.Result = res
 	ctx = ec.Tracer.StartFieldChildExecution(ctx)
 	return ec.marshalNCreateMatchmakingRequestPayload2ᚖgithubᚗcomᚋtengenᚑioᚋserverᚋmodelsᚐCreateMatchmakingRequestPayload(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) _Mutation_cancelMatchmakingRequest(ctx context.Context, field graphql.CollectedField) graphql.Marshaler {
+	ctx = ec.Tracer.StartFieldExecution(ctx, field)
+	defer func() { ec.Tracer.EndFieldExecution(ctx) }()
+	rctx := &graphql.ResolverContext{
+		Object:   "Mutation",
+		Field:    field,
+		Args:     nil,
+		IsMethod: true,
+	}
+	ctx = graphql.WithResolverContext(ctx, rctx)
+	rawArgs := field.ArgumentMap(ec.Variables)
+	_ = rawArgs
+	ctx = ec.Tracer.StartFieldResolverExecution(ctx, rctx)
+	resTmp := ec.FieldMiddleware(ctx, nil, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.Mutation().CancelMatchmakingRequest(rctx)
+	})
+	if resTmp == nil {
+		if !ec.HasError(rctx) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*models.CancelMatchmakingRequestPayload)
+	rctx.Result = res
+	ctx = ec.Tracer.StartFieldChildExecution(ctx)
+	return ec.marshalNCancelMatchmakingRequestPayload2ᚖgithubᚗcomᚋtengenᚑioᚋserverᚋmodelsᚐCancelMatchmakingRequestPayload(ctx, field.Selections, res)
 }
 
 func (ec *executionContext) _Query_game(ctx context.Context, field graphql.CollectedField) graphql.Marshaler {
@@ -2659,6 +2738,12 @@ func (ec *executionContext) unmarshalInputCreateMatchmakingRequestInput(ctx cont
 			if err != nil {
 				return it, err
 			}
+		case "rank":
+			var err error
+			it.Rank, err = ec.unmarshalOInt2ᚖint(ctx, v)
+			if err != nil {
+				return it, err
+			}
 		}
 	}
 
@@ -2711,6 +2796,30 @@ func (ec *executionContext) _CreateMatchmakingRequestPayload(ctx context.Context
 			out.Values[i] = graphql.MarshalString("CreateMatchmakingRequestPayload")
 		case "request":
 			out.Values[i] = ec._CreateMatchmakingRequestPayload_request(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch()
+	if invalid {
+		return graphql.Null
+	}
+	return out
+}
+
+var cancelMatchmakingRequestPayloadImplementors = []string{"CancelMatchmakingRequestPayload"}
+
+func (ec *executionContext) _CancelMatchmakingRequestPayload(ctx context.Context, sel ast.SelectionSet, obj *models.CancelMatchmakingRequestPayload) graphql.Marshaler {
+	fields := graphql.CollectFields(ctx, sel, cancelMatchmakingRequestPayloadImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	invalid := false
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("CancelMatchmakingRequestPayload")
+		case "request":
+			out.Values[i] = ec._CancelMatchmakingRequestPayload_request(ctx, field, obj)
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -2958,6 +3067,11 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
 			out.Values[i] = graphql.MarshalString("Mutation")
 		case "createMatchmakingRequest":
 			out.Values[i] = ec._Mutation_createMatchmakingRequest(ctx, field)
+			if out.Values[i] == graphql.Null {
+				invalid = true
+			}
+		case "cancelMatchmakingRequest":
+			out.Values[i] = ec._Mutation_cancelMatchmakingRequest(ctx, field)
 			if out.Values[i] == graphql.Null {
 				invalid = true
 			}
@@ -3398,6 +3512,20 @@ func (ec *executionContext) marshalNCreateMatchmakingRequestPayload2ᚖgithubᚗ
 	return ec._CreateMatchmakingRequestPayload(ctx, sel, v)
 }
 
+func (ec *executionContext) marshalNCancelMatchmakingRequestPayload2githubᚗcomᚋtengenᚑioᚋserverᚋmodelsᚐCancelMatchmakingRequestPayload(ctx context.Context, sel ast.SelectionSet, v models.CancelMatchmakingRequestPayload) graphql.Marshaler {
+	return ec._CancelMatchmakingRequestPayload(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNCancelMatchmakingRequestPayload2ᚖgithubᚗcomᚋtengenᚑioᚋserverᚋmodelsᚐCancelMatchmakingRequestPayload(ctx context.Context, sel ast.SelectionSet, v *models.CancelMatchmakingRequestPayload) graphql.Marshaler {
+	if v == nil {
+		if !ec.HasError(graphql.GetResolverContext(ctx)) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	return ec._CancelMatchmakingRequestPayload(ctx, sel, v)
+}
+
 func (ec *executionContext) marshalNGame2githubᚗcomᚋtengenᚑioᚋserverᚋmodelsᚐGame(ctx context.Context, sel ast.SelectionSet, v models.Game) graphql.Marshaler {
 	return ec._Game(ctx, sel, &v)
 }
@@ -3443,6 +3571,14 @@ func (ec *executionContext) marshalNID2string(ctx context.Context, sel ast.Selec
 
 func (ec *executionContext) unmarshalNInt2int(ctx context.Context, v interface{}) (int, error) {
 	return graphql.UnmarshalInt(v)
+}
+
+func (ec *executionContext) unmarshalOInt2ᚖint(ctx context.Context, v interface{}) (*int, error) {
+	if v == nil {
+		return nil, nil
+	}
+	res, err := ec.unmarshalNInt2int(ctx, v)
+	return &res, err
 }
 
 func (ec *executionContext) marshalNInt2int(ctx context.Context, sel ast.SelectionSet, v int) graphql.Marshaler {

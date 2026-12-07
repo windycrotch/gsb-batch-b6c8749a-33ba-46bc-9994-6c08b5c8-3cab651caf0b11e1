@@ -13,10 +13,15 @@ type Node interface {
 }
 
 type CreateMatchmakingRequestInput struct {
-	Delta int `json:"delta"`
+	Delta int  `json:"delta"`
+	Rank  *int `json:"rank"`
 }
 
 type CreateMatchmakingRequestPayload struct {
+	Request *MatchmakingRequest `json:"request"`
+}
+
+type CancelMatchmakingRequestPayload struct {
 	Request *MatchmakingRequest `json:"request"`
 }
 

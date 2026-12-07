@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestServer_LoginHandler(t *testing.T) {
@@ -68,10 +69,20 @@ func TestServer_RegistrationHandler(t *testing.T) {
 
 func makeTestServer() *server {
 	config := serverConfig{
-		"", 0, false,
+		Host:            "",
+		Port:            0,
+		GraphiQLEnabled: false,
 	}
 	repo := repository.NewRepository(test.DB(), test.PubSub())
-	return newServer(&config, nil, repo)
+	// The JWT tests sign/verify with the fixed key "supersecret" (see
+	// TestServer_LoginHandler's parser key).
+	auth := auth{
+		signingKey:  []byte("supersecret"),
+		jwtLifetime: 24 * time.Hour,
+		repo:        *repo,
+		bcryptCost:  4,
+	}
+	return newServer(&config, nil, auth, repo)
 }
 
 func TestMain(m *testing.M) {

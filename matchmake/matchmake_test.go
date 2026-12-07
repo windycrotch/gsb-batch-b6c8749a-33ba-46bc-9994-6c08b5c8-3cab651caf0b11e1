@@ -72,7 +72,7 @@ func r(id int64, user int, rank, delta int) models.MatchmakingRequest {
 				Id: strconv.Itoa(user),
 			},
 		},
-		Rank:       rank,
-		Delta:      delta,
+		Rank:  rank,
+		Delta: delta,
 	}
 }

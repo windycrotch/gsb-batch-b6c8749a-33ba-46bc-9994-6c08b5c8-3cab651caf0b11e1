@@ -14,10 +14,10 @@ import (
 )
 
 type auth struct {
-	signingKey []byte
+	signingKey  []byte
 	jwtLifetime time.Duration
-	repo repository.Repository
-	bcryptCost int
+	repo        repository.Repository
+	bcryptCost  int
 }
 
 func (a *auth) validateJWT(tokenString string) (*jwt.Token, error) {
@@ -37,7 +37,10 @@ func (a *auth) signJWT(identity models.Identity) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.StandardClaims{
 		Id:        identity.Id,
 		NotBefore: time.Now().Unix(),
-		ExpiresAt: time.Now().Add(a.jwtLifetime * time.Second).Unix(),
+		// jwtLifetime is already a time.Duration (see makeAuth), so add it
+		// directly; multiplying by time.Second overflowed int64 and produced
+		// tokens with an expired/garbage expiry.
+		ExpiresAt: time.Now().Add(a.jwtLifetime).Unix(),
 		Issuer:    "tengen.io",
 	})
 

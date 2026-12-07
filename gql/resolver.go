@@ -10,7 +10,7 @@ import (
 )
 
 type Resolver struct {
-	repo   *repository.Repository
+	repo *repository.Repository
 	auth auth
 }
 
@@ -41,16 +41,30 @@ func (m mutationResolver) CreateMatchmakingRequest(ctx context.Context, input mo
 		return nil, errors.New("invalid user")
 	}
 
+	if input.Delta < 0 {
+		return nil, errors.New("rank delta must be non-negative")
+	}
+	rank := repository.DefaultRank
+	if input.Rank != nil {
+		if *input.Rank < 0 {
+			return nil, errors.New("rank must be non-negative")
+		}
+		rank = *input.Rank
+	}
+
+	// Idempotent submit: the repository upsert returns the existing active
+	// request when the player is already queued instead of inserting a
+	// duplicate. The unique (user_id) constraint is the database-level
+	// guarantee; the ON CONFLICT path makes concurrent duplicate submits
+	// converge on the same row.
 	var rv models.CreateMatchmakingRequestPayload
 	err := m.repo.WithTx(func(r *repository.Repository) error {
-		req, err := r.CreateMatchmakingRequest(identity.User, input.Delta)
-		rv.Request = req
-
+		req, _, err := r.CreateMatchmakingRequest(identity.User, rank, input.Delta)
 		if err != nil {
 			log.Println("unable to create mm request", err)
 			return err
 		}
-
+		rv.Request = req
 		return nil
 	})
 
@@ -60,6 +74,29 @@ func (m mutationResolver) CreateMatchmakingRequest(ctx context.Context, input mo
 	}
 
 	return &rv, nil
+}
+
+func (m mutationResolver) CancelMatchmakingRequest(ctx context.Context) (*models.CancelMatchmakingRequestPayload, error) {
+	identity, ok := ctx.Value(IdentityContextKey).(models.Identity)
+	if !ok {
+		return nil, errors.New("invalid user")
+	}
+
+	// Cancellation deletes the active queue row. Any scan that has already
+	// locked the row will either commit first (then the delete affects zero
+	// rows and the player is already matched, which is reported as not
+	// waiting) or block on the lock until the pairing transaction rolls
+	// back/commits; after a successful cancel no scan can pair the user.
+	req, found, err := m.repo.CancelMatchmakingRequestForUser(identity.User.Id)
+	if err != nil {
+		log.Println("unable to cancel mm request", err)
+		return nil, err
+	}
+	if !found {
+		return nil, errors.New("no active matchmaking request for this user")
+	}
+
+	return &models.CancelMatchmakingRequestPayload{Request: req}, nil
 }
 
 type queryResolver struct{ *Resolver }

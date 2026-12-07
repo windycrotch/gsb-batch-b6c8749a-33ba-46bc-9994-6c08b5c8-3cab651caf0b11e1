@@ -74,9 +74,16 @@ type GameUserEdge {
 
 input CreateMatchmakingRequestInput {
     delta: Int!
+    # Optional player rank. Defaults to 10 when omitted so existing clients
+    # keep working; acceptance/seeded data can drive rank boundaries.
+    rank: Int
 }
 
 type CreateMatchmakingRequestPayload {
+    request: MatchmakingRequest
+}
+
+type CancelMatchmakingRequestPayload {
     request: MatchmakingRequest
 }
 
@@ -95,6 +102,7 @@ type Query {
 
 type Mutation {
     createMatchmakingRequest(input: CreateMatchmakingRequestInput!): CreateMatchmakingRequestPayload! @hasAuth
+    cancelMatchmakingRequest: CancelMatchmakingRequestPayload! @hasAuth
 }
 
 type Subscription {

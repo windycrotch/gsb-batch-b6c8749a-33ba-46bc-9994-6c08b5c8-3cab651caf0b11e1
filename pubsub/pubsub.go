@@ -23,24 +23,24 @@ type PubSub interface {
 
 type DbPubSub struct {
 	connString string
-	e *emitter.Emitter
+	e          *emitter.Emitter
 }
 
 type Event struct {
-	Subject string `json:"subject"`
-	Event string `json:"event"`
-	Payload map[string]interface{} `json:payload`
+	Subject string                 `json:"subject"`
+	Event   string                 `json:"event"`
+	Payload map[string]interface{} `json:"payload"`
 }
 
 func MkTopic(category TopicCategory, subject string) Topic {
 	return Topic(string(category) + ":" + subject)
 }
 
-func NewDbPubSub(connString string)  *DbPubSub {
+func NewDbPubSub(connString string) *DbPubSub {
 	emitter := emitter.New(50)
 	return &DbPubSub{
 		connString: connString,
-		e: emitter,
+		e:          emitter,
 	}
 }
 
@@ -78,7 +78,7 @@ func (d *DbPubSub) listen() {
 		}
 	}
 
-	listener := pq.NewListener(d.connString, time.Duration(10) * time.Millisecond, time.Duration(1) * time.Second, eventChannel)
+	listener := pq.NewListener(d.connString, time.Duration(10)*time.Millisecond, time.Duration(1)*time.Second, eventChannel)
 
 	err := listener.Listen(string(TopicCategoryMatchmakeRequests))
 	if err != nil {
@@ -107,4 +107,3 @@ func (d *DbPubSub) dispatch(topic string, payload string) {
 	log.Printf("emitting: %s, %+v", scoped, event)
 	d.e.Emit(scoped, event)
 }
-
