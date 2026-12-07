@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -190,6 +191,15 @@ type Consumer struct {
 	wg            sync.WaitGroup
 	ctx           context.Context
 	cancelCtx     context.CancelFunc
+
+	// commitMu serializes checkpoint sweeps so concurrent manual and
+	// automatic commits cannot interleave requests for the same partition and
+	// regress the committed position.
+	commitMu sync.Mutex
+	// checkpointWG tracks manual Checkpoint calls that have passed the
+	// subscription-state check. Close waits for them so that no commit request
+	// can be issued after Close returns.
+	checkpointWG sync.WaitGroup
 }
 
 func (c *client) newConsumer(groupID string, options []ConsumerOption) (*Consumer, error) {
@@ -269,64 +279,122 @@ func (c *Consumer) Subscribe(ctx context.Context, streams []string, handler Hand
 	return nil
 }
 
-type cursor struct {
-	sub    *subscription
-	offset int64
-}
-
 // Checkpoint commits the consumer's current offset positions for the stream
 // partitions it is subscribed to. The offsets that are committed will be used
 // after each group rebalance or on consumer startup to allow consumers to pick
 // up where they left off. This is intended to be used if auto checkpointing is
 // disabled and the consumer needs more fine-grained control over when offsets
 // are committed, e.g. to avoid redelivery of processed messages.
+//
+// Every partition with an advanced position is attempted in the same sweep: a
+// failure for one partition is returned (as a joined error) but does not stop
+// the remaining partitions from being committed. Partitions that commit
+// successfully advance their committed watermark and are not sent again;
+// partitions that fail keep their previous watermark and are retried on the
+// next Checkpoint call (or the next automatic cycle).
 func (c *Consumer) Checkpoint(ctx context.Context) error {
 	c.mu.RLock()
 	if c.ctx == nil {
 		c.mu.RUnlock()
 		return errors.New("consumer is not currently subscribed to any streams")
 	}
+	// Register the in-flight call while holding the read lock so Close, which
+	// holds the write lock for the whole shutdown, can wait for this sweep
+	// before performing its final drain.
+	c.checkpointWG.Add(1)
 	c.mu.RUnlock()
+	defer c.checkpointWG.Done()
 
 	return c.checkpoint(ctx)
 }
 
+// pendingCommit is a partition position selected for a commit sweep.
+type pendingCommit struct {
+	stream    string
+	partition int32
+	sub       *subscription
+	offset    int64
+}
+
+// checkpoint runs one recoverable offset commit sweep. It is safe for
+// concurrent callers: sweeps are serialized and each partition's committed
+// watermark only advances, so interleaved position updates can never cause a
+// request to carry an offset below an already successfully committed one.
 func (c *Consumer) checkpoint(ctx context.Context) error {
-	cursors := make(map[string]map[int32]cursor)
+	c.commitMu.Lock()
+	defer c.commitMu.Unlock()
+
+	var pending []pendingCommit
 	c.subscriptions.Range(func(key, value interface{}) bool {
 		var (
 			stream, partition = parseSubscriptionKey(key.(string))
 			subscription      = value.(*subscription)
-			offset            = atomic.LoadInt64(&subscription.offset)
+			current           = atomic.LoadInt64(&subscription.offset)
 		)
-		if offset == -1 {
+		if current == -1 {
+			// No message has been processed for this partition yet.
 			return true
 		}
-		lastCommittedOffset := atomic.LoadInt64(&subscription.lastCommittedOffset)
-		if lastCommittedOffset == offset {
+		committed := atomic.LoadInt64(&subscription.lastCommittedOffset)
+		// Never commit a position older than the last acknowledged offset.
+		// Message offsets only move forward, but this guard makes the monotonic
+		// invariant explicit under concurrent advancement and commit reads.
+		offset := current
+		if offset < committed {
+			offset = committed
+		}
+		if offset == committed {
+			// Already durably committed and the position has not advanced.
 			return true
 		}
-		streamCursors, ok := cursors[stream]
-		if !ok {
-			streamCursors = make(map[int32]cursor)
-			cursors[stream] = streamCursors
-		}
-		streamCursors[partition] = cursor{sub: subscription, offset: offset}
+		pending = append(pending, pendingCommit{
+			stream:    stream,
+			partition: partition,
+			sub:       subscription,
+			offset:    offset,
+		})
 		return true
 	})
 
-	for stream, partitions := range cursors {
-		for partition, cursor := range partitions {
-			if err := c.client.SetCursor(ctx, c.cursorID(), stream, partition, cursor.offset); err != nil {
-				return err
-			}
-			atomic.StoreInt64(&cursor.sub.lastCommittedOffset, cursor.offset)
-		}
+	if len(pending) == 0 {
+		return nil
 	}
-	return nil
+
+	// Commit in a stable order so partial-failure behavior and the recorded
+	// request sequence are deterministic.
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].stream != pending[j].stream {
+			return pending[i].stream < pending[j].stream
+		}
+		return pending[i].partition < pending[j].partition
+	})
+
+	var commitErrs []error
+	for _, p := range pending {
+		if err := c.client.SetCursor(ctx, c.cursorID(), p.stream, p.partition,
+			p.offset); err != nil {
+			// Keep the old committed watermark so this partition is selected
+			// again by the next sweep; continue with the other partitions.
+			commitErrs = append(commitErrs, fmt.Errorf(
+				"failed to commit offset %d for stream %s partition %d: %w",
+				p.offset, p.stream, p.partition, err))
+			continue
+		}
+		atomic.StoreInt64(&p.sub.lastCommittedOffset, p.offset)
+	}
+	return errors.Join(commitErrs...)
 }
 
 // Close the consumer and remove them from the consumer group.
+//
+// Shutdown is ordered so that offset commits stay recoverable: the background
+// assignment loop and the auto-checkpoint loop are stopped first and waited
+// for; any manual Checkpoint already in flight is also drained; then Close
+// performs the final checkpoint sweep itself. The final sweep attempts every
+// partition with a pending position and returns the aggregated commit error to
+// the caller (rather than swallowing it). The consumer leaves the group even
+// if the final commit fails. Once Close returns, no checkpoint loop or
+// checkpoint call can issue a new SetCursor request.
 func (c *Consumer) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -337,8 +405,41 @@ func (c *Consumer) Close() error {
 	default:
 	}
 
-	ctx := context.Background()
-	err := c.client.doResilientRPC(ctx, func(client proto.APIClient) error {
+	// Cancel the context driving the assignment loop and every partition
+	// subscription stream, and signal the auto-checkpoint loop to exit.
+	if c.cancelCtx != nil {
+		c.cancelCtx()
+	}
+	c.ctx = nil
+	close(c.closed)
+
+	// Wait for the background loops to stop. In particular, a checkpoint
+	// tick that was in flight has finished by now and can no longer issue
+	// commits.
+	c.wg.Wait()
+
+	// Wait for manual Checkpoint calls that passed their state check before
+	// Close acquired the write lock. Their Add happened under the read lock,
+	// so no new call can join this Wait once we hold the write lock.
+	c.checkpointWG.Wait()
+
+	// The final drain is owned by Close so its result is observed and returned.
+	// Subscriptions are still present; successful partitions are skipped by
+	// the watermark check and failed partitions are retried here.
+	checkpointErr := c.checkpoint(context.Background())
+
+	// Always leave the group so the coordinator releases the membership, even
+	// when the final offset drain failed.
+	leaveErr := c.leaveConsumerGroup(context.Background())
+
+	c.resetSubscriptions()
+
+	return errors.Join(checkpointErr, leaveErr)
+}
+
+// leaveConsumerGroup removes the consumer from its consumer group.
+func (c *Consumer) leaveConsumerGroup(ctx context.Context) error {
+	return c.client.doResilientRPC(ctx, func(client proto.APIClient) error {
 		_, err := client.LeaveConsumerGroup(ctx,
 			&proto.LeaveConsumerGroupRequest{
 				GroupId:    c.groupID,
@@ -347,34 +448,22 @@ func (c *Consumer) Close() error {
 		)
 		return err
 	})
-	if err != nil {
-		return err
-	}
-
-	if c.ctx != nil {
-		c.cancelCtx()
-		c.ctx = nil
-	}
-	close(c.closed)
-	c.wg.Wait()
-	// Only now: the final checkpoint (checkpointLoop) commits the offsets of
-	// the subscriptions.
-	c.resetSubscriptions()
-	return nil
 }
 
+// checkpointLoop periodically commits advanced positions. Commit errors are
+// not delivered asynchronously: checkpoint attempts every partition, advances
+// only the successful watermarks, and leaves failed partitions pending so the
+// next tick retries them. The loop exits as soon as Close signals c.closed;
+// Close performs the final drain and reports its error.
 func (c *Consumer) checkpointLoop() {
-	closed := false
+	ticker := time.NewTicker(c.opts.AutoCheckpointInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-c.closed:
-			closed = true
-		case <-time.After(c.opts.AutoCheckpointInterval):
-		}
-		// I'm not sure if there's much we can do with the error?
-		_ = c.checkpoint(context.Background())
-		if closed {
 			return
+		case <-ticker.C:
+			_ = c.checkpoint(context.Background())
 		}
 	}
 }
