@@ -95,6 +95,13 @@ type TunnelInstance struct {
 	DownloadURL       string
 	DownloadTimeout   time.Duration
 	DownloadMinSize   int64
-	cancelFunc        context.CancelFunc
-	checkerDone       chan struct{}
+
+	// generation is the configuration generation that created this instance.
+	// When the instance is later replaced or removed it is entered into the
+	// manager's retired set, and its checker's metrics guard then drops every
+	// write, so an in-flight check from an old generation can never recreate
+	// its xray_tunnel_* series after metric cleanup.
+	generation  uint64
+	cancelFunc  context.CancelFunc
+	checkerDone chan struct{}
 }

@@ -129,6 +129,19 @@ var (
 		},
 	)
 
+	// ExporterConfigGeneration tracks the generation of the currently applied
+	// tunnel set. It advances only when that set changes after a full candidate
+	// starts successfully. A rejected/rolled-back reload, or an identical
+	// re-application that reuses every instance, must not change it, so scrapes
+	// can verify metrics converge with the tunnels actually running. Starts at
+	// 0 until the first successful apply.
+	ExporterConfigGeneration = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "xray_exporter_config_generation",
+			Help: "Monotonic generation of the currently applied tunnel set; unchanged by failed reloads and identical re-applications",
+		},
+	)
+
 	// ExporterBuildInfo holds build information with version, go_version,
 	// and commit labels. Value is always 1.
 	ExporterBuildInfo = prometheus.NewGaugeVec(
@@ -165,6 +178,7 @@ func init() {
 	prometheus.MustRegister(ExporterConfigReloadTotal)
 	prometheus.MustRegister(ExporterConfigReloadErrorsTotal)
 	prometheus.MustRegister(ExporterTunnelsConfigured)
+	prometheus.MustRegister(ExporterConfigGeneration)
 	prometheus.MustRegister(exporterUptimeSeconds)
 	prometheus.MustRegister(ExporterBuildInfo)
 }
@@ -194,6 +208,12 @@ func IncConfigReloadErrorsTotal() { ExporterConfigReloadErrorsTotal.Inc() }
 
 // SetTunnelsConfigured sets the number of currently configured tunnels.
 func SetTunnelsConfigured(count int) { ExporterTunnelsConfigured.Set(float64(count)) }
+
+// IncConfigGeneration advances the process-wide configuration generation once
+// per successfully applied change. It is global and monotonic, so distinct
+// TunnelManager instances (e.g. after a probing restart) never publish a
+// smaller generation. Rejected or rolled-back reloads do not call it.
+func IncConfigGeneration() { ExporterConfigGeneration.Inc() }
 
 // ErrorReasons lists all known error reason categories used in
 // xray_tunnel_error_total. Keep in sync with ClassifyError.

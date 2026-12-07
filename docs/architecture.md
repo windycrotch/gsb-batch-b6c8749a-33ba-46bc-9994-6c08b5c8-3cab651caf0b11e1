@@ -85,11 +85,18 @@ All Prometheus metrics ([metrics.md](./metrics.md)) and optional Pushgateway pus
 
 ## Hot reload
 
-On config file change (fsnotify) or subscription update, old and new tunnels are compared. Unchanged instances are **reused** — an Xray instance is not recreated unless necessary (port conflicts). Validation runs **before** stopping existing tunnels (`ValidateTunnels`) so a bad reload is rejected without dropping running tunnels. Metrics of removed tunnels are cleaned via `CleanupRemovedTunnelMetrics`.
+A configuration change (YAML edit or scheduled subscription refresh) is applied as one transaction by `TunnelManager.reloadConfigContext`, which is fully serialized by `reloadMu` — a hot reload and a refresh can never apply the same config concurrently; callers queue and each applies against the state committed by its predecessor.
+
+Transaction guarantees:
+
+- **All-or-nothing candidate.** The merged candidate (YAML static tunnels + each source's fresh staged response or its last-good list) is validated and started before anything running is touched. A source with neither a staged response nor a last-good list rejects the whole candidate. Subscription working copies (`pending`) and the running tunnel set commit only after every new tunnel is listening; a failed reconcile stops only the tunnels it created, leaving the old set, its occupied ports, and the configuration generation untouched.
+- **No half new set or released old port.** `reconcile` starts all new Xray instances first while the old set keeps running. Only then does it swap `tm.instances` under `mu`, advance the generation, and retire removed instances. Rollback on any start failure never stops an old instance.
+- **Stale checks cannot repopulate cleaned series.** Each `TunnelInstance` carries the generation that created it. Removed instances are marked `retired` before their checker is stopped and joined, and an `instanceMetricsGuard` drops every metric write from a retired instance. Metric series (`CleanupRemovedTunnelMetrics`) are deleted only after the checker goroutine has exited, and same-name/same-label tunnels present in the new set keep their series.
+- **Observable convergence.** `xray_exporter_config_generation` advances exactly when the tunnel *set* changes after a successful full apply (never on failure, rollback, or an identical re-application), and `xray_exporter_tunnels_configured` reflects the committed set, so a scrape can confirm the running tunnels match the applied configuration and that a failed reload left the set untouched.
 
 ### Subscription refresh
 
-A serialized refresh resolves only due sources, retaining a last-good response per source in memory. New sources without a usable response reject the update; failures for cached sources retain their running tunnels. Response state commits only after the complete candidate configuration starts successfully. Source identity includes request options but excludes the refresh interval.
+A serialized refresh resolves only due sources, retaining a last-good response per source in memory. New sources without a usable response reject the update; failures for cached sources retain their running tunnels and reuse the last-good list. Staged responses are promoted to last-good only at the commit point (after the complete candidate configuration starts), so a rejected candidate never mutates the accepted cache. Source identity includes request options but excludes the refresh interval.
 
 The watcher runs even when no subscriptions exist and wakes on config changes. Desired source schedules are tracked separately from the applied tunnel configuration, so a newly added source retries automatically if its first request fails. Adding the first source or changing intervals does not require a restart. Reconciliation fingerprints effective tunnel settings (and native file contents), reuses unchanged instances, and allocates free ports for changed instances. A changed tunnel cannot replace another running instance on the same explicit SOCKS port; use a different port or restart.
 

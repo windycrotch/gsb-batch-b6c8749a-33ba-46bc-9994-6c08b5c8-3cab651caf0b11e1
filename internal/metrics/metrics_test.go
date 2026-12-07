@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 )
 
@@ -440,6 +441,18 @@ func TestExporterInternalMetrics_InMetricsOutput(t *testing.T) {
 		if !strings.Contains(bodyStr, metric) {
 			t.Errorf("metrics output should contain %s", metric)
 		}
+	}
+}
+
+// TestIncConfigGenerationMonotonic verifies the applied-configuration
+// generation only moves forward, which is what lets scrapes distinguish a
+// successful apply from a rejected or rolled-back reload.
+func TestIncConfigGenerationMonotonic(t *testing.T) {
+	before := testutil.ToFloat64(ExporterConfigGeneration)
+	IncConfigGeneration()
+	IncConfigGeneration()
+	if got := testutil.ToFloat64(ExporterConfigGeneration); got != before+2 {
+		t.Fatalf("generation = %v, want %v", got, before+2)
 	}
 }
 

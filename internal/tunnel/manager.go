@@ -26,6 +26,15 @@ type TunnelManager struct {
 	sources       map[string]subscriptionState
 	desiredConfig *config.Config
 	fingerprints  map[*TunnelInstance]string
+	// generation is the configuration generation of the currently applied
+	// tunnel set. It advances only inside a successful reconcile; a rejected
+	// reload leaves it untouched. Guarded by mu.
+	generation uint64
+	// retired holds instances superseded by a newer generation whose checker
+	// goroutines may still be draining. Writes from retired checkers are
+	// dropped so a stale check cannot recreate cleaned-up metric series.
+	// Guarded by mu.
+	retired       map[*TunnelInstance]struct{}
 	changed       chan struct{}
 	instances     []*TunnelInstance
 	NextSocksPort int
@@ -38,7 +47,39 @@ type TunnelManager struct {
 // Pass nil for defaults; the caller (cmd/exporter) should inject production
 // implementations.
 func NewTunnelManager(checker HealthChecker, mu MetricsUpdater) *TunnelManager {
-	return &TunnelManager{checker: checker, metrics: mu, sources: make(map[string]subscriptionState), fingerprints: make(map[*TunnelInstance]string), changed: make(chan struct{}, 1)}
+	return &TunnelManager{checker: checker, metrics: mu, sources: make(map[string]subscriptionState), fingerprints: make(map[*TunnelInstance]string), retired: make(map[*TunnelInstance]struct{}), changed: make(chan struct{}, 1)}
+}
+
+// isRetired reports whether ti belongs to a generation that was committed and
+// then replaced or removed.
+func (tm *TunnelManager) isRetired(ti *TunnelInstance) bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	_, retired := tm.retired[ti]
+	return retired
+}
+
+// instanceMetricsGuard suppresses metric writes from a checker goroutine whose
+// tunnel instance has been retired by a newer configuration generation.
+type instanceMetricsGuard struct {
+	ti   *TunnelInstance
+	tm   *TunnelManager
+	next MetricsUpdater
+}
+
+func (g *instanceMetricsGuard) Update(name string, ml MetricLabels, result CheckResult) {
+	if g.tm.isRetired(g.ti) {
+		slog.Debug("dropping stale check result from retired tunnel generation", "tunnel", name, "generation", g.ti.generation)
+		return
+	}
+	g.next.Update(name, ml, result)
+}
+
+func (g *instanceMetricsGuard) RecordError(name string, ml MetricLabels, err error) {
+	if g.tm.isRetired(g.ti) {
+		return
+	}
+	g.next.RecordError(name, ml, err)
 }
 
 // InitTunnel creates and starts a single tunnel instance from config.
@@ -470,8 +511,21 @@ func (tm *TunnelManager) reloadConfig(configFile string) error {
 	return tm.reloadConfigContext(context.Background(), configFile, false)
 }
 
-// reloadConfigContext serializes file changes and subscription refreshes. File
-// changes reuse cached responses; scheduled refreshes fetch only due sources.
+// reloadConfigContext applies one configuration change as a single transaction.
+// The whole call is serialized by reloadMu, so a hot reload and a scheduled
+// subscription refresh can never apply the same config concurrently: callers
+// queue and each applies against the state committed by the previous one.
+// File changes reuse cached responses; scheduled refreshes fetch only due
+// sources.
+//
+// Atomicity: fetched subscription lists, YAML static tunnels, and the tunnel
+// set finally started either all take effect or the previously applied state
+// stays fully intact. A failed fetch reuses the source's last-good list, and a
+// source with neither a staged response nor a last-good list rejects the whole
+// candidate. Subscription working copies (pending) and the running tunnel set
+// commit only after reconcile starts every new tunnel; a failed reconcile rolls
+// back the tunnels it created and never touches the accepted cache, ports of
+// the old set, or the configuration generation.
 func (tm *TunnelManager) reloadConfigContext(ctx context.Context, configFile string, refresh bool) (err error) {
 	tm.reloadMu.Lock()
 	defer tm.reloadMu.Unlock()
@@ -497,6 +551,10 @@ func (tm *TunnelManager) reloadConfigContext(ctx context.Context, configFile str
 	if tm.sources == nil {
 		tm.sources = make(map[string]subscriptionState)
 	}
+	// pending holds the per-source working copies that become the new last-good
+	// state only after every source resolves and the complete tunnel set starts
+	// successfully. tm.sources is not mutated by candidate building, so a
+	// failure leaves the accepted cache exactly as it was.
 	pending := make(map[string]subscriptionState)
 	names := make(map[string]string)
 	var activeNames []string
@@ -547,22 +605,27 @@ func (tm *TunnelManager) reloadConfigContext(ctx context.Context, configFile str
 				state.staged = tunnels
 				state.stagedAt = state.lastAttempt
 			}
+			// Persist attempt scheduling and the staged payload, but never the
+			// promotion of staged data — that happens only at the commit point.
 			tm.sources[key] = state
 		}
-		// Preserve successful responses across other sources' retry deadlines,
-		// but promote them to last-good only after the entire candidate applies.
+		// Build this source's contribution to the candidate without touching the
+		// accepted cache: a fresh staged response wins, otherwise last-good is
+		// reused. The promotion stays confined to the local working copy.
+		candidateTunnels := state.tunnels
 		if len(state.staged) != 0 {
+			candidateTunnels = state.staged
 			state.tunnels = state.staged
 			state.lastSuccess = state.stagedAt
 			state.staged = nil
 			state.stagedAt = time.Time{}
 		}
-		if len(state.tunnels) == 0 {
+		if len(candidateTunnels) == 0 {
 			unresolved = fmt.Errorf("subscription %d has no usable cached response", i+1)
 			continue
 		}
 		pending[key] = state
-		for _, tunnel := range state.tunnels {
+		for _, tunnel := range candidateTunnels {
 			config.ApplyTunnelDefaults(&tunnel, cfg.Defaults)
 			cfg.Tunnels = append(cfg.Tunnels, tunnel)
 		}
@@ -583,13 +646,25 @@ func (tm *TunnelManager) reloadConfigContext(ctx context.Context, configFile str
 	if err := tm.reconcile(ctx, cfg); err != nil {
 		return err
 	}
+	// Commit point: every source resolved and the whole tunnel set is running.
+	// Only now do staged responses become last-good and removed sources leave
+	// the cache, so refresh state and running tunnels change atomically.
 	tm.sources = pending
 	metrics.CleanupSubscriptionMetrics(activeNames)
 	return nil
 }
 
-// reconcile starts only changed tunnels and keeps the old set intact if a new
-// instance cannot start. Ports still owned by the old set remain reserved.
+// reconcile converges the running tunnel set with cfg in one transaction.
+// All new tunnels are started first (and their checker goroutines attached)
+// while the old set keeps running and holding its ports. Only after every new
+// instance is listening does it commit: the configuration generation advances,
+// retained instances are re-stamped with the new generation, removed instances
+// are marked retired, and tm.instances swaps atomically under mu. If any new
+// tunnel fails to start, rollback stops only the instances created by this
+// call; the old set, its ports, the metric series, and the generation are all
+// unchanged. Removed checkers are joined before their series are deleted, and
+// the retired set additionally drops writes from any check still in flight, so
+// an old generation can never repopulate cleaned-up xray_tunnel_* metrics.
 func (tm *TunnelManager) reconcile(ctx context.Context, cfg *config.Config) error {
 	tm.mu.RLock()
 	old := append([]*TunnelInstance(nil), tm.instances...)
@@ -662,9 +737,31 @@ func (tm *TunnelManager) reconcile(ctx context.Context, cfg *config.Config) erro
 		checkCtx, cancel := context.WithCancel(ctx)
 		ti.cancelFunc = cancel
 		ti.checkerDone = make(chan struct{})
-		go func() { defer close(ti.checkerDone); RunTunnelChecker(checkCtx, ti, tm.checker, tm.metrics) }()
+		// Writes from this checker are suppressed once reconcile retires the
+		// instance, so a draining check cannot repopulate cleaned-up series.
+		guarded := &instanceMetricsGuard{ti: ti, tm: tm, next: tm.metrics}
+		go func() { defer close(ti.checkerDone); RunTunnelChecker(checkCtx, ti, tm.checker, guarded) }()
+	}
+	var removed []*TunnelInstance
+	for _, ti := range old {
+		if !retained[ti] {
+			removed = append(removed, ti)
+		}
 	}
 	tm.mu.Lock()
+	// The generation identifies the running tunnel *set*, so it advances only
+	// when that set actually changes. Re-applying an identical configuration
+	// reuses every instance and must not bump it, which lets a scrape treat a
+	// steady generation as proof the running tunnels were never torn down.
+	setChanged := len(created) > 0 || len(removed) > 0
+	nextGeneration := tm.generation
+	if setChanged {
+		nextGeneration = tm.generation + 1
+		tm.generation = nextGeneration
+		for _, ti := range next {
+			ti.generation = nextGeneration
+		}
+	}
 	tm.instances = next
 	tm.config = cfg
 	tm.fingerprints = keys
@@ -672,16 +769,33 @@ func (tm *TunnelManager) reconcile(ctx context.Context, cfg *config.Config) erro
 	for occupied[tm.NextSocksPort] {
 		tm.NextSocksPort++
 	}
-	tm.mu.Unlock()
-	var removed []*TunnelInstance
-	for _, ti := range old {
-		if !retained[ti] {
-			removed = append(removed, ti)
-		}
+	for _, ti := range removed {
+		// Retire under the lock before stopping checkers or deleting
+		// series: any check in flight becomes unable to write immediately.
+		tm.retired[ti] = struct{}{}
 	}
+	tm.mu.Unlock()
+	// Join checker goroutines before metric cleanup, so no goroutine outlives
+	// the series it writes. On failure the old set was never touched.
 	StopTunnels(removed)
+	// Every removed checker has now exited, so its guard can never fire again;
+	// drop the bookkeeping to keep retired bounded across long-running reloads.
+	tm.mu.Lock()
+	for _, ti := range removed {
+		delete(tm.retired, ti)
+	}
+	tm.mu.Unlock()
 	CleanupRemovedTunnelMetrics(removed, next)
 	metrics.SetTunnelsConfigured(len(next))
+	if setChanged {
+		metrics.IncConfigGeneration()
+	}
+	slog.Info("applied tunnel configuration",
+		"generation", nextGeneration,
+		"changed", setChanged,
+		"tunnels", len(next),
+		"started", len(created),
+		"removed", len(removed))
 	return nil
 }
 
@@ -774,6 +888,9 @@ func RunProbing(ctx context.Context, configFile string, checker HealthChecker, m
 	tunnelManager.mu.Lock()
 	finalInstances := tunnelManager.instances
 	tunnelManager.instances = nil
+	for _, ti := range finalInstances {
+		tunnelManager.retired[ti] = struct{}{}
+	}
 	tunnelManager.mu.Unlock()
 
 	StopTunnels(finalInstances)

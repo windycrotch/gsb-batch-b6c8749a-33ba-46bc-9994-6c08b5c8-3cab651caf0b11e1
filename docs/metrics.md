@@ -49,6 +49,7 @@ Produced by `metrics.ClassifyError`:
 | `xray_exporter_config_reload_total` | counter | — | Configuration reload attempts |
 | `xray_exporter_config_reload_errors_total` | counter | — | Configuration reload errors |
 | `xray_exporter_tunnels_configured` | gauge | — | Current number of configured tunnels |
+| `xray_exporter_config_generation` | gauge | — | Monotonic generation of the currently applied tunnel *set*; increments only when the set actually changes (a tunnel starts or is removed) after a full candidate succeeds, so it stays unchanged across failed/rolled-back reloads and identical re-applications |
 
 ## Subscription metrics
 
