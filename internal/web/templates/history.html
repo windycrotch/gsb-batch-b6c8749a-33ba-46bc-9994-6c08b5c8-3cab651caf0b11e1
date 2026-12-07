@@ -1,0 +1,39 @@
+{{define "title"}}Palier: history{{end}}
+{{define "section"}}history{{end}}
+{{define "mainclass"}}cozy{{end}}
+{{define "marks"}}{{range .}}<i class="{{.Mark}}">{{.Stack}}</i>{{end}}{{end}}
+{{define "entry"}}<li><time class="when" datetime="{{.Started}}">{{.At.Format "15:04"}}</time><span class="node {{.Mark}}"></span><article class="entry {{.Mark}}">
+<div class="top-row"><a class="name" href="/stacks/{{.Stack}}">{{.Stack}}</a>{{if .DryRun}}<span class="chip">dry run</span>{{end}}{{template "pill" .Status}}<a class="ref when" href="/runs/{{.ID}}">run {{.ID}}</a></div>
+{{with .Moves}}<ul class="moves">{{range .}}<li><span class="svc">{{.Service}}</span> {{.From}}{{range .Hops}} <span class="faint">→</span> <span{{if .Undone}} class="not"{{end}}>{{.To}}</span>{{end}}</li>{{end}}</ul>{{end}}
+{{with firstLine .Error}}<p class="err">{{.}}</p>{{end}}
+<div class="foot">{{if and (gt (len .Steps) 1) (not .DryRun) (ne .Status "abandoned")}}{{template "stairs" .}}{{end}}{{if not .DryRun}}<span>{{len .Steps}} step{{plural (len .Steps)}}</span>{{end}}<span>{{if eq .Author "auto"}}automatic apply{{else}}started by {{.Author}}{{end}}</span><span>{{if eq .Status "running"}}running for {{end}}{{span .Took}}</span>{{range .Backups}}<span>{{if .Error}}backup of {{.Service}} failed{{else}}{{.Kind}} of {{.Service}}, {{size .Size}}{{end}}</span>{{end}}</div>
+</article></li>{{end}}
+{{define "content"}}
+<div class="head">
+<p class="kicker">{{.Name}}{{with .Touched}} · {{.}} stack{{plural .}} updated{{end}}{{with .Stack}} · stack {{.}}{{end}}</p>
+<h1>{{if .Total}}{{.Total}} update{{plural .Total}} {{.When}}.{{else}}No update {{.When}}.{{end}}</h1>
+<div class="range">
+<nav class="seg" aria-label="Period">{{range .Tabs}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>{{end}}</nav>
+<div class="period"><a class="btn" href="{{.Prev}}" aria-label="Previous {{.Range}}">‹</a><span class="name">{{.Name}}</span>{{with .Next}}<a class="btn" href="{{.}}" aria-label="Next {{$.Range}}">›</a>{{else}}<span class="btn" aria-disabled="true">›</span>{{end}}</div>
+</div>
+{{with .Summary}}<p class="lede">{{.}}</p>{{end}}
+</div>
+{{with .Error}}<p class="notice bad">{{.}}</p>{{end}}
+{{if .Total}}<div class="cards stats">
+<div class="panel pad stat"><span class="sub">Completed</span><span class="num">{{.Completed}}</span><span class="sub">of {{.Total}} update{{plural .Total}}</span></div>
+<div class="panel pad stat"><span class="sub">Rolled back or stopped</span><span class="num{{if .Back}} warn{{end}}">{{.Back}}</span><span class="sub{{if .Failed}} bad{{end}}">{{if .Failed}}{{.Failed}} failed, rollback incomplete{{else if .Back}}back at a verified step{{else}}nothing went back{{end}}</span></div>
+<div class="panel pad stat"><span class="sub">Services moved</span><span class="num">{{.Moved}}</span><span class="sub">across {{.Touched}} stack{{plural .Touched}}</span></div>
+<div class="panel pad stat"><span class="sub">Median duration</span><span class="num">{{or .Median "–"}}</span><span class="sub">{{with .Longest}}longest: {{.}}{{else}}no completed update{{end}}</span></div>
+</div>{{end}}
+<section class="panel pad md activity" aria-labelledby="activity">
+<div class="top-row"><h2 class="eyebrow" id="activity">Activity</h2><div class="legend"><span><i></i>Completed</span><span><i class="warn"></i>Rolled back or stopped</span><span><i class="bad"></i>Failed</span><span><i class="none"></i>Abandoned</span><span><i class="dry"></i>Dry run</span></div></div>
+<div><div class="rhythm {{.Range}}" style="--n:{{len .Buckets}}">{{range .Buckets}}{{if .Href}}<a href="{{.Href}}" title="{{.Title}}" aria-label="{{.Title}}"{{if .Today}} class="today"{{end}}>{{template "marks" .Entries}}</a>{{else}}<span title="{{.Title}}" class="{{if .Today}}today{{end}}{{if .Later}} later{{end}}"></span>{{end}}{{end}}</div>
+<div class="axis {{.Range}}" style="--n:{{len .Buckets}}" aria-hidden="true">{{range .Buckets}}<span class="{{if .Monday}}mark{{end}}{{if .Today}} today{{end}}">{{.Label}}</span>{{end}}</div></div>
+</section>
+<section class="section" aria-labelledby="timeline">
+<div class="top-row"><h2 class="eyebrow" id="timeline">Timeline <span class="count">{{.Count}}</span></h2>
+<form class="filter" method="get" action="/history"><span class="small-print">Times in UTC</span><input type="hidden" name="range" value="{{.Range}}"><input type="hidden" name="at" value="{{.At}}"><select name="stack" aria-label="Stack" hx-get="/history" hx-trigger="change" hx-include="closest form" hx-replace-url="true"><option value="">All stacks</option>{{range .Stacks}}<option{{if eq . $.Stack}} selected{{end}}>{{.}}</option>{{end}}</select></form></div>
+{{if .Days}}<div class="days">{{range .Days}}<div id="d-{{.ID}}"><h3 class="day">{{.Title}}{{with .Sub}}<span>{{.}}</span>{{end}}</h3><ol class="tl">{{range .Entries}}{{template "entry" .}}{{end}}</ol></div>{{end}}
+{{with .Hidden}}<a class="btn more" href="{{$.All}}">Show {{.}} earlier run{{plural .}}</a>{{end}}</div>{{else}}<div class="panel empty">No run in this period.</div>{{end}}
+</section>
+{{end}}

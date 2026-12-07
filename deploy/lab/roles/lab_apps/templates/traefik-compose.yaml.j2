@@ -1,0 +1,28 @@
+# Started by the Palier bench; version pinned in deploy/lab/versions.yml.
+name: traefik
+
+services:
+  traefik:
+    image: {{ traefik.image }}:{{ traefik.tag }}
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --api.insecure=true
+    ports:
+      - "80:80"
+      - "{{ topology.ports.rowvoyage }}:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - traefik
+    labels:
+      - palier.auto=off
+
+networks:
+  traefik:
+    external: true

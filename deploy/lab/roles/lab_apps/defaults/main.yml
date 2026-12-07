@@ -1,0 +1,22 @@
+---
+lab_apps_reset: false
+lab_apps_address: "{{ topology.vm.address }}"
+gitlab_root_password: palier-lab-password
+immich_admin_email: admin@palier.lab
+immich_admin_password: palier-lab-password
+outline_secret_key: "{{ 'palier-lab-outline-secret-key' | hash('sha256') }}"
+outline_utils_secret: "{{ 'palier-lab-outline-utils-secret' | hash('sha256') }}"
+outline_db_password: palier-lab-password
+lab_apps_files:
+  - {name: gitlab, files: [{src: gitlab-compose.yaml.j2, dest: compose.yaml}]}
+  - {name: immich, files: [{src: immich-compose.yaml.j2, dest: docker-compose.yml}, {src: immich.env.j2, dest: .env}]}
+  - {name: vaultwarden, files: [{src: vaultwarden-compose.yaml.j2, dest: compose.yaml}]}
+  - {name: nginx, files: [{src: nginx-compose.yaml.j2, dest: compose.yaml}]}
+  - {name: whoami, files: [{src: whoami-compose.yaml.j2, dest: compose.yaml}]}
+  - {name: outline, files: [{src: outline-compose.yaml.j2, dest: compose.yaml}]}
+  - {name: uptimekuma, files: [{src: uptimekuma-compose.yaml.j2, dest: compose.yaml}]}
+  - {name: pgcoll, files: [{src: pgcoll-compose.yaml.j2, dest: compose.yaml}, {src: pgcoll-seed.sql.j2, dest: seed.sql}]}
+  - {name: mariadb, files: [{src: mariadb-compose.yaml.j2, dest: compose.yaml}, {src: shop-seed.sql.j2, dest: seed.sql}]}
+  - {name: mysql, files: [{src: mysql-compose.yaml.j2, dest: compose.yaml}, {src: shop-seed.sql.j2, dest: seed.sql}]}
+  - {name: traefik, files: [{src: traefik-compose.yaml.j2, dest: compose.yaml}]}
+  - {name: rowvoyage, files: [{src: rowvoyage-compose.yaml.j2, dest: compose.yaml}, {src: rowvoyage.env.j2, dest: .env}]}

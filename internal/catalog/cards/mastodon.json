@@ -1,0 +1,49 @@
+{
+  "id": "mastodon",
+  "images": [
+    "ghcr.io/mastodon/mastodon",
+    "docker.io/tootsuite/mastodon"
+  ],
+  "excerpts": [
+    {
+      "url": "https://docs.joinmastodon.org/admin/upgrading/",
+      "text": "You can safely skip deploying every single PATCH level (see above) version release when upgrading from an old version. You do not need to individually deploy them all. However, you should deploy at least one release from every MINOR version series. Most importantly, keep track of the instructions with each release or collection of releases. Most instructions overlap, you just need to make sure you execute everything at least once."
+    }
+  ],
+  "stops": [
+    "3.0",
+    "3.1",
+    "3.2",
+    "3.3",
+    "3.4",
+    "3.5",
+    "3.6",
+    "3.7",
+    "3.8",
+    "3.9",
+    "4.0",
+    "4.1",
+    "4.2",
+    "4.3",
+    "4.4",
+    "4.5",
+    "4.6",
+    "4.7",
+    "4.8",
+    "4.9",
+    "5.0",
+    "5.1",
+    "5.2",
+    "5.3",
+    "5.4",
+    "5.5",
+    "5.6",
+    "5.7",
+    "5.8",
+    "5.9"
+  ],
+  "bulk": [
+    "/mastodon/public/system",
+    "/opt/mastodon/public/system"
+  ]
+}

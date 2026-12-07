@@ -1,0 +1,18 @@
+name: palier
+
+services:
+  palier:
+    image: palier:local
+    restart: unless-stopped
+    group_add:
+      - ${DOCKER_GID:?}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - palier-data:/var/lib/palier
+    read_only: true
+    cap_drop: [ALL]
+    # The palier binary holds these as file capabilities, which no-new-privileges would cancel.
+    cap_add: [CHOWN, DAC_OVERRIDE]
+
+volumes:
+  palier-data: {}

@@ -1,0 +1,31 @@
+{{define "stairs"}}{{$v := .}}<ol class="stairs" aria-hidden="true" style="--n:{{len .Steps}}">{{range $i, $s := .Steps}}<li{{if lt $i $v.StepsDone}} class="done"{{else if eq $i $v.StepsDone}}{{if eq $v.Status "running"}} class="current"{{else if or (eq $v.Status "rolled_back") (eq $v.Status "failed")}} class="failed"{{end}}{{end}} style="--i:{{inc $i}}"></li>{{end}}</ol>{{end}}
+{{define "pill"}}<span class="pill {{tone .}}">{{capital (label .)}}</span>{{end}}
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>{{block "title" .}}Palier{{end}}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%230F1211'/%3E%3Cpath d='M3 19h5v-5h5V9h5V5' fill='none' stroke='%235FD4B1' stroke-width='2.4' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="{{asset "app.css"}}">
+<script src="{{asset "htmx.min.js"}}" defer></script>
+<script src="{{asset "idiomorph-ext.min.js"}}" defer></script>
+<script src="{{asset "app.js"}}" defer></script>
+</head>
+<body class="on-{{block "section" .}}stacks{{end}}">
+{{block "page" .}}<div id="page" hx-ext="morph" hx-get="" hx-select="#page" hx-target="this" hx-swap="morph" hx-trigger="every {{block "poll" .}}{{if scanning}}3{{else}}30{{end}}{{end}}s">
+<header class="top">
+<a class="brand" href="/"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square"><path d="M2 19h5v-5h5V9h5V4h3"/></svg>Palier</a>
+<nav aria-label="Main"><a href="/"{{if eq section "stacks"}} aria-current="page"{{end}}>Stacks</a><a href="/history"{{if eq section "history"}} aria-current="page"{{end}}>History</a><a href="/settings"{{if eq section "settings"}} aria-current="page"{{end}}>Settings</a></nav>
+<div class="end">
+<span>{{if queued}}Scan queued{{else if scanning}}Scanning…{{else if (scanned).IsZero}}First scan in progress{{else}}Last scan {{since scanned}}{{end}}</span>
+<form method="post" action="/scan" hx-post="/scan" hx-replace-url="true"><button type="submit"{{if scanning}} disabled{{end}}>Scan now</button></form>
+{{if signout}}<a href="/auth/logout">Sign out</a>{{end}}
+</div>
+</header>
+<main class="{{block "mainclass" .}}{{end}}">{{template "content" .}}</main>
+</div>{{end}}
+</body>
+</html>
+{{end}}

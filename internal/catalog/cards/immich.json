@@ -1,0 +1,18 @@
+{
+  "id": "immich",
+  "images": [
+    "ghcr.io/immich-app/immich-server",
+    "ghcr.io/immich-app/immich-machine-learning"
+  ],
+  "excerpts": [
+    {
+      "url": "https://docs.immich.app/administration/postgres-standalone",
+      "text": "Immich is known to work with Postgres versions >= 14, < 20."
+    }
+  ],
+  "bulk": [
+    "/usr/src/app/upload",
+    "/data",
+    "/cache"
+  ]
+}

@@ -1,0 +1,140 @@
+{{define "title"}}Palier: {{.Stack.Name}}{{end}}
+{{define "poll"}}{{$n := 30}}{{if or scanning .At.IsZero (eq .State "analyzing with AI")}}{{$n = 3}}{{end}}{{with .Runs}}{{if eq (index . 0).Status "running"}}{{$n = 3}}{{end}}{{end}}{{$n}}{{end}}
+{{define "content"}}
+{{$last := false}}{{range .Runs}}{{if and (not $last) (not .DryRun)}}{{$last = .}}{{end}}{{end}}
+{{$live := false}}{{if $last}}{{if eq $last.Status "running"}}{{$live = true}}{{end}}{{end}}
+<nav class="trail" aria-label="Breadcrumb"><a href="/">Stacks</a><span>{{.Stack.Name}}</span></nav>
+<div class="head">
+<h1>{{.Stack.Name}}</h1>
+<span class="pill {{tone .State}}">{{if $live}}{{$k := inc $last.StepsDone}}{{if gt $k (len $last.Steps)}}{{$k = len $last.Steps}}{{end}}Updating, step {{$k}} of {{len $last.Steps}}{{else}}{{capital .State}}{{end}}</span>
+{{if $live}}<div class="end follow"><a class="btn primary" href="/runs/{{$last.ID}}">Follow run {{$last.ID}}</a></div>{{else if not .Stack.Observed}}{{$up := false}}{{$down := false}}{{range .Stack.Services}}{{if eq .State "running"}}{{$up = true}}{{else}}{{$down = true}}{{end}}{{end}}<div class="end follow actions">
+{{if $down}}<form class="ctl" method="post" action="/stacks/{{.Stack.Name}}/start" hx-post="/stacks/{{.Stack.Name}}/start" hx-replace-url="true" hx-disabled-elt=".ctl button"><button>Start</button></form>{{end}}
+{{if $up}}<form class="ctl" method="post" action="/stacks/{{.Stack.Name}}/restart" hx-post="/stacks/{{.Stack.Name}}/restart" hx-replace-url="true" hx-disabled-elt=".ctl button"><button>Restart</button></form><form class="ctl" method="post" action="/stacks/{{.Stack.Name}}/stop" hx-post="/stacks/{{.Stack.Name}}/stop" hx-replace-url="true" hx-disabled-elt=".ctl button"><button>Stop</button></form>{{end}}
+<form method="post" action="/stacks/{{.Stack.Name}}/scan" hx-post="/stacks/{{.Stack.Name}}/scan" hx-replace-url="true"><button{{if scanning}} disabled{{end}}>Scan this stack</button></form></div>{{end}}
+<p class="meta">{{with .Stack.WorkingDir}}{{.}}{{end}}{{range .Stack.ConfigFiles}} · {{base .}}{{end}} · {{if .At.IsZero}}first scan in progress{{else}}last scan {{since .At}}{{end}}</p>
+</div>
+{{with .Error}}<p class="notice bad">{{.}}</p>{{end}}
+{{if eq .State "analyzing with AI"}}<p class="notice info">The AI is reading the release notes and preparing the plan of this stack. The page updates by itself.</p>{{end}}
+{{with .Postponed}}<p class="notice info">Automatic apply postponed until {{.}}.</p>{{end}}
+{{range .Stack.Errors}}<p class="notice bad">{{.}}</p>{{end}}
+
+{{with $last}}{{if or (eq $.State "failed") (eq $.State "rolled back") (eq $.State "stopped") (eq $.State "abandoned")}}
+<section id="outcome" class="panel pad {{if eq .Status "failed"}}bad tint{{else}}warn{{end}}"><div class="top-row">
+<div class="grow"><p>{{if eq .Status "failed"}}The update failed and the rollback did not complete: the stack may not be back at its checkpoint.{{else if eq .Status "rolled_back"}}The update was rolled back. The stack is back at its last verified step; the update is still to do.{{else if eq .Status "stopped"}}The update stopped after a verified step. The next steps wait.{{else}}The update was abandoned before anything changed.{{end}}</p>
+{{with firstLine .Error}}<p class="sub wrap">{{.}}</p>{{end}}</div>
+<a class="btn primary" href="/runs/{{.ID}}">Open run {{.ID}}</a>
+</div></section>
+{{end}}{{end}}
+
+{{if $live}}{{$l := line $}}{{with $last}}
+<section id="path" class="panel pad lg" aria-label="Upgrade path">
+<div class="top-row">
+<div><div class="eyebrow">Upgrade path</div><p class="big">{{$l.Running}}{{with $l.Target}} <span class="faint">→</span> {{.}}{{end}}</p></div>
+<p class="muted">{{.StepsDone}} step{{plural .StepsDone}} verified, 1 in progress, {{$y := sub (sub (len .Steps) .StepsDone) 1}}{{if lt $y 0}}{{$y = 0}}{{end}}{{$y}} to come · started by {{.Author}} {{elapsed .Started ""}} ago</p>
+</div>
+{{template "stairs" .}}
+<div class="cards halves">
+{{with $.Now}}<div><span class="sub">Right now</span><p class="wrap">{{.}}</p></div>{{end}}
+<div><span class="sub">If this step fails</span><p>Palier puts the whole stack back at its last verified step: Compose files, images and volumes.</p></div>
+</div>
+</section>
+{{end}}{{end}}
+
+<div class="split">
+<div class="main">
+{{with .Record}}<section id="plan" class="panel" aria-labelledby="plan-title">
+<div class="bar"><h2 id="plan-title">Plan</h2><span class="hint">{{if eq .Source "ai"}}AI plan{{else}}Plan computed from versions only{{end}}, confirmed {{since .Created}}</span></div>
+{{with .Plan}}<div class="inset">
+{{if or $.Auto $.AutoWhy}}<p class="muted">{{if $.Auto}}Automatic apply will pick it up.{{else}}No automatic apply: {{$.AutoWhy}}.{{end}}</p>{{end}}
+{{with .Refined}}<p class="muted">{{.}}</p>{{end}}
+{{if not .Steps}}<p class="muted">Nothing to apply{{if .Incomplete}}:{{else}}.{{end}}</p>{{with .Incomplete}}<ul class="muted">{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}{{end}}
+{{with .Suspicious}}<div class="notice bad">The release notes contain text that seems written to steer an AI; the plan waits for you:<ul>{{range .}}<li>“{{.}}”</li>{{end}}</ul></div>{{end}}
+{{if .Steps}}{{with .Incomplete}}<div class="notice bad">Incomplete plan, it will not be applied:<ul>{{range .}}<li>{{.}}</li>{{end}}</ul></div>{{end}}{{end}}
+{{with .Withheld}}<div class="notice info">Versions left out:<ul>{{range .}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
+{{if and .Steps (not $live)}}<div class="actions">
+<form method="post" action="/stacks/{{$.Stack.Name}}/dry-run"><button>Dry run</button></form>
+{{if not .Incomplete}}<form method="post" action="/stacks/{{$.Stack.Name}}/apply"><button class="primary">Apply plan</button></form>{{end}}
+</div>{{end}}
+</div>
+{{range $i, $s := .Steps}}<div class="row top{{if and $live (eq $i $last.StepsDone)}} cur{{end}}">
+<span class="no">{{inc $i}}</span>
+<div class="chg">{{range .Changes}}<span>{{.Service}} {{.From}} → {{.To}}</span>{{end}}{{with .StopDuring}}<span class="sub">Stopped during the step: {{join .}}</span>{{end}}</div>
+<div class="grow"><p class="muted">{{.Why}}</p><div class="actions"><span class="pill {{tone .Risk}}">risk: {{label .Risk}}</span><span class="pill {{tone .Reversible}}">reversible: {{label .Reversible}}</span></div></div>
+{{if $live}}{{if lt $i $last.StepsDone}}<span class="state done"><svg class="tick" aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3.2L13 5"/></svg>Verified</span>{{else if eq $i $last.StepsDone}}<span class="pill run">In progress</span>{{else}}<span class="faint">To come</span>{{end}}{{end}}
+{{if or .Operations .Gate .Facts}}<div class="detail">
+{{with .Operations}}<ol class="ops">{{range .}}<li><code class="chip">{{.Op}}</code><span>{{with .Service}}{{.}}{{end}}{{with .Services}} {{join .}}{{end}}{{with .Image}} {{.}}{{end}}{{with .Tag}}:{{.}}{{end}}{{with .ToImage}} to {{.}}{{end}}{{with .ToTag}}:{{.}}{{end}}{{with .CheckRef}} {{.}}{{end}}{{with .Seconds}} {{.}} s{{end}}{{range .Edits}} · {{.Action}}{{with .Name}} {{.}}{{end}}{{with .Value}} = {{.}}{{end}}{{with .NewName}} → {{.}}{{end}}{{end}}</span></li>{{end}}</ol>{{end}}
+{{with .Gate}}{{if eq .Op "exec_check"}}<p class="small-print">Gate: {{.CheckRef}} on {{.Service}}.</p>{{end}}{{end}}
+{{with .Facts}}<details><summary>{{len .}} quoted fact{{if gt (len .) 1}}s{{end}}</summary>
+{{range .}}<figure class="quote"><figcaption>Quoted from the release notes</figcaption><blockquote>{{.Quote}}</blockquote>
+<p class="small-print"><strong>{{.Category}}</strong>, {{.Service}} {{.Version}}{{with .Dependency}}, {{.}}{{end}}{{with .MinVersion}} min {{.}}{{end}}{{with .MaxVersion}} max {{.}}{{end}} · <a href="{{.SourceURL}}" rel="noreferrer noopener">source</a></p></figure>{{end}}
+</details>{{end}}
+</div>{{end}}
+</div>{{end}}{{end}}
+</section>{{end}}
+<section id="services" class="section"><h2>Services</h2>
+<div class="panel"><div class="scroll">
+<div class="row tbl cols-services cap"><span>Service</span><span>Running</span><span>State</span><span>Upgrade path</span></div>
+{{range .Stack.Services}}<div class="row tbl cols-services{{if ne .State "running"}} bad{{end}}">
+<div><strong>{{.Name}}</strong><span class="sub">{{label .Role}}</span>{{with .DependsOn}}<span class="sub">depends on {{join .}}</span>{{end}}{{range .URLs}}<a class="sub url" href="{{.}}" title="{{.}}" rel="noreferrer noopener" target="_blank">{{.}}</a>{{end}}{{range .Ports}}{{$u := portURL $.Host .}}<a class="sub url" href="{{$u}}" title="{{$u}}" rel="noreferrer noopener" target="_blank">{{$u}}</a>{{end}}</div>
+<div><span class="mono">{{.Tag}}</span><span class="sub mono wrap">{{.Image}}</span>
+{{if and .Version (ne .Version .Tag)}}<span class="sub">version {{.Version}}, read from {{if eq .VersionSource "digest"}}the digest{{else if eq .VersionSource "annotation"}}the registry's OCI annotation{{else}}the OCI label{{end}}</span>{{end}}
+{{with .Maturation}}<span class="sub">Maturation {{.}}, set by the palier.maturation label.</span>{{end}}{{if eq .VersionSource "image"}}<span class="sub">No version published: the image is compared by digest and build date.</span>{{end}}{{if .Republished}}<span class="sub">Tag republished in the registry with different content: this is not a new version.</span>{{end}}</div>
+<div><span class="state{{if ne .State "running"}} bad{{end}}">{{.State}}</span>{{with .Health}}<span class="sub">{{.}}</span>{{end}}{{if .Restarts}}<span class="sub">{{.Restarts}} restart{{plural .Restarts}}</span>{{end}}
+{{if not (or $live $.Stack.Observed)}}<div class="actions tight">{{if eq .State "running"}}<form class="ctl" method="post" action="/stacks/{{$.Stack.Name}}/restart" hx-post="/stacks/{{$.Stack.Name}}/restart" hx-replace-url="true" hx-disabled-elt=".ctl button"><input type="hidden" name="service" value="{{.Name}}"><button class="small">Restart</button></form><form class="ctl" method="post" action="/stacks/{{$.Stack.Name}}/stop" hx-post="/stacks/{{$.Stack.Name}}/stop" hx-replace-url="true" hx-disabled-elt=".ctl button"><input type="hidden" name="service" value="{{.Name}}"><button class="small">Stop</button></form>{{else}}<form class="ctl" method="post" action="/stacks/{{$.Stack.Name}}/start" hx-post="/stacks/{{$.Stack.Name}}/start" hx-replace-url="true" hx-disabled-elt=".ctl button"><input type="hidden" name="service" value="{{.Name}}"><button class="small">Start</button></form>{{end}}</div>{{end}}</div>
+<div class="col">{{$path := crumbs . $.Record}}{{if .BuiltLocally}}<span class="muted">built locally: no registry to check</span>{{else if .NotInRegistry}}<span class="muted">not in its registry: built locally, or private without credentials</span>{{else if .DetectionError}}<span class="muted">versions unknown</span>{{else if $.At.IsZero}}<span class="muted">checking versions</span>{{else if gt (len $path) 1}}
+<ol class="path" aria-label="Upgrade path of {{.Name}}">{{range $i, $c := $path}}<li{{if eq $i 0}} class="from"{{else if $c.Last}} class="last"{{else if $c.Stop}} class="stop" title="Required stop"{{end}}>{{$c.Tag}}</li>{{end}}</ol>
+{{else if and .Available $.Record}}<span class="muted">stays on {{or .Version .Tag}}: the plan does not change it</span>{{else}}<span class="muted">up to date</span>{{end}}
+{{with .Available}}<details><summary>{{len .}} newer version{{plural (len .)}}</summary><p class="small-print mono">{{range $i, $r := .}}{{if $i}}, {{end}}{{$r.Tag}}{{end}}</p></details>{{end}}
+{{$svc := .}}{{with .Maturing}}<span class="muted">Maturing: {{range $i, $r := .}}{{if $i}}, {{end}}{{$r.Tag}}{{end}}</span>
+<div class="actions">{{range .}}<form method="post" action="/stacks/{{$.Stack.Name}}/accept" hx-post="/stacks/{{$.Stack.Name}}/accept" hx-replace-url="true"><input type="hidden" name="service" value="{{$svc.Name}}"><input type="hidden" name="version" value="{{.Tag}}"><button class="small">Take {{.Tag}} now</button></form>{{end}}</div>{{end}}
+{{with .DetectionError}}<span class="err">{{.}}</span>{{end}}
+{{with .NotesError}}<span class="err">{{.}}</span>{{end}}
+{{with .Hidden}}<details><summary>Removed from the notes before the AI read them</summary><p class="small-print">{{range $i, $h := .}}{{if $i}}<br>{{end}}{{$h}}{{end}}</p></details>{{end}}</div>
+</div>
+{{with .Advisories}}<div class="row"><details><summary><span class="pill bad">{{severities .}}</span></summary>
+<ul class="advs">{{range worstFirst .}}<li><span class="sev {{.Severity}}">{{or .Severity "unknown"}}</span><a href="{{.URL}}" rel="noreferrer noopener">{{with .CVE}}{{.}}{{else}}{{.ID}}{{end}}</a><span>{{.Summary}}</span></li>{{end}}</ul>
+</details></div>{{end}}
+{{end}}</div></div>
+{{if hasStop .Stack .Record}}<div class="legend"><ol class="path"><li class="stop">stop</li></ol><span>required stop from the catalog card; the last version of the path is the target.</span></div>{{end}}
+</section>
+</div>
+<aside id="side">
+<section class="panel"><h2>Automation</h2><div class="inset">
+<p class="muted">Automatic apply is on <code class="chip">{{(config).Auto}}</code>. It comes from <code class="chip">PALIER_AUTO</code>; a <code class="chip">palier.auto</code> label on a service overrides it.</p>
+{{with .Record}}{{if .Plan.Steps}}
+<details><summary>Postpone…</summary>
+<form class="field" method="post" action="/stacks/{{$.Stack.Name}}/postpone" hx-post="/stacks/{{$.Stack.Name}}/postpone" hx-replace-url="true"><label>Postpone automatic apply until<input type="date" name="until" required></label><button class="small">Postpone</button></form>
+</details>
+<details><summary>Ignore a version…</summary>
+<div class="actions">{{range .Plan.Steps}}{{range .Changes}}<form method="post" action="/stacks/{{$.Stack.Name}}/ignore" hx-post="/stacks/{{$.Stack.Name}}/ignore" hx-replace-url="true"><input type="hidden" name="service" value="{{.Service}}"><input type="hidden" name="version" value="{{.To}}"><button class="small">Ignore {{.Service}} {{.To}}</button></form>{{end}}{{end}}</div>
+</details>
+<details><summary>Go through a version…</summary>
+{{range $.Stack.Services}}{{if .Available}}<form class="field" method="post" action="/stacks/{{$.Stack.Name}}/via" hx-post="/stacks/{{$.Stack.Name}}/via" hx-replace-url="true"><input type="hidden" name="service" value="{{.Name}}"><label>{{.Name}} stops at<select name="version">{{range .Available}}<option>{{.Tag}}</option>{{end}}</select></label><button class="small">Add a step</button></form>{{end}}{{end}}
+</details>
+{{end}}{{end}}
+{{range $svc := .Stack.Services}}{{range .Via}}<form class="field" method="post" action="/stacks/{{$.Stack.Name}}/forget" hx-post="/stacks/{{$.Stack.Name}}/forget" hx-replace-url="true"><input type="hidden" name="service" value="{{$svc.Name}}"><input type="hidden" name="version" value="{{.}}"><p class="muted">The plan stops at {{$svc.Name}} {{.}}.</p><button class="small">Remove this step</button></form>{{end}}{{range .Ignored}}<form class="field" method="post" action="/stacks/{{$.Stack.Name}}/forget" hx-post="/stacks/{{$.Stack.Name}}/forget" hx-replace-url="true"><input type="hidden" name="service" value="{{$svc.Name}}"><input type="hidden" name="version" value="{{.}}"><p class="muted">{{$svc.Name}} {{.}} is ignored.</p><button class="small">Stop ignoring</button></form>{{end}}{{end}}
+</div></section>
+{{with .Runs}}<section class="panel runs"><h2>Runs</h2>
+{{range .}}<a class="row tbl cols-run" href="/runs/{{.ID}}"><span class="mono">{{.ID}}</span><span class="muted">by {{.Author}}<span class="sub">{{when .Started}}{{if .DryRun}} · dry run{{end}}</span></span>{{template "pill" .Status}}</a>
+{{end}}</section>{{end}}
+</aside>
+</div>
+{{with .Backups}}<section id="backups" class="section"><h2>Backups</h2>
+<div class="panel"><div class="scroll">
+<div class="row tbl cols-partial cap"><span>Service</span><span>Made</span><span>Backup</span></div>
+{{range .}}<div class="row tbl cols-partial">
+<div><strong>{{.Service}}</strong><span class="sub">{{.Kind}}{{with .Databases}}: {{join .}}{{end}}</span></div>
+<div>{{when .At}}<span class="sub">before run <a href="/runs/{{.Run}}">{{.Run}}</a></span></div>
+<div>{{if .Error}}<span class="pill bad">Failed</span><span class="sub">{{.Error}}</span>{{else}}<span class="mono">{{.Location}}</span><span class="sub">{{size .Size}} in {{.Seconds}} s, sha256 <span class="mono">{{.SHA256}}</span></span>{{end}}</div>
+</div>
+{{end}}</div></div>
+</section>{{end}}
+
+{{with .Stack.Unused}}<section id="volumes" class="section"><h2>Unused volumes</h2>
+<div class="panel"><div class="scroll">
+<div class="row tbl cols-partial cap"><span>Volume</span><span>Size</span><span>Location</span></div>
+{{range .}}<div class="row tbl cols-partial"><span class="mono">{{.Name}}</span><span>{{if ge .Size 0}}{{size .Size}}{{else}}not measured{{end}}</span><span class="mono faint">{{.Mountpoint}}</span></div>
+{{end}}</div></div>
+<p class="muted">Palier keeps them and never removes them: for instance the old volume of a database after a major upgrade.</p>
+</section>{{end}}
+{{end}}
