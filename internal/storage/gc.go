@@ -7,7 +7,8 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// StartGarbageCollector runs a background loop to clean up expired staging transactions.
+// StartGarbageCollector runs a background loop to clean up expired pending
+// chunked transactions.
 func (s *Storage) StartGarbageCollector(ctx context.Context, checkInterval time.Duration) {
 	log.Info().
 		Dur("interval", checkInterval).
@@ -33,39 +34,37 @@ func (s *Storage) StartGarbageCollector(ctx context.Context, checkInterval time.
 	}
 }
 
-// cleanupStaging removes expired items and returns the count of removed items.
+// cleanupStaging finalizes expired PENDING transactions: their chunk buffers are
+// released, the per-instance expiry counter is bumped and the records are kept
+// as aborted tombstones so late chunks/commits cannot resurrect them.
+// Terminal (committed/aborted) tombstones are intentionally retained for the
+// lifetime of the process as the idempotency/fencing memory.
+//
+// It returns the number of transactions expired in this run.
 func (s *Storage) cleanupStaging() int {
-	s.stagingMu.Lock()
-	defer s.stagingMu.Unlock()
-
-	// We need liveMu because we update stats in liveStore
-	s.liveMu.Lock()
-	defer s.liveMu.Unlock()
+	s.txnMu.Lock()
+	defer s.txnMu.Unlock()
 
 	now := time.Now()
-	removedCount := 0
+	expiredCount := 0
 
-	for key, item := range s.stagingStore {
-		if now.After(item.ExpiresAt) {
-			state, exists := s.liveStore[item.InstanceID]
-			if !exists {
-				state = &InstanceState{
-					IngestStats: IngestStats{},
-				}
-				s.liveStore[item.InstanceID] = state
-			}
-
-			state.IngestStats.ExpiredTransactions++
-			s.stagingSize -= item.ByteSize
-			delete(s.stagingStore, key)
-			removedCount++
-
-			log.Trace().
-				Str("txn", key).
-				Str("instance_id", item.InstanceID).
-				Msg("staging garbage collector drop transaction")
+	for key, txn := range s.txns {
+		if txn.Status != TxnPending {
+			continue
 		}
+		if !now.After(txn.ExpiresAt) {
+			continue
+		}
+
+		s.expireTxnLocked(txn)
+		expiredCount++
+
+		log.Trace().
+			Str("txn", key).
+			Str("instance_id", txn.InstanceID).
+			Uint64("seq", txn.Seq).
+			Msg("staging garbage collector drop transaction")
 	}
 
-	return removedCount
+	return expiredCount
 }

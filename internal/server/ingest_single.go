@@ -52,6 +52,10 @@ func (h *Handler) handleSingleShot(w http.ResponseWriter, r *http.Request) {
 
 	h.store.UpdateIngested(instanceID, metrics, readBytes, 1)
 
+	// The live view changed: drop cached public JSON for this instance and the
+	// aggregate endpoint so the new value is visible without waiting for TTL.
+	h.invalidatePublicCache(instanceID)
+
 	logger.Debug().
 		Str("instance_id", instanceID).
 		Int("families", len(metrics)).

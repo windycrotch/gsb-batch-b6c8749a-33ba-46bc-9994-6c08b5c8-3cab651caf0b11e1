@@ -16,16 +16,14 @@ type Exporter struct {
 	descIngestChunks  *prometheus.Desc
 	descIngestExpired *prometheus.Desc
 	descLastIngest    *prometheus.Desc
-	staleMultiplier   float64
-	minStaleAge       time.Duration
+	staleCfg          config.StaleConfig
 }
 
 // NewExporter creates a Prometheus collector for the internal storage state.
 func NewExporter(s *Storage, staleCfg config.StaleConfig) *Exporter {
 	return &Exporter{
-		store:           s,
-		staleMultiplier: staleCfg.StaleMultiplier,
-		minStaleAge:     staleCfg.MinStaleAge.ToDuration(),
+		store:    s,
+		staleCfg: staleCfg,
 		descIngestBytes: prometheus.NewDesc(
 			"metricz_ingest_bytes_total",
 			"Total bytes received from the instance via ingest API.",
@@ -102,19 +100,17 @@ func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
 			e.emitFamilies(ch, state.RConFamilies)
 		}
 
-		// state metric
+		// state metric. The staleness predicate is shared with the public
+		// /api/v1/status handler so both exits make the same expiry decision.
 		if state.IngestedFamilies != nil {
-			timeSince := now.Sub(state.LastIngestUpdate)
+			if IsInstanceStale(&state, e.staleCfg, now) {
+				threshold := StaleThreshold(&state, e.staleCfg)
 
-			calcThreshold := time.Duration(state.ScrapeInterval * e.staleMultiplier * float64(time.Second))
-			threshold := max(calcThreshold, e.minStaleAge)
-
-			if timeSince > threshold {
 				log.Warn().
 					Str("instance_id", instanceID).
-					Dur("since_update", timeSince).
+					Dur("since_update", now.Sub(state.LastIngestUpdate)).
 					Dur("threshold", threshold).
-					Dur("interval", time.Duration(state.ScrapeInterval)).
+					Dur("interval", time.Duration(state.ScrapeInterval)*time.Second).
 					Msg("ingest metrics are stale, resetting status to 0")
 
 				if state.CachedStatusFamily != nil {

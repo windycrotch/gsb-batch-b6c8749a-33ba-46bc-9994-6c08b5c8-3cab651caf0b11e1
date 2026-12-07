@@ -327,7 +327,7 @@ Used by the DayZ mod to push data.
 
 * `POST /api/v1/ingest/{instance_id}`
 * `POST /api/v1/ingest/{instance_id}/{txn_hash}/{seq_id}`
-* `POST /api/v1/commit/{txn_hash}`
+* `POST /api/v1/commit/{instance_id}/{txn_hash}`
 
 ## Install with Systemd
 

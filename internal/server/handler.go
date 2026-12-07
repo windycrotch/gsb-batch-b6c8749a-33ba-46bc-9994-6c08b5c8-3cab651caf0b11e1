@@ -30,6 +30,16 @@ func NewHandler(store *storage.Storage, cfg *config.Config) *Handler {
 	}
 }
 
+// invalidatePublicCache drops public status responses that may contain data
+// superseded by a newly applied ingest. Both the per-instance key and the
+// aggregate "all" key are affected. Called only after a successful state apply
+// (chunked commit or single-shot ingest); rejected/duplicate commits do not
+// invalidate so their cached views remain valid.
+func (h *Handler) invalidatePublicCache(instanceID string) {
+	h.publicCache.Delete(instanceID)
+	h.publicCache.Delete("all")
+}
+
 // RegisterPrivateRoutes registers authenticated ingest endpoints under /api/v1.
 func (h *Handler) RegisterPrivateRoutes(r chi.Router) {
 	// Apply Basic Auth to this group
