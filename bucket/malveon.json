@@ -1,0 +1,21 @@
+{
+    "version": "0.6.2",
+    "description": "Checks whether an AI coding agent's claimed-done work actually matches your plan, by reading the real code",
+    "homepage": "https://github.com/LadsonDavid/Malveon",
+    "license": { "identifier": "Proprietary", "url": "https://github.com/LadsonDavid/Malveon/blob/main/BETA-LICENSE.txt" },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/LadsonDavid/Malveon/releases/download/v0.6.2/malveon-windows-amd64.exe#/malveon.exe",
+            "hash": "a2d75ca2a755856c202ee835d27f00e2629023da8c235f14b0c926cfa0f96cc9"
+        }
+    },
+    "bin": "malveon.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/LadsonDavid/Malveon/releases/download/v$version/malveon-windows-amd64.exe#/malveon.exe"
+            }
+        }
+    }
+}

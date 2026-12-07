@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "malveon": {
+      "command": "npx",
+      "args": ["-y", "malveon@0.6.2", "mcp"]
+    }
+  }
+}
