@@ -48,8 +48,12 @@ func (s *DashboardService) GetAdminStats() (*DashboardStats, error) {
 		return nil, err
 	}
 
-	// Connected users (active VPN sessions)
-	if err := database.GetDB().Model(&models.VpnSession{}).Where("disconnected_at IS NULL").Count(&stats.ConnectedUsers).Error; err != nil {
+	// Connected users (active VPN sessions), counted per user to match the
+	// one-active-session-per-user invariant.
+	if err := database.GetDB().Model(&models.VpnSession{}).
+		Where("disconnected_at IS NULL").
+		Select("COUNT(DISTINCT user_id)").
+		Scan(&stats.ConnectedUsers).Error; err != nil {
 		return nil, err
 	}
 

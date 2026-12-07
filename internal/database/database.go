@@ -3,6 +3,7 @@ package database
 import (
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/config"
 	applogger "github.com/tldr-it-stepankutaj/openvpn-mng/internal/logger"
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/models"
@@ -68,7 +69,50 @@ func Migrate() error {
 		}
 	}
 
+	// Backfill active_user_id for sessions that were active before this column
+	// existed, so the unique index also protects legacy sessions. The backfill
+	// is done in Go rather than with a self-referencing UPDATE because MySQL
+	// rejects subqueries against the table being updated. Users that already
+	// have more than one active session (created before the invariant was
+	// introduced) are deliberately left untouched; their queries still
+	// collapse to the most recent session.
+	if err := backfillActiveSessionMarkers(); err != nil {
+		applogger.Warn("Could not backfill active session markers", "error", err)
+	}
+
 	applogger.Info("Database migrations completed")
+	return nil
+}
+
+// backfillActiveSessionMarkers fills active_user_id for active sessions that
+// predate the column. Each user is handled individually so duplicate legacy
+// active sessions can be skipped safely and the unique index is never violated.
+func backfillActiveSessionMarkers() error {
+	type activeCount struct {
+		UserID uuid.UUID
+		Count  int64
+	}
+	var counts []activeCount
+	if err := DB.Model(&models.VpnSession{}).
+		Select("user_id, COUNT(*) AS count").
+		Where("disconnected_at IS NULL").
+		Group("user_id").
+		Scan(&counts).Error; err != nil {
+		return err
+	}
+
+	for _, c := range counts {
+		if c.Count != 1 {
+			continue
+		}
+		// Only one session can be active for this user, so the conditional
+		// update can never collide with another row.
+		if err := DB.Model(&models.VpnSession{}).
+			Where("user_id = ? AND disconnected_at IS NULL AND active_user_id IS NULL", c.UserID).
+			Update("active_user_id", gorm.Expr("user_id")).Error; err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

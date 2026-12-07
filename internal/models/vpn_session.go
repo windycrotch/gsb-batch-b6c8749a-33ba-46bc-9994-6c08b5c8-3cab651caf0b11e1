@@ -30,6 +30,13 @@ type VpnSession struct {
 	BytesReceived    int64             `gorm:"default:0" json:"bytes_received"`
 	BytesSent        int64             `gorm:"default:0" json:"bytes_sent"`
 	DisconnectReason *DisconnectReason `gorm:"size:20" json:"disconnect_reason,omitempty"`
+
+	// ActiveUserID is set to the session's user ID while the session is active
+	// and cleared to NULL once it is disconnected. The unique index enforces the
+	// invariant "at most one active session per user" at the database level,
+	// including across multiple application instances. Multiple NULL values are
+	// allowed by every supported database, so finished sessions never collide.
+	ActiveUserID *uuid.UUID `gorm:"type:uuid;uniqueIndex:idx_vpn_sessions_active_user" json:"-"`
 }
 
 // BeforeCreate hook to generate UUID before creating a new session

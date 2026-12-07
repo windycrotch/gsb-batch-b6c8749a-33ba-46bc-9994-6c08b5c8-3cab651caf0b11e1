@@ -3,6 +3,7 @@ package testutil
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,14 +19,24 @@ import (
 // TestDB holds the test database connection
 var TestDB *gorm.DB
 
-// SetupTestDB initializes an in-memory SQLite database for testing
+// SetupTestDB initializes a SQLite database for testing. A per-test temporary
+// file is used rather than ":memory:" so that every pooled connection observes
+// the same database and concurrent tests exercise real row locking.
 func SetupTestDB(t *testing.T) *gorm.DB {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+	dsn := "file:" + filepath.Join(t.TempDir(), "test.db") + "?_busy_timeout=10000&_journal_mode=WAL"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
 		t.Fatalf("Failed to open test database: %v", err)
 	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("Failed to get underlying test database: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(10)
+	sqlDB.SetMaxIdleConns(10)
 
 	// Auto migrate all models
 	err = db.AutoMigrate(
@@ -192,14 +203,28 @@ func CreateTestNetwork(t *testing.T, createdBy uuid.UUID) *models.Network {
 	return network
 }
 
-// CreateTestVpnSession creates a test VPN session
+// CreateTestVpnSession creates a test VPN session. The session is active, so
+// it also claims the user's active-session slot.
 func CreateTestVpnSession(t *testing.T, userID uuid.UUID) *models.VpnSession {
+	return CreateTestVpnSessionWithState(t, userID, "10.8.0.100", "203.0.113.50", time.Now(), nil)
+}
+
+// CreateTestVpnSessionWithState creates a test VPN session with explicit
+// connection/disconnection state. A session is considered active when
+// disconnectedAt is nil; finished sessions leave the active slot free.
+func CreateTestVpnSessionWithState(t *testing.T, userID uuid.UUID, vpnIP, clientIP string, connectedAt time.Time, disconnectedAt *time.Time) *models.VpnSession {
 	session := &models.VpnSession{
-		ID:          uuid.New(),
-		UserID:      userID,
-		VpnIP:       "10.8.0.100",
-		ClientIP:    "203.0.113.50",
-		ConnectedAt: time.Now(),
+		ID:             uuid.New(),
+		UserID:         userID,
+		VpnIP:          vpnIP,
+		ClientIP:       clientIP,
+		ConnectedAt:    connectedAt,
+		DisconnectedAt: disconnectedAt,
+	}
+
+	if disconnectedAt == nil {
+		activeUserID := userID
+		session.ActiveUserID = &activeUserID
 	}
 
 	if err := TestDB.Create(session).Error; err != nil {

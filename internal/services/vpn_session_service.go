@@ -2,17 +2,27 @@ package services
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/database"
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/dto"
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/models"
+	"gorm.io/gorm"
 )
 
 var (
 	ErrSessionNotFound = errors.New("vpn session not found")
+	// ErrSessionCreateFailed is returned when a session could not be created
+	// and no concurrent winner became visible within the retry budget.
+	ErrSessionCreateFailed = errors.New("failed to create vpn session")
 )
+
+// maxCreateAttempts bounds the retry loop used to resolve concurrent
+// session creation for the same user.
+const maxCreateAttempts = 5
 
 // VpnSessionService provides VPN session services
 type VpnSessionService struct{}
@@ -86,57 +96,157 @@ func (s *VpnSessionService) GetByID(id uuid.UUID) (*models.VpnSession, error) {
 	return &session, nil
 }
 
-// Create creates a new VPN session
+// Create creates a VPN session for a user. A user may have at most one active
+// session: if the user already has one, the create call is treated as a
+// reconnect of that same connection and the existing session is returned
+// instead of inserting a new row. Concurrent creates for the same user are
+// serialized by the unique index on active_user_id; losers of the race re-read
+// and return the winner's session.
 func (s *VpnSessionService) Create(req *dto.CreateVpnSessionRequest) (*models.VpnSession, error) {
-	session := &models.VpnSession{
-		UserID:      req.UserID,
-		VpnIP:       req.VpnIP,
-		ClientIP:    req.ClientIP,
-		ConnectedAt: req.ConnectedAt,
+	db := database.GetDB()
+
+	var lastErr error
+	for attempt := 0; attempt < maxCreateAttempts; attempt++ {
+		if attempt > 0 {
+			// Wait a moment so a concurrent insert becomes visible before the
+			// next lookup/insert attempt.
+			time.Sleep(time.Duration(attempt) * 5 * time.Millisecond)
+		}
+
+		// Reuse an existing active session for this user if there is one.
+		existing, err := s.findActiveSessionByUserID(db, req.UserID)
+		if err == nil {
+			return s.GetByID(existing.ID)
+		}
+		if !errors.Is(err, ErrSessionNotFound) {
+			return nil, err
+		}
+
+		userID := req.UserID
+		session := &models.VpnSession{
+			UserID:       req.UserID,
+			VpnIP:        req.VpnIP,
+			ClientIP:     req.ClientIP,
+			ConnectedAt:  req.ConnectedAt,
+			ActiveUserID: &userID,
+		}
+
+		if createErr := db.Create(session).Error; createErr != nil {
+			lastErr = createErr
+			// Another request may have inserted the active session for this
+			// user between our lookup and our insert, in which case the
+			// unique index rejected this row. Return the winner's session if
+			// it is already visible; otherwise retry after a short delay.
+			if existing, findErr := s.findActiveSessionByUserID(db, req.UserID); findErr == nil {
+				return s.GetByID(existing.ID)
+			}
+			continue
+		}
+
+		// Reload with user
+		return s.GetByID(session.ID)
 	}
 
-	if err := database.GetDB().Create(session).Error; err != nil {
-		return nil, err
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrSessionCreateFailed, lastErr)
 	}
-
-	// Reload with user
-	return s.GetByID(session.ID)
+	return nil, ErrSessionCreateFailed
 }
 
-// Disconnect updates a VPN session with disconnect info
-func (s *VpnSessionService) Disconnect(id uuid.UUID, req *dto.UpdateVpnSessionRequest) (*models.VpnSession, error) {
-	session, err := s.GetByID(id)
+// findActiveSessionByUserID returns the active session for a user without
+// preloading the user relation.
+func (s *VpnSessionService) findActiveSessionByUserID(db *gorm.DB, userID uuid.UUID) (*models.VpnSession, error) {
+	var session models.VpnSession
+	err := db.Where("user_id = ? AND disconnected_at IS NULL", userID).
+		Order("connected_at DESC").
+		First(&session).Error
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrSessionNotFound
+		}
 		return nil, err
 	}
-
-	// Update disconnect info
-	session.DisconnectedAt = &req.DisconnectedAt
-	session.BytesReceived = req.BytesReceived
-	session.BytesSent = req.BytesSent
-	session.DisconnectReason = req.DisconnectReason
-
-	if err := database.GetDB().Save(session).Error; err != nil {
-		return nil, err
-	}
-
-	return session, nil
+	return &session, nil
 }
 
-// GetActiveSessions returns all active (not disconnected) sessions
+// Disconnect records the end of an active VPN session. The operation is
+// idempotent: if the session is already disconnected, the stored disconnect
+// time, traffic counters and reason are returned unchanged. The disconnect
+// time is never allowed to precede the connection time.
+func (s *VpnSessionService) Disconnect(id uuid.UUID, req *dto.UpdateVpnSessionRequest) (*models.VpnSession, error) {
+	db := database.GetDB()
+
+	var session models.VpnSession
+	if err := db.First(&session, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrSessionNotFound
+		}
+		return nil, err
+	}
+
+	// Already finished: repeated or late callbacks must not alter it.
+	if session.DisconnectedAt != nil {
+		return s.GetByID(id)
+	}
+
+	disconnectedAt := req.DisconnectedAt
+	if disconnectedAt.Before(session.ConnectedAt) {
+		disconnectedAt = session.ConnectedAt
+	}
+
+	// Conditional update: only the first callback for an active session can
+	// apply data. A concurrent duplicate sees zero affected rows and returns
+	// the already-stored values untouched.
+	result := db.Model(&models.VpnSession{}).
+		Where("id = ? AND disconnected_at IS NULL", id).
+		Updates(map[string]interface{}{
+			"disconnected_at":   disconnectedAt,
+			"bytes_received":    req.BytesReceived,
+			"bytes_sent":        req.BytesSent,
+			"disconnect_reason": req.DisconnectReason,
+			"active_user_id":    nil,
+		})
+	if result.Error != nil {
+		return nil, result.Error
+	}
+
+	// Whether we won the race or another callback already finished the
+	// session, return the persisted state.
+	return s.GetByID(id)
+}
+
+// GetActiveSessions returns all active (not disconnected) sessions. At most
+// one session per user is returned; if legacy data still contains duplicate
+// active rows, the most recently connected one is reported.
 func (s *VpnSessionService) GetActiveSessions() ([]models.VpnSession, error) {
 	var sessions []models.VpnSession
-	if err := database.GetDB().Preload("User").Where("disconnected_at IS NULL").Find(&sessions).Error; err != nil {
+	if err := database.GetDB().Preload("User").Where("disconnected_at IS NULL").Order("connected_at DESC").Find(&sessions).Error; err != nil {
 		return nil, err
 	}
-	return sessions, nil
+
+	seenUsers := make(map[uuid.UUID]struct{}, len(sessions))
+	active := make([]models.VpnSession, 0, len(sessions))
+	for _, session := range sessions {
+		if _, seen := seenUsers[session.UserID]; seen {
+			continue
+		}
+		seenUsers[session.UserID] = struct{}{}
+		active = append(active, session)
+	}
+	return active, nil
 }
 
 // GetActiveSessionByUserID returns the active session for a user (if any)
 func (s *VpnSessionService) GetActiveSessionByUserID(userID uuid.UUID) (*models.VpnSession, error) {
 	var session models.VpnSession
-	if err := database.GetDB().Preload("User").Where("user_id = ? AND disconnected_at IS NULL", userID).First(&session).Error; err != nil {
-		return nil, ErrSessionNotFound
+	if err := database.GetDB().Preload("User").
+		Where("user_id = ? AND disconnected_at IS NULL", userID).
+		Order("connected_at DESC").
+		First(&session).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrSessionNotFound
+		}
+		return nil, err
 	}
 	return &session, nil
 }
@@ -150,8 +260,12 @@ func (s *VpnSessionService) GetUsageStats() (*dto.VpnUsageStats, error) {
 		return nil, err
 	}
 
-	// Active sessions
-	if err := database.GetDB().Model(&models.VpnSession{}).Where("disconnected_at IS NULL").Count(&stats.ActiveSessions).Error; err != nil {
+	// Active sessions, counted per user so the figure matches the
+	// one-active-session-per-user invariant.
+	if err := database.GetDB().Model(&models.VpnSession{}).
+		Where("disconnected_at IS NULL").
+		Select("COUNT(DISTINCT user_id)").
+		Scan(&stats.ActiveSessions).Error; err != nil {
 		return nil, err
 	}
 
