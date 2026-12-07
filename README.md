@@ -154,6 +154,15 @@ After adding this line, remember to apply the changes by sourcing the file (e.g.
    - NOTE: This `make` target simply runs `go run .` on the project
    - Scribe-Server should now be running locally!
 
+   The `/packs/sqlite/list` and `/packs/sqlite/<name>.sqlite` endpoints serve
+   SQLite data packs through an atomic, generation-based release store: a
+   complete batch is staged privately, validated and switched with a single
+   pointer swap, so list and download always share one publication state and
+   in-flight downloads stay pinned to their generation. Run the repeatable
+   two-generation local sample with `make demo-pack-release` (or
+   `go run ./examples/packrelease-demo`); see [PACKS_RELEASE.md](./PACKS_RELEASE.md)
+   for the design, the `cmd/packpublish` publisher and the scenario tests.
+
 7. To generate the documentation for Scribe-Server, please run the following:
 
    ```bash

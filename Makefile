@@ -1,4 +1,4 @@
-.PHONY: clean build test test-cover check-coverage run fmt tidy install-tools generate generate-api generate-db execute-binary dev docs docs-serve migrate build-migrate update-data install-hooks lint
+.PHONY: clean build test test-cover check-coverage run fmt tidy install-tools generate generate-api generate-db execute-binary dev docs docs-serve migrate build-migrate update-data install-hooks lint demo-pack-release test-pack-release packpublish
 
 BINARY_NAME=./bin/scribe-server
 MIGRATE_BINARY=./bin/migrate-scribe-data
@@ -138,6 +138,19 @@ migrate: build-migrate
 update-data:
 	@chmod +x ./update_data.sh
 	@./update_data.sh
+
+# Build the atomic SQLite pack publisher CLI.
+packpublish:
+	go build -o ./bin/packpublish ./cmd/packpublish
+
+# Run the repeatable local atomic pack-release sample (two/three generations
+# in a fresh temp directory; covers switch success, rollback and concurrency).
+demo-pack-release:
+	go run ./examples/packrelease-demo
+
+# Run the pack-release unit, HTTP scenario and wiring tests with the race detector.
+test-pack-release:
+	go test -race -count=1 ./internal/packrelease/ ./api/ ./cmd/packpublish/ ./examples/packrelease-demo/
 
 # Install git hooks.
 install-hooks:

@@ -142,6 +142,18 @@ func setupStaticFiles(r *gin.Engine) {
 	sqlitePath := filepath.Join(absPath, "sqlite")
 	log.Printf("SQLite directory path: %s", sqlitePath)
 
+	// The SQLite list and download endpoints share one atomic release store.
+	// Batches are staged completely outside the served tree, committed as
+	// immutable generations and switched by a single pointer swap; both
+	// endpoints resolve the same Release snapshot per request.
+	packsHandler := setupPackReleaseStore(absPath, sqlitePath)
+	if packsHandler == nil {
+		// Store initialization failed and fatalf already reported it; in
+		// production fatalf exits. Skip registering pack routes so a mocked
+		// fatalf path cannot reach a nil handler.
+		return
+	}
+
 	// Single unified handler for all /packs/* routes.
 	r.GET("/packs/*filepath", func(c *gin.Context) {
 		path := c.Param("filepath")
@@ -153,40 +165,21 @@ func setupStaticFiles(r *gin.Engine) {
 		}
 
 		if path == "/sqlite/list" {
-			files, err := os.ReadDir(sqlitePath)
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not read directory"})
-				return
-			}
-			sqliteFiles := []string{}
-			for _, file := range files {
-				if !file.IsDir() && strings.HasSuffix(file.Name(), ".sqlite") {
-					sqliteFiles = append(sqliteFiles, file.Name())
-				}
-			}
-			c.JSON(http.StatusOK, sqliteFiles)
+			packsHandler.List(c)
 			return
 		}
 
 		if strings.HasPrefix(path, "/sqlite/") && strings.HasSuffix(path, ".sqlite") {
 			filename := strings.TrimPrefix(path, "/sqlite/")
 			// Prevent directory traversal.
-			if strings.Contains(filename, "..") || strings.Contains(filename, "/") {
+			if strings.Contains(filename, "..") || strings.Contains(filename, "/") || strings.Contains(filename, `\`) {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid filename"})
 				return
 			}
 
-			filePath := filepath.Join(sqlitePath, filename)
-			if _, err := os.Stat(filePath); os.IsNotExist(err) {
-				c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
-				return
-			}
-			// Set headers to force download.
-			c.Header("Content-Description", "File Transfer")
-			c.Header("Content-Transfer-Encoding", "binary")
-			c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-			c.Header("Content-Type", "application/x-sqlite3")
-			c.File(filePath)
+			// The handler resolves the file from the current shared release
+			// snapshot and streams the pinned open handle.
+			packsHandler.Download(c, filename)
 			return
 		}
 
