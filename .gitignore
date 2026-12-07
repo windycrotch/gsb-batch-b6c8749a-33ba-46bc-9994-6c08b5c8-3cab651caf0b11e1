@@ -1,0 +1,15 @@
+.env
+.env.dev
+.env.prod
+video/
+segments/
+hls_chunks/
+manifests/
+thumbnails/
+database.db
+main
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+tmp/
+.gitpod.yml
