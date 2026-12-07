@@ -1,6 +1,7 @@
 package sip
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -124,6 +125,115 @@ func (tm *TransactionManager) ReadResponse(branch string, timeout time.Duration)
 	case <-tm.done:
 		return nil, ErrTransactionStopped
 	}
+}
+
+// SendFinal sends req and waits for the first FINAL response (status code >= 200).
+// Provisional responses (1xx, e.g. 100 Trying) are consumed and skipped so the
+// caller never mistakes a provisional response for the registration result.
+//
+// It auto-generates a Via branch (and sets the Via header) when req has none,
+// registers the transaction under that branch and dispatches responses by branch.
+// The returned branch identifies the transaction; on success the transaction stays
+// in the pending table and the caller must call RemoveTx(branch) when the flow is
+// finished. On any error (send failure, context cancellation/deadline, manager
+// stop) the transaction is removed from the pending table before returning.
+//
+// The wait is interrupted by ctx cancellation/deadline and by Stop.
+func (tm *TransactionManager) SendFinal(ctx context.Context, req *Message, dst *net.UDPAddr) (*Message, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	tm.mu.Lock()
+	if tm.stopped {
+		tm.mu.Unlock()
+		return nil, "", ErrTransactionStopped
+	}
+
+	// Generate branch and set Via if not present.
+	branch := req.ViaBranch()
+	if branch == "" {
+		branch = generateBranch()
+		localAddr := tm.conn.LocalAddr().(*net.UDPAddr)
+		via := fmt.Sprintf("SIP/2.0/UDP %s:%d;branch=%s",
+			localAddr.IP.String(), localAddr.Port, branch)
+		req.SetHeader("Via", via)
+	}
+
+	// Register this transaction.
+	tx := &pendingTx{
+		respCh: make(chan *Message, 8), // buffer for provisional responses
+	}
+	tm.pending[branch] = tx
+	tm.mu.Unlock()
+
+	// Send the request. A closed connection yields an error here without
+	// writing to the closed socket (see Conn.Send).
+	if err := tm.conn.Send(req.Bytes(), dst); err != nil {
+		tm.removeTx(branch)
+		return nil, branch, err
+	}
+
+	// Drain provisional responses until the first final response.
+	for {
+		resp, err := tm.waitResponse(ctx, branch)
+		if err != nil {
+			// Terminal failure: make sure the transaction does not linger.
+			tm.removeTx(branch)
+			return nil, branch, err
+		}
+		if resp.StatusCode >= 200 {
+			return resp, branch, nil
+		}
+		// 1xx provisional (or any sub-200 response): keep waiting for final.
+	}
+}
+
+// waitResponse waits for the next response on the transaction's channel,
+// interruptible by ctx cancellation/deadline and by manager Stop.
+func (tm *TransactionManager) waitResponse(ctx context.Context, branch string) (*Message, error) {
+	tm.mu.Lock()
+	tx, ok := tm.pending[branch]
+	stopped := tm.stopped
+	tm.mu.Unlock()
+	if !ok {
+		// Stop replaces the pending map under the same lock that sets stopped,
+		// so a missing transaction after shutdown is a shutdown outcome rather
+		// than an internal error.
+		if stopped {
+			return nil, ErrTransactionStopped
+		}
+		return nil, errors.New("sip: no pending transaction for branch")
+	}
+
+	select {
+	case resp := <-tx.respCh:
+		return resp, nil
+	case <-tm.done:
+		return nil, ErrTransactionStopped
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// PendingCount returns the number of currently registered transactions.
+// It is mainly useful for tests and diagnostics.
+func (tm *TransactionManager) PendingCount() int {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	return len(tm.pending)
+}
+
+// PendingBranches returns a snapshot of the branches currently registered.
+// It is mainly useful for tests and diagnostics.
+func (tm *TransactionManager) PendingBranches() []string {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	branches := make([]string, 0, len(tm.pending))
+	for b := range tm.pending {
+		branches = append(branches, b)
+	}
+	return branches
 }
 
 // OnRequest registers a callback for incoming SIP requests (INVITE, BYE, etc.).

@@ -2,6 +2,7 @@ package sip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -80,10 +81,41 @@ func (c *Client) OnIncoming(fn func(*Message)) {
 	})
 }
 
-// SendRegister sends a REGISTER request.
-// Handles 401 auth challenges automatically.
-// Returns (response code, WWW-Authenticate or reason, error).
+// registerTimeout bounds a single SendRegister call when ctx carries no
+// deadline. It covers the initial REGISTER and the authenticated retry.
+// A deadline already present on ctx always wins (WithTimeout only shortens).
+const registerTimeout = 5 * time.Second
+
+// maxAuthRetries is the number of 401 challenge retries performed.
+const maxAuthRetries = 1
+
+// SendRegister sends a REGISTER request and drives the full registration
+// exchange to a deterministic result.
+//
+//   - Provisional responses (1xx, e.g. 100 Trying) are consumed while waiting
+//     for the final response; they are never returned as the registration
+//     result.
+//   - A 401 challenge triggers exactly one authenticated retry. The retry is a
+//     new transaction with a fresh Via branch and a strictly larger CSeq, but
+//     reuses the client's persistent Call-ID, so both requests belong to the
+//     same registration.
+//   - Every transaction created by the call (initial and retry) is removed from
+//     the transaction manager's pending table as soon as its final response is
+//     processed; deferred cleanup covers every error path as well, so no
+//     transaction is left behind.
+//   - Timeout (ctx deadline) and Client.Close interrupt the wait and return an
+//     error promptly. Close also guarantees no further request is written to
+//     the closed connection.
+//
+// It returns the final response status code and reason. When the 401 challenge
+// header cannot be parsed, the raw WWW-Authenticate value is returned as the
+// second result (historical behavior). A non-nil error indicates a transport,
+// timeout, cancellation or shutdown failure.
 func (c *Client) SendRegister(ctx context.Context) (int, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -91,42 +123,81 @@ func (c *Client) SendRegister(ctx context.Context) (int, string, error) {
 	}
 	c.mu.Unlock()
 
-	req := c.buildRequest("REGISTER", "sip:"+c.cfg.Domain, nil)
+	// Bound the whole exchange even when the caller supplied a context without
+	// a deadline; a caller deadline or cancellation is always respected.
+	regCtx, cancel := context.WithTimeout(ctx, registerTimeout)
+	defer cancel()
 
-	timeout := contextTimeout(ctx, 5*time.Second)
-	resp, err := c.tm.Send(req, c.cfg.ServerAddr, timeout)
-	if err != nil {
-		return 0, "", err
-	}
-	branch := req.ViaBranch()
-	defer c.tm.RemoveTx(branch)
-
-	// Handle 401 auth challenge.
-	if resp.StatusCode == 401 {
-		authHdr := resp.Header("WWW-Authenticate")
-		ch, err := ParseChallenge(authHdr)
-		if err != nil {
-			return 401, authHdr, nil
-		}
-		creds := &Credentials{
-			Username: c.cfg.Username,
-			Password: c.cfg.Password,
-		}
-		authVal := BuildAuthorization(ch, creds, "REGISTER", "sip:"+c.cfg.Domain)
-
-		// Retry with Authorization.
-		retry := c.buildRequest("REGISTER", "sip:"+c.cfg.Domain, map[string]string{
-			"Authorization": authVal,
-		})
-		resp, err = c.tm.Send(retry, c.cfg.ServerAddr, timeout)
-		if err != nil {
-			return 0, "", err
-		}
-		retryBranch := retry.ViaBranch()
-		defer c.tm.RemoveTx(retryBranch)
+	requestURI := "sip:" + c.cfg.Domain
+	creds := &Credentials{
+		Username: c.cfg.Username,
+		Password: c.cfg.Password,
 	}
 
-	return resp.StatusCode, resp.Reason, nil
+	var challenge *Challenge
+	// branches tracks every transaction this call created so the pending table
+	// is cleaned up on every return path.
+	branches := make([]string, 0, 2)
+	defer func() {
+		for _, branch := range branches {
+			c.tm.RemoveTx(branch)
+		}
+	}()
+
+	// attempt 0 sends the initial REGISTER without credentials.
+	// attempt 1 sends the retry carrying the Authorization header from 401.
+	for attempt := 0; attempt <= maxAuthRetries; attempt++ {
+		var extra map[string]string
+		if challenge != nil {
+			authVal := BuildAuthorization(challenge, creds, "REGISTER", requestURI)
+			extra = map[string]string{"Authorization": authVal}
+		}
+
+		req := c.buildRequest("REGISTER", requestURI, extra)
+
+		resp, branch, err := c.tm.SendFinal(regCtx, req, c.cfg.ServerAddr)
+		if err != nil {
+			return 0, "", normalizeRegisterError(err)
+		}
+		branches = append(branches, branch)
+
+		// This transaction has reached a final response; remove it from the
+		// pending table immediately. The deferred removal is a no-op backup.
+		c.tm.RemoveTx(branch)
+
+		if resp.StatusCode == 401 && challenge == nil {
+			authHdr := resp.Header("WWW-Authenticate")
+			ch, parseErr := ParseChallenge(authHdr)
+			if parseErr != nil {
+				// Preserve the historical behavior: surface the challenge header
+				// to the caller instead of attempting an unauthenticated retry.
+				return resp.StatusCode, authHdr, nil
+			}
+			challenge = ch
+			// Loop again: buildRequest increments the CSeq atomically and always
+			// uses c.callID, so the retry has a larger CSeq and the same Call-ID.
+			continue
+		}
+
+		return resp.StatusCode, resp.Reason, nil
+	}
+
+	// Unreachable: the loop returns on every final response or error.
+	return 0, "", errors.New("sip: registration exchange exhausted without a final result")
+}
+
+// normalizeRegisterError maps wait/transport errors into the registration
+// contract: a context deadline is reported as the transaction timeout sentinel
+// (so callers can compare with == or errors.Is against ErrTransactionTimeout).
+// Shutdown and cancellation errors are passed through unchanged.
+func normalizeRegisterError(err error) error {
+	if errors.Is(err, ErrTransactionStopped) || errors.Is(err, ErrTransactionTimeout) {
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrTransactionTimeout
+	}
+	return err
 }
 
 // SendKeepalive sends a CRLF NAT keepalive packet to the server.
