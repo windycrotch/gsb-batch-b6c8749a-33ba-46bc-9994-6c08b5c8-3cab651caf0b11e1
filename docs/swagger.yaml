@@ -1,0 +1,3156 @@
+basePath: /
+definitions:
+  dto.AddGroupToNetworkRequest:
+    properties:
+      group_id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+    required:
+    - group_id
+    type: object
+  dto.AddNetworkToGroupRequest:
+    properties:
+      network_id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+    required:
+    - network_id
+    type: object
+  dto.AddUserGroupRequest:
+    properties:
+      group_id:
+        type: string
+    required:
+    - group_id
+    type: object
+  dto.AddUserToGroupRequest:
+    properties:
+      user_id:
+        type: string
+    required:
+    - user_id
+    type: object
+  dto.AuditLogListResponse:
+    properties:
+      logs:
+        items:
+          $ref: '#/definitions/dto.AuditLogResponse'
+        type: array
+      page:
+        type: integer
+      page_size:
+        type: integer
+      total:
+        type: integer
+      total_pages:
+        type: integer
+    type: object
+  dto.AuditLogResponse:
+    properties:
+      action:
+        $ref: '#/definitions/models.AuditAction'
+      created_at:
+        type: string
+      details:
+        type: string
+      entity_id:
+        type: string
+      entity_type:
+        type: string
+      id:
+        type: string
+      ip_address:
+        type: string
+      new_values:
+        type: string
+      old_values:
+        type: string
+      user:
+        $ref: '#/definitions/dto.UserResponse'
+      user_agent:
+        type: string
+      user_id:
+        type: string
+    type: object
+  dto.CreateGroupRequest:
+    properties:
+      description:
+        maxLength: 500
+        type: string
+      name:
+        maxLength: 100
+        minLength: 2
+        type: string
+    required:
+    - name
+    type: object
+  dto.CreateNetworkRequest:
+    properties:
+      cidr:
+        example: 192.168.1.0/24
+        type: string
+      description:
+        example: Main office network segment
+        type: string
+      name:
+        example: Office Network
+        type: string
+    required:
+    - cidr
+    - name
+    type: object
+  dto.CreateUserRequest:
+    properties:
+      email:
+        maxLength: 255
+        type: string
+      first_name:
+        maxLength: 100
+        type: string
+      is_active:
+        type: boolean
+      last_name:
+        maxLength: 100
+        type: string
+      manager_id:
+        type: string
+      middle_name:
+        maxLength: 100
+        type: string
+      password:
+        minLength: 8
+        type: string
+      role:
+        allOf:
+        - $ref: '#/definitions/models.Role'
+        enum:
+        - USER
+        - MANAGER
+        - ADMIN
+      telephone:
+        maxLength: 50
+        type: string
+      username:
+        maxLength: 100
+        minLength: 3
+        type: string
+      valid_from:
+        $ref: '#/definitions/dto.DateOnly'
+      valid_to:
+        $ref: '#/definitions/dto.DateOnly'
+      vpn_ip:
+        maxLength: 45
+        type: string
+    required:
+    - email
+    - first_name
+    - last_name
+    - password
+    - role
+    - username
+    type: object
+  dto.CreateVpnSessionRequest:
+    properties:
+      client_ip:
+        maxLength: 45
+        type: string
+      connected_at:
+        type: string
+      user_id:
+        type: string
+      vpn_ip:
+        maxLength: 45
+        type: string
+    required:
+    - connected_at
+    - user_id
+    - vpn_ip
+    type: object
+  dto.CreateVpnTrafficStatsRequest:
+    properties:
+      bytes_received_delta:
+        type: integer
+      bytes_sent_delta:
+        type: integer
+      session_id:
+        type: string
+      timestamp:
+        type: string
+    required:
+    - session_id
+    - timestamp
+    type: object
+  dto.DateOnly:
+    properties:
+      time.Time:
+        type: string
+    type: object
+  dto.DefaultTemplateResponse:
+    properties:
+      template:
+        type: string
+    type: object
+  dto.ErrorResponse:
+    properties:
+      code:
+        type: integer
+      error:
+        type: string
+      message:
+        type: string
+    type: object
+  dto.GroupListResponse:
+    properties:
+      groups:
+        items:
+          $ref: '#/definitions/dto.GroupResponse'
+        type: array
+      page:
+        type: integer
+      page_size:
+        type: integer
+      total:
+        type: integer
+      total_pages:
+        type: integer
+    type: object
+  dto.GroupResponse:
+    properties:
+      created_at:
+        type: string
+      created_by:
+        type: string
+      description:
+        type: string
+      id:
+        type: string
+      name:
+        type: string
+      updated_at:
+        type: string
+      updated_by:
+        type: string
+    type: object
+  dto.LoginRequest:
+    properties:
+      password:
+        type: string
+      username:
+        type: string
+    required:
+    - password
+    - username
+    type: object
+  dto.LoginResponse:
+    properties:
+      expires_in:
+        description: in seconds
+        type: integer
+      token:
+        type: string
+      user:
+        $ref: '#/definitions/dto.UserResponse'
+    type: object
+  dto.NetworkBasicInfo:
+    properties:
+      cidr:
+        type: string
+      description:
+        type: string
+      id:
+        type: string
+      name:
+        type: string
+    type: object
+  dto.NetworkListResponse:
+    properties:
+      networks:
+        items:
+          $ref: '#/definitions/dto.NetworkResponse'
+        type: array
+      page:
+        example: 1
+        type: integer
+      page_size:
+        example: 20
+        type: integer
+      total:
+        example: 100
+        type: integer
+      total_pages:
+        example: 5
+        type: integer
+    type: object
+  dto.NetworkResponse:
+    properties:
+      cidr:
+        example: 192.168.1.0/24
+        type: string
+      created_at:
+        type: string
+      created_by:
+        type: string
+      description:
+        example: Main office network segment
+        type: string
+      groups:
+        items:
+          $ref: '#/definitions/dto.GroupResponse'
+        type: array
+      id:
+        example: 550e8400-e29b-41d4-a716-446655440000
+        type: string
+      name:
+        example: Office Network
+        type: string
+      updated_at:
+        type: string
+      updated_by:
+        type: string
+    type: object
+  dto.NextVPNIPResponse:
+    properties:
+      ip:
+        type: string
+    type: object
+  dto.SuccessResponse:
+    properties:
+      data: {}
+      message:
+        type: string
+    type: object
+  dto.UpdateGroupRequest:
+    properties:
+      description:
+        maxLength: 500
+        type: string
+      name:
+        maxLength: 100
+        minLength: 2
+        type: string
+    type: object
+  dto.UpdateNetworkRequest:
+    properties:
+      cidr:
+        example: 192.168.2.0/24
+        type: string
+      description:
+        example: Updated description
+        type: string
+      name:
+        example: Office Network Updated
+        type: string
+    type: object
+  dto.UpdatePasswordRequest:
+    properties:
+      current_password:
+        type: string
+      new_password:
+        minLength: 8
+        type: string
+    required:
+    - current_password
+    - new_password
+    type: object
+  dto.UpdateProfileRequest:
+    properties:
+      email:
+        maxLength: 255
+        type: string
+      first_name:
+        maxLength: 100
+        type: string
+      last_name:
+        maxLength: 100
+        type: string
+      middle_name:
+        maxLength: 100
+        type: string
+      telephone:
+        maxLength: 50
+        type: string
+    type: object
+  dto.UpdateUserRequest:
+    properties:
+      email:
+        maxLength: 255
+        type: string
+      first_name:
+        maxLength: 100
+        type: string
+      is_active:
+        type: boolean
+      last_name:
+        maxLength: 100
+        type: string
+      manager_id:
+        type: string
+      middle_name:
+        maxLength: 100
+        type: string
+      password:
+        minLength: 8
+        type: string
+      role:
+        allOf:
+        - $ref: '#/definitions/models.Role'
+        enum:
+        - USER
+        - MANAGER
+        - ADMIN
+      telephone:
+        maxLength: 50
+        type: string
+      username:
+        maxLength: 100
+        minLength: 3
+        type: string
+      valid_from:
+        $ref: '#/definitions/dto.DateOnly'
+      valid_to:
+        $ref: '#/definitions/dto.DateOnly'
+      vpn_ip:
+        maxLength: 45
+        type: string
+    type: object
+  dto.UpdateVpnSessionRequest:
+    properties:
+      bytes_received:
+        type: integer
+      bytes_sent:
+        type: integer
+      disconnect_reason:
+        $ref: '#/definitions/models.DisconnectReason'
+      disconnected_at:
+        type: string
+    required:
+    - disconnected_at
+    type: object
+  dto.UsedVPNIPsResponse:
+    properties:
+      ips:
+        items:
+          type: string
+        type: array
+    type: object
+  dto.UserGroupWithNetworks:
+    properties:
+      description:
+        type: string
+      id:
+        type: string
+      name:
+        type: string
+      networks:
+        items:
+          $ref: '#/definitions/dto.NetworkBasicInfo'
+        type: array
+    type: object
+  dto.UserGroupsResponse:
+    properties:
+      groups:
+        items:
+          $ref: '#/definitions/dto.UserGroupWithNetworks'
+        type: array
+    type: object
+  dto.UserListResponse:
+    properties:
+      page:
+        type: integer
+      page_size:
+        type: integer
+      total:
+        type: integer
+      total_pages:
+        type: integer
+      users:
+        items:
+          $ref: '#/definitions/dto.UserResponse'
+        type: array
+    type: object
+  dto.UserResponse:
+    properties:
+      created_at:
+        type: string
+      created_by:
+        type: string
+      email:
+        type: string
+      first_name:
+        type: string
+      id:
+        type: string
+      is_active:
+        type: boolean
+      last_name:
+        type: string
+      manager:
+        $ref: '#/definitions/dto.UserResponse'
+      manager_id:
+        type: string
+      middle_name:
+        type: string
+      role:
+        $ref: '#/definitions/models.Role'
+      telephone:
+        type: string
+      updated_at:
+        type: string
+      updated_by:
+        type: string
+      username:
+        type: string
+      valid_from:
+        type: string
+      valid_to:
+        type: string
+      vpn_ip:
+        type: string
+    type: object
+  dto.ValidateVPNIPRequest:
+    properties:
+      exclude_user_id:
+        type: string
+      ip:
+        type: string
+    required:
+    - ip
+    type: object
+  dto.ValidateVPNIPResponse:
+    properties:
+      message:
+        type: string
+      valid:
+        type: boolean
+    type: object
+  dto.VpnClientConfigPreviewResponse:
+    properties:
+      content:
+        type: string
+      filename:
+        type: string
+    type: object
+  dto.VpnClientConfigRequest:
+    properties:
+      ca_cert:
+        type: string
+      config_name:
+        maxLength: 100
+        minLength: 1
+        type: string
+      protocol:
+        enum:
+        - udp
+        - tcp
+        type: string
+      server_address:
+        maxLength: 255
+        minLength: 1
+        type: string
+      server_port:
+        maximum: 65535
+        minimum: 1
+        type: integer
+      template:
+        type: string
+      tls_key:
+        type: string
+      tls_key_direction:
+        maximum: 1
+        minimum: 0
+        type: integer
+    required:
+    - ca_cert
+    - config_name
+    - protocol
+    - server_address
+    - server_port
+    - template
+    type: object
+  dto.VpnClientConfigResponse:
+    properties:
+      ca_cert:
+        type: string
+      config_name:
+        type: string
+      created_at:
+        type: string
+      id:
+        type: string
+      protocol:
+        type: string
+      server_address:
+        type: string
+      server_port:
+        type: integer
+      template:
+        type: string
+      tls_key:
+        type: string
+      tls_key_direction:
+        type: integer
+      updated_at:
+        type: string
+      updated_by:
+        type: string
+    type: object
+  dto.VpnSessionListResponse:
+    properties:
+      page:
+        type: integer
+      page_size:
+        type: integer
+      sessions:
+        items:
+          $ref: '#/definitions/dto.VpnSessionResponse'
+        type: array
+      total:
+        type: integer
+      total_pages:
+        type: integer
+    type: object
+  dto.VpnSessionResponse:
+    properties:
+      bytes_received:
+        type: integer
+      bytes_sent:
+        type: integer
+      client_ip:
+        type: string
+      connected_at:
+        type: string
+      disconnect_reason:
+        $ref: '#/definitions/models.DisconnectReason'
+      disconnected_at:
+        type: string
+      duration:
+        type: string
+      id:
+        type: string
+      is_active:
+        type: boolean
+      total_bytes:
+        type: integer
+      user:
+        $ref: '#/definitions/dto.UserResponse'
+      user_id:
+        type: string
+      vpn_ip:
+        type: string
+    type: object
+  dto.VpnTrafficStatsListResponse:
+    properties:
+      page:
+        type: integer
+      page_size:
+        type: integer
+      stats:
+        items:
+          $ref: '#/definitions/dto.VpnTrafficStatsResponse'
+        type: array
+      total:
+        type: integer
+      total_pages:
+        type: integer
+    type: object
+  dto.VpnTrafficStatsResponse:
+    properties:
+      bytes_received_delta:
+        type: integer
+      bytes_sent_delta:
+        type: integer
+      id:
+        type: string
+      session_id:
+        type: string
+      timestamp:
+        type: string
+      total_bytes_delta:
+        type: integer
+    type: object
+  dto.VpnUsageStats:
+    properties:
+      active_sessions:
+        type: integer
+      total_bytes:
+        type: integer
+      total_bytes_received:
+        type: integer
+      total_bytes_sent:
+        type: integer
+      total_sessions:
+        type: integer
+    type: object
+  handlers.VpnAuthRequest:
+    properties:
+      password:
+        type: string
+      username:
+        type: string
+    required:
+    - password
+    - username
+    type: object
+  handlers.VpnAuthResponse:
+    properties:
+      message:
+        type: string
+      success:
+        type: boolean
+      user_id:
+        type: string
+      username:
+        type: string
+      vpn_ip:
+        type: string
+    type: object
+  handlers.VpnRouteResponse:
+    properties:
+      cidr:
+        type: string
+      description:
+        type: string
+      group_name:
+        type: string
+      name:
+        type: string
+    type: object
+  handlers.VpnUserResponse:
+    properties:
+      email:
+        type: string
+      first_name:
+        type: string
+      id:
+        type: string
+      is_active:
+        type: boolean
+      last_name:
+        type: string
+      username:
+        type: string
+      valid_from:
+        type: string
+      valid_to:
+        type: string
+      vpn_ip:
+        type: string
+    type: object
+  handlers.VpnUserRoutesResponse:
+    properties:
+      routes:
+        items:
+          $ref: '#/definitions/handlers.VpnRouteResponse'
+        type: array
+      user_id:
+        type: string
+      username:
+        type: string
+      vpn_ip:
+        type: string
+    type: object
+  models.AuditAction:
+    enum:
+    - CREATE
+    - READ
+    - UPDATE
+    - DELETE
+    - LOGIN
+    - LOGOUT
+    type: string
+    x-enum-varnames:
+    - AuditActionCreate
+    - AuditActionRead
+    - AuditActionUpdate
+    - AuditActionDelete
+    - AuditActionLogin
+    - AuditActionLogout
+  models.DisconnectReason:
+    enum:
+    - USER_REQUEST
+    - TIMEOUT
+    - SERVER_SHUTDOWN
+    - ERROR
+    - ADMIN_ACTION
+    type: string
+    x-enum-varnames:
+    - DisconnectReasonUserRequest
+    - DisconnectReasonTimeout
+    - DisconnectReasonServerShutdown
+    - DisconnectReasonError
+    - DisconnectReasonAdminAction
+  models.Role:
+    enum:
+    - USER
+    - MANAGER
+    - ADMIN
+    type: string
+    x-enum-varnames:
+    - RoleUser
+    - RoleManager
+    - RoleAdmin
+  services.VPNNetworkInfo:
+    properties:
+      available_ips:
+        type: integer
+      network:
+        type: string
+      server_ip:
+        type: string
+      total_ips:
+        type: integer
+      used_ips:
+        type: integer
+    type: object
+host: localhost:8080
+info:
+  contact:
+    email: support@example.com
+    name: API Support
+  description: REST API for OpenVPN user, group, and network management
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+  title: OpenVPN Manager API
+  version: "1.0"
+paths:
+  /api/v1/audit:
+    get:
+      consumes:
+      - application/json
+      description: Get a paginated list of audit logs (ADMIN only)
+      parameters:
+      - description: Filter by user ID
+        in: query
+        name: user_id
+        type: string
+      - description: Filter by action (CREATE, READ, UPDATE, DELETE, LOGIN, LOGOUT)
+        in: query
+        name: action
+        type: string
+      - description: Filter by entity type
+        in: query
+        name: entity_type
+        type: string
+      - description: Filter by entity ID
+        in: query
+        name: entity_id
+        type: string
+      - description: Filter by start date (RFC3339)
+        in: query
+        name: start_date
+        type: string
+      - description: Filter by end date (RFC3339)
+        in: query
+        name: end_date
+        type: string
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.AuditLogListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: List audit logs
+      tags:
+      - audit
+  /api/v1/audit/{id}:
+    get:
+      consumes:
+      - application/json
+      description: Get an audit log by ID (ADMIN only)
+      parameters:
+      - description: Audit log ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.AuditLogResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get audit log
+      tags:
+      - audit
+  /api/v1/audit/actions:
+    get:
+      consumes:
+      - application/json
+      description: Get list of all available audit actions (ADMIN only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              items:
+                type: string
+              type: array
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get available audit actions
+      tags:
+      - audit
+  /api/v1/audit/entity-types:
+    get:
+      consumes:
+      - application/json
+      description: Get list of all entity types that have been logged (ADMIN only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              items:
+                type: string
+              type: array
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get audit entity types
+      tags:
+      - audit
+  /api/v1/audit/entity/{entity_type}/{entity_id}:
+    get:
+      consumes:
+      - application/json
+      description: Get audit logs for a specific entity (ADMIN only)
+      parameters:
+      - description: Entity type (user, group, network)
+        in: path
+        name: entity_type
+        required: true
+        type: string
+      - description: Entity ID
+        in: path
+        name: entity_id
+        required: true
+        type: string
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.AuditLogListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get audit logs by entity
+      tags:
+      - audit
+  /api/v1/audit/stats:
+    get:
+      consumes:
+      - application/json
+      description: Get audit log statistics (ADMIN only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get audit statistics
+      tags:
+      - audit
+  /api/v1/audit/user/{user_id}:
+    get:
+      consumes:
+      - application/json
+      description: Get audit logs for a specific user (ADMIN only)
+      parameters:
+      - description: User ID
+        in: path
+        name: user_id
+        required: true
+        type: string
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.AuditLogListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get audit logs by user
+      tags:
+      - audit
+  /api/v1/auth/login:
+    post:
+      consumes:
+      - application/json
+      description: Authenticate user and return JWT token
+      parameters:
+      - description: Login credentials
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.LoginRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.LoginResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      summary: Login user
+      tags:
+      - auth
+  /api/v1/auth/logout:
+    post:
+      description: Logout user and invalidate session
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+      security:
+      - BearerAuth: []
+      summary: Logout user
+      tags:
+      - auth
+  /api/v1/auth/me:
+    get:
+      description: Get the currently authenticated user
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.UserResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get current user
+      tags:
+      - auth
+  /api/v1/groups:
+    get:
+      description: List groups with pagination
+      parameters:
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.GroupListResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List groups
+      tags:
+      - groups
+    post:
+      consumes:
+      - application/json
+      description: Create a new group (Admin only)
+      parameters:
+      - description: Group data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.CreateGroupRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/dto.GroupResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create group
+      tags:
+      - groups
+  /api/v1/groups/{id}:
+    delete:
+      description: Delete a group (Admin only)
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete group
+      tags:
+      - groups
+    get:
+      description: Get a group by ID
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.GroupResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get group
+      tags:
+      - groups
+    put:
+      consumes:
+      - application/json
+      description: Update a group (Admin only)
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Group data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UpdateGroupRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.GroupResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update group
+      tags:
+      - groups
+  /api/v1/groups/{id}/networks:
+    get:
+      description: Get networks assigned to a group
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/dto.NetworkResponse'
+            type: array
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get group networks
+      tags:
+      - groups
+    post:
+      consumes:
+      - application/json
+      description: Add a network to a group (Admin only)
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Network data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.AddNetworkToGroupRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Add network to group
+      tags:
+      - groups
+  /api/v1/groups/{id}/networks/{network_id}:
+    delete:
+      description: Remove a network from a group (Admin only)
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Network ID
+        in: path
+        name: network_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Remove network from group
+      tags:
+      - groups
+  /api/v1/groups/{id}/users:
+    get:
+      description: Get users in a group. Admin sees all. Manager sees only subordinates
+        in the group. User sees only themselves if member.
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/dto.UserResponse'
+            type: array
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get group users
+      tags:
+      - groups
+    post:
+      consumes:
+      - application/json
+      description: Add a user to a group. Admin can add anyone. Manager can only add
+        their subordinates.
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: User data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.AddUserToGroupRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Add user to group
+      tags:
+      - groups
+  /api/v1/groups/{id}/users/{user_id}:
+    delete:
+      description: Remove a user from a group. Admin can remove anyone. Manager can
+        only remove their subordinates.
+      parameters:
+      - description: Group ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: User ID
+        in: path
+        name: user_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Remove user from group
+      tags:
+      - groups
+  /api/v1/networks:
+    get:
+      description: List networks with pagination (Admin only)
+      parameters:
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.NetworkListResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List networks
+      tags:
+      - networks
+    post:
+      consumes:
+      - application/json
+      description: Create a new network (Admin only)
+      parameters:
+      - description: Network data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.CreateNetworkRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/dto.NetworkResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create network
+      tags:
+      - networks
+  /api/v1/networks/{id}:
+    delete:
+      description: Delete a network (Admin only)
+      parameters:
+      - description: Network ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete network
+      tags:
+      - networks
+    get:
+      description: Get a network by ID (Admin only)
+      parameters:
+      - description: Network ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.NetworkResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get network
+      tags:
+      - networks
+    put:
+      consumes:
+      - application/json
+      description: Update a network (Admin only)
+      parameters:
+      - description: Network ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Network data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UpdateNetworkRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.NetworkResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update network
+      tags:
+      - networks
+  /api/v1/networks/{id}/groups:
+    get:
+      description: Get all groups assigned to a network (Admin only)
+      parameters:
+      - description: Network ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/dto.GroupResponse'
+            type: array
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get network groups
+      tags:
+      - networks
+    post:
+      consumes:
+      - application/json
+      description: Add a group to a network (Admin only)
+      parameters:
+      - description: Network ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Group data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.AddGroupToNetworkRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Add group to network
+      tags:
+      - networks
+  /api/v1/networks/{id}/groups/{group_id}:
+    delete:
+      description: Remove a group from a network (Admin only)
+      parameters:
+      - description: Network ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Group ID
+        in: path
+        name: group_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Remove group from network
+      tags:
+      - networks
+  /api/v1/users:
+    get:
+      description: List users with pagination. Admin sees all users. Manager sees
+        only subordinates. User sees only themselves.
+      parameters:
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.UserListResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: List users
+      tags:
+      - users
+    post:
+      consumes:
+      - application/json
+      description: Create a new user (Admin or Manager). Managers can only create
+        users assigned to themselves.
+      parameters:
+      - description: User data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.CreateUserRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/dto.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create user
+      tags:
+      - users
+  /api/v1/users/{id}:
+    delete:
+      description: Delete a user (Admin only)
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Delete user
+      tags:
+      - users
+    get:
+      description: Get a user by ID
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get user
+      tags:
+      - users
+    put:
+      consumes:
+      - application/json
+      description: Update a user. Admin can update anyone. Manager can update their
+        subordinates. User cannot use this endpoint.
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: User data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UpdateUserRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update user
+      tags:
+      - users
+  /api/v1/users/{id}/groups:
+    get:
+      description: Get all groups a user belongs to with their networks
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.UserGroupsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get user groups
+      tags:
+      - users
+    post:
+      consumes:
+      - application/json
+      description: Add a user to a group
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Group ID
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.AddUserGroupRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Add user to group
+      tags:
+      - users
+  /api/v1/users/{id}/groups/{group_id}:
+    delete:
+      description: Remove a user from a group
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Group ID
+        in: path
+        name: group_id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Remove user from group
+      tags:
+      - users
+  /api/v1/users/password:
+    put:
+      consumes:
+      - application/json
+      description: Update own password
+      parameters:
+      - description: Password data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UpdatePasswordRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.SuccessResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update password
+      tags:
+      - users
+  /api/v1/users/profile:
+    put:
+      consumes:
+      - application/json
+      description: Update own profile (limited fields)
+      parameters:
+      - description: Profile data
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UpdateProfileRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.UserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Update own profile
+      tags:
+      - users
+  /api/v1/vpn-auth/authenticate:
+    post:
+      consumes:
+      - application/json
+      description: Authenticate a user for VPN connection (called by OpenVPN auth-user-pass-verify
+        script)
+      parameters:
+      - description: User credentials
+        in: body
+        name: credentials
+        required: true
+        schema:
+          $ref: '#/definitions/handlers.VpnAuthRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.VpnAuthResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/handlers.VpnAuthResponse'
+      security:
+      - VpnToken: []
+      summary: Authenticate VPN user
+      tags:
+      - vpn-auth
+  /api/v1/vpn-auth/sessions:
+    post:
+      consumes:
+      - application/json
+      description: Create a new VPN session (called by OpenVPN client-connect script)
+      parameters:
+      - description: Session data
+        in: body
+        name: session
+        required: true
+        schema:
+          $ref: '#/definitions/dto.CreateVpnSessionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/dto.VpnSessionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - VpnToken: []
+      summary: Create VPN session
+      tags:
+      - vpn-auth
+  /api/v1/vpn-auth/sessions/{id}/disconnect:
+    put:
+      consumes:
+      - application/json
+      description: Update a VPN session with disconnect info (called by OpenVPN client-disconnect
+        script)
+      parameters:
+      - description: Session ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Disconnect data
+        in: body
+        name: session
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UpdateVpnSessionRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnSessionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - VpnToken: []
+      summary: Disconnect VPN session
+      tags:
+      - vpn-auth
+  /api/v1/vpn-auth/users:
+    get:
+      consumes:
+      - application/json
+      description: Get a list of all active users for VPN (used for firewall rules
+        generation)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties:
+              items:
+                $ref: '#/definitions/handlers.VpnUserResponse'
+              type: array
+            type: object
+      security:
+      - VpnToken: []
+      summary: List all active VPN users
+      tags:
+      - vpn-auth
+  /api/v1/vpn-auth/users/{id}:
+    get:
+      consumes:
+      - application/json
+      description: Get user details by ID for VPN (called by OpenVPN scripts)
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.VpnUserResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - VpnToken: []
+      summary: Get user by ID
+      tags:
+      - vpn-auth
+  /api/v1/vpn-auth/users/{id}/routes:
+    get:
+      consumes:
+      - application/json
+      description: Get network routes for a user based on their group memberships
+        (called by OpenVPN client-connect script)
+      parameters:
+      - description: User ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.VpnUserRoutesResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - VpnToken: []
+      summary: Get user routes
+      tags:
+      - vpn-auth
+  /api/v1/vpn-auth/users/by-username/{username}:
+    get:
+      consumes:
+      - application/json
+      description: Get user details by username for VPN (called by OpenVPN scripts)
+      parameters:
+      - description: Username
+        in: path
+        name: username
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/handlers.VpnUserResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - VpnToken: []
+      summary: Get user by username
+      tags:
+      - vpn-auth
+  /api/v1/vpn/client-config:
+    get:
+      description: Get the current VPN client configuration (Admin only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnClientConfigResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get VPN client configuration
+      tags:
+      - vpn-client-config
+    put:
+      consumes:
+      - application/json
+      description: Create or update the VPN client configuration (Admin only)
+      parameters:
+      - description: VPN client configuration
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.VpnClientConfigRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnClientConfigResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Create or update VPN client configuration
+      tags:
+      - vpn-client-config
+  /api/v1/vpn/client-config/default-template:
+    get:
+      description: Get the default template for OpenVPN client configuration (Admin
+        only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.DefaultTemplateResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get default OpenVPN client template
+      tags:
+      - vpn-client-config
+  /api/v1/vpn/client-config/download:
+    get:
+      description: Download the generated .ovpn file (Any authenticated user)
+      produces:
+      - application/x-openvpn-profile
+      responses:
+        "200":
+          description: OpenVPN configuration file
+          schema:
+            type: file
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Download .ovpn configuration file
+      tags:
+      - vpn-client-config
+  /api/v1/vpn/client-config/preview:
+    get:
+      description: Preview the generated .ovpn file content (Admin only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnClientConfigPreviewResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Preview generated .ovpn configuration
+      tags:
+      - vpn-client-config
+  /api/v1/vpn/network-info:
+    get:
+      description: Get information about the VPN network configuration and usage
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/services.VPNNetworkInfo'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get VPN network information
+      tags:
+      - vpn
+  /api/v1/vpn/next-ip:
+    get:
+      description: Get the next available IP address in the VPN network range
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.NextVPNIPResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get next available VPN IP
+      tags:
+      - vpn
+  /api/v1/vpn/sessions:
+    get:
+      consumes:
+      - application/json
+      description: Get a paginated list of VPN sessions (ADMIN only)
+      parameters:
+      - description: Filter by user ID
+        in: query
+        name: user_id
+        type: string
+      - description: Filter by VPN IP
+        in: query
+        name: vpn_ip
+        type: string
+      - description: Filter by active status
+        in: query
+        name: is_active
+        type: boolean
+      - description: Filter by start date (RFC3339)
+        in: query
+        name: start_date
+        type: string
+      - description: Filter by end date (RFC3339)
+        in: query
+        name: end_date
+        type: string
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnSessionListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: List VPN sessions
+      tags:
+      - vpn-sessions
+    post:
+      consumes:
+      - application/json
+      description: Create a new VPN session (called by VPN server)
+      parameters:
+      - description: Session data
+        in: body
+        name: session
+        required: true
+        schema:
+          $ref: '#/definitions/dto.CreateVpnSessionRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/dto.VpnSessionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Create VPN session
+      tags:
+      - vpn-sessions
+  /api/v1/vpn/sessions/{id}:
+    get:
+      consumes:
+      - application/json
+      description: Get a VPN session by ID (ADMIN only)
+      parameters:
+      - description: Session ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnSessionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get VPN session
+      tags:
+      - vpn-sessions
+  /api/v1/vpn/sessions/{id}/disconnect:
+    put:
+      consumes:
+      - application/json
+      description: Update a VPN session with disconnect info (called by VPN server)
+      parameters:
+      - description: Session ID
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: Disconnect data
+        in: body
+        name: session
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UpdateVpnSessionRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnSessionResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Disconnect VPN session
+      tags:
+      - vpn-sessions
+  /api/v1/vpn/sessions/active:
+    get:
+      consumes:
+      - application/json
+      description: Get all currently active VPN sessions (ADMIN only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/dto.VpnSessionResponse'
+            type: array
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get active VPN sessions
+      tags:
+      - vpn-sessions
+  /api/v1/vpn/stats:
+    get:
+      consumes:
+      - application/json
+      description: Get aggregated VPN usage statistics (ADMIN only)
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnUsageStats'
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get VPN usage statistics
+      tags:
+      - vpn-sessions
+  /api/v1/vpn/stats/users:
+    get:
+      consumes:
+      - application/json
+      description: Get VPN usage statistics aggregated per user (ADMIN only)
+      parameters:
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Get VPN usage statistics per user
+      tags:
+      - vpn-sessions
+  /api/v1/vpn/traffic-stats:
+    get:
+      consumes:
+      - application/json
+      description: Get a paginated list of traffic stats (ADMIN only)
+      parameters:
+      - description: Filter by session ID
+        in: query
+        name: session_id
+        type: string
+      - description: Filter by start date (RFC3339)
+        in: query
+        name: start_date
+        type: string
+      - description: Filter by end date (RFC3339)
+        in: query
+        name: end_date
+        type: string
+      - default: 1
+        description: Page number
+        in: query
+        name: page
+        type: integer
+      - default: 20
+        description: Page size
+        in: query
+        name: page_size
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.VpnTrafficStatsListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: List traffic stats
+      tags:
+      - vpn-sessions
+    post:
+      consumes:
+      - application/json
+      description: Create a new traffic stats entry (called by VPN server)
+      parameters:
+      - description: Stats data
+        in: body
+        name: stats
+        required: true
+        schema:
+          $ref: '#/definitions/dto.CreateVpnTrafficStatsRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/dto.VpnTrafficStatsResponse'
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      security:
+      - BearerAuth: []
+      summary: Create traffic stats
+      tags:
+      - vpn-sessions
+  /api/v1/vpn/used-ips:
+    get:
+      description: Get a list of all VPN IP addresses currently in use
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.UsedVPNIPsResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "500":
+          description: Internal Server Error
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Get used VPN IPs
+      tags:
+      - vpn
+  /api/v1/vpn/validate-ip:
+    post:
+      consumes:
+      - application/json
+      description: Validate that an IP address is valid for use in the VPN network
+      parameters:
+      - description: IP to validate
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.ValidateVPNIPRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/dto.ValidateVPNIPResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Validate VPN IP
+      tags:
+      - vpn
+securityDefinitions:
+  BearerAuth:
+    description: 'Type "Bearer" followed by a space and JWT token. Example: "Bearer
+      eyJhbGciOiJIUzI1NiIs..."'
+    in: header
+    name: Authorization
+    type: apiKey
+  VpnToken:
+    description: VPN server authentication token configured in API settings
+    in: header
+    name: X-VPN-Token
+    type: apiKey
+swagger: "2.0"
