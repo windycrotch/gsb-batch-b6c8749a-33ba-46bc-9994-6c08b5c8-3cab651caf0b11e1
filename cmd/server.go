@@ -161,8 +161,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
 
-	// Graceful shutdown
+	// Graceful shutdown: first stop accepting new requests on both entry
+	// points, then finalize persistence, and only then tear down background
+	// goroutines.
 	slog.Info("shutting down")
+
+	// 1. Stop accepting new requests.
 	if err := tcpServer.Stop(); err != nil {
 		slog.Warn("tcp server stop error", "error", err)
 	}
@@ -173,14 +177,17 @@ func runServer(cmd *cobra.Command, args []string) error {
 		slog.Warn("http server shutdown error", "error", err)
 	}
 
-	s.Stop()
-
-	// Save data to disk if enabled
+	// 2. Persistence finalization. The store is still intact here, so the
+	// final snapshot contains everything that was acknowledged.
 	if viper.GetBool("rdb-enabled") {
 		if err := s.SaveRDB(viper.GetString("rdb-path")); err != nil {
 			slog.Warn("failed to save RDB", "error", err, "path", viper.GetString("rdb-path"))
 		}
 	}
+
+	// 3. Stop background goroutines and flush/close the AOF. Store.Stop is
+	// idempotent, so a repeated call is safe.
+	s.Stop()
 
 	return nil
 }

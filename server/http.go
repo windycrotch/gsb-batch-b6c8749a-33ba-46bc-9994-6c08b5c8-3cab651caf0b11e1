@@ -352,7 +352,7 @@ func (s *HTTPServer) getHashField(c *gin.Context) {
 	s.metrics.commandLatency.WithLabelValues("hget").Observe(time.Since(start).Seconds())
 
 	if err != nil {
-		if err == store.ErrKeyNotFound {
+		if err == store.ErrKeyNotFound || err == store.ErrKeyExpired {
 			s.metrics.commandsTotal.WithLabelValues("hget", "miss").Inc()
 			c.Status(http.StatusNotFound)
 			return
@@ -469,11 +469,23 @@ func (s *HTTPServer) rpopValue(c *gin.Context) {
 func (s *HTTPServer) llenValue(c *gin.Context) {
 	key := c.Param("key")
 
+	// An expired or missing key behaves identically: not found.
+	if !s.store.Exists(key) {
+		s.metrics.commandsTotal.WithLabelValues("llen", "miss").Inc()
+		c.Status(http.StatusNotFound)
+		return
+	}
+
 	start := time.Now()
 	length, err := s.store.LLen(key)
 	s.metrics.commandLatency.WithLabelValues("llen").Observe(time.Since(start).Seconds())
 
 	if err != nil {
+		if err == store.ErrKeyExpired || err == store.ErrKeyNotFound {
+			s.metrics.commandsTotal.WithLabelValues("llen", "miss").Inc()
+			c.Status(http.StatusNotFound)
+			return
+		}
 		s.metrics.commandsTotal.WithLabelValues("llen", "error").Inc()
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -501,12 +513,19 @@ func (s *HTTPServer) lrangeValue(c *gin.Context) {
 		return
 	}
 
+	// An expired or missing key behaves identically: not found.
+	if !s.store.Exists(key) {
+		s.metrics.commandsTotal.WithLabelValues("lrange", "miss").Inc()
+		c.Status(http.StatusNotFound)
+		return
+	}
+
 	startTime := time.Now()
 	values, err := s.store.LRange(key, start, stop)
 	s.metrics.commandLatency.WithLabelValues("lrange").Observe(time.Since(startTime).Seconds())
 
 	if err != nil {
-		if err == store.ErrKeyNotFound {
+		if err == store.ErrKeyNotFound || err == store.ErrKeyExpired {
 			s.metrics.commandsTotal.WithLabelValues("lrange", "miss").Inc()
 			c.Status(http.StatusNotFound)
 			return

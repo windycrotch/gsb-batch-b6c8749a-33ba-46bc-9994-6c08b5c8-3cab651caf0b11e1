@@ -154,6 +154,11 @@ func (w *AOFWriter) FsyncPolicy() FsyncPolicy {
 // It parses RESP arrays from the file and invokes the corresponding store
 // methods (SET, DEL, HSET, LPUSH, etc.). If the file does not exist, LoadAOF
 // returns nil without error.
+//
+// Relative expirations are interpreted as absolute PEXPIREAT deadlines on
+// replay, and SET ... EX is honored as an absolute deadline anchored at the
+// moment the command is replayed only for legacy logs. Entries whose deadline
+// has already passed are never resurrected.
 func (s *Store) LoadAOF(filename string) error {
 	file, err := os.Open(filename)
 	if err != nil {
@@ -163,6 +168,17 @@ func (s *Store) LoadAOF(filename string) error {
 		return fmt.Errorf("failed to open AOF file: %w", err)
 	}
 	defer file.Close()
+
+	// Replayed commands are reconstructing existing state and must not be
+	// re-logged to the AOF.
+	s.aofStateMu.Lock()
+	s.replaying = true
+	s.aofStateMu.Unlock()
+	defer func() {
+		s.aofStateMu.Lock()
+		s.replaying = false
+		s.aofStateMu.Unlock()
+	}()
 
 	reader := bufio.NewReader(file)
 	count := 0
@@ -198,12 +214,46 @@ func (s *Store) LoadAOF(filename string) error {
 
 		switch args[0] {
 		case "SET":
+			var expiry *time.Time
 			if len(args) >= 5 && args[3] == "EX" {
-				seconds, _ := strconv.Atoi(args[4])
-				expiry := time.Now().Add(time.Duration(seconds) * time.Second)
-				replay("SET", func() error { return s.Set(args[1], args[2], &expiry) })
-			} else if len(args) >= 3 {
-				replay("SET", func() error { return s.Set(args[1], args[2], nil) })
+				seconds, err := strconv.Atoi(args[4])
+				if err != nil {
+					slog.Warn("aof replay: invalid SET EX argument", "value", args[4], "error", err)
+					continue
+				}
+				// Legacy relative form: anchor at replay time, but drop the key
+				// immediately if the deadline has already passed.
+				t := time.Now().Add(time.Duration(seconds) * time.Second)
+				expiry = &t
+			} else if len(args) >= 5 && args[3] == "PEXPIREAT" {
+				ms, err := strconv.ParseInt(args[4], 10, 64)
+				if err != nil {
+					slog.Warn("aof replay: invalid SET PEXPIREAT argument", "value", args[4], "error", err)
+					continue
+				}
+				t := time.UnixMilli(ms)
+				expiry = &t
+			}
+			if len(args) >= 3 {
+				replay("SET", func() error { return s.Set(args[1], args[2], expiry) })
+			}
+		case "PEXPIREAT":
+			if len(args) >= 3 {
+				ms, err := strconv.ParseInt(args[2], 10, 64)
+				if err != nil {
+					slog.Warn("aof replay: invalid PEXPIREAT argument", "value", args[2], "error", err)
+					continue
+				}
+				deadline := time.UnixMilli(ms)
+				replay("PEXPIREAT", func() error {
+					if deadline.Before(time.Now()) {
+						// Deadline already elapsed: the key must not reappear.
+						_, _ = s.Del(args[1])
+						return nil
+					}
+					s.ExpireAt(args[1], deadline)
+					return nil
+				})
 			}
 		case "DEL":
 			if len(args) >= 2 {
@@ -257,18 +307,24 @@ func (s *Store) EnableAOF(filename string, policy FsyncPolicy) error {
 	if err != nil {
 		return err
 	}
+	s.aofStateMu.Lock()
 	s.aof = writer
+	s.aofStateMu.Unlock()
 	slog.Info("aof persistence enabled", "path", filename, "fsync_policy", policy.String(), "component", "aof")
 	return nil
 }
 
 // DisableAOF closes the current AOF writer and detaches it from the store.
 func (s *Store) DisableAOF() error {
-	if s.aof != nil {
-		if err := s.aof.Close(); err != nil {
+	s.aofStateMu.Lock()
+	aof := s.aof
+	s.aof = nil
+	s.aofStateMu.Unlock()
+
+	if aof != nil {
+		if err := aof.Close(); err != nil {
 			return err
 		}
-		s.aof = nil
 	}
 	return nil
 }

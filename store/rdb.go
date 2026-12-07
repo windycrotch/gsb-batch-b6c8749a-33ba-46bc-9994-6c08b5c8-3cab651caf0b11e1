@@ -36,23 +36,35 @@ type rdbEntry struct {
 // SaveRDB writes the current store state to an RDB file using a custom binary
 // format (see package docs). It iterates over shards progressively, acquiring
 // a read lock on one shard at a time to avoid blocking writers across the
-// entire store. Expired entries are skipped.
+// entire store. Expired entries are skipped. The snapshot is written to a
+// temporary file and atomically renamed into place, so a crash or failure
+// never leaves a truncated dump behind.
 func (s *Store) SaveRDB(filename string) error {
-	file, err := os.Create(filename)
+	tmpPath := filename + ".tmp"
+
+	file, err := os.Create(tmpPath)
 	if err != nil {
 		return fmt.Errorf("failed to create RDB file: %w", err)
 	}
-	defer file.Close()
+
+	cleanup := func() {
+		file.Close()
+		os.Remove(tmpPath)
+	}
 
 	// Write header: magic bytes + version byte
 	if _, err := file.Write([]byte(rdbMagic)); err != nil {
+		cleanup()
 		return fmt.Errorf("failed to write RDB header: %w", err)
 	}
 	if _, err := file.Write([]byte{rdbVersion}); err != nil {
+		cleanup()
 		return fmt.Errorf("failed to write RDB version: %w", err)
 	}
 
-	// Progressive shard-by-shard snapshot
+	// Progressive shard-by-shard snapshot. Each entry's value and expiry are
+	// captured while the shard is read locked, so later serialization never
+	// races with a concurrent in-place mutation (e.g. INCR).
 	var allEntries []rdbEntry
 	for i := 0; i < NumShards; i++ {
 		shard := s.shards[i]
@@ -62,7 +74,18 @@ func (s *Store) SaveRDB(filename string) error {
 			if isExpired(entry.ExpiresAt) {
 				continue
 			}
-			entries = append(entries, rdbEntry{key: key, entry: entry})
+			var expiry *time.Time
+			if entry.ExpiresAt != nil {
+				t := *entry.ExpiresAt
+				expiry = &t
+			}
+			entries = append(entries, rdbEntry{
+				key: key,
+				entry: &Entry{
+					Value:     entry.Value,
+					ExpiresAt: expiry,
+				},
+			})
 		}
 		shard.mu.RUnlock()
 		allEntries = append(allEntries, entries...)
@@ -71,8 +94,23 @@ func (s *Store) SaveRDB(filename string) error {
 	// Encode all entries
 	for _, e := range allEntries {
 		if err := writeEntry(file, e.key, e.entry); err != nil {
+			cleanup()
 			return fmt.Errorf("failed to write RDB entry: %w", err)
 		}
+	}
+
+	if err := file.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to sync RDB file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to close RDB file: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, filename); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to rename RDB file: %w", err)
 	}
 
 	slog.Info("rdb snapshot saved", "keys", len(allEntries), "path", filename, "component", "rdb")
@@ -191,7 +229,6 @@ func (s *Store) LoadRDB(filename string) error {
 		return fmt.Errorf("failed to open RDB file: %w", err)
 	}
 	defer file.Close()
-
 	// Read header
 	header := make([]byte, 6)
 	if _, err := io.ReadFull(file, header); err != nil {

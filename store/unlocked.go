@@ -6,41 +6,46 @@ import (
 	"time"
 )
 
+// The *Unlocked methods below are used by MULTI/EXEC, where the caller holds
+// write locks on every shard (see LockAll). They therefore share the exact
+// same expiration semantics as their locked counterparts: an expired key is
+// indistinguishable from a missing key, and mutating operations on such a
+// key start from an empty state.
+
+// liveEntryUnlocked returns the entry for key if it exists and has not expired.
+// The caller must hold the shard's write lock (as MULTI/EXEC does).
+func (s *Store) liveEntryUnlocked(shard *Shard, key string) (*Entry, bool) {
+	entry, ok := shard.data[key]
+	if !ok || isExpired(entry.ExpiresAt) {
+		return nil, false
+	}
+	return entry, true
+}
+
 func (s *Store) SetUnlocked(key string, value interface{}, expiry *time.Time) error {
 	shard := s.getShard(key)
 	shard.data[key] = &Entry{
 		Value:     value,
 		ExpiresAt: expiry,
 	}
-	s.logAOF([]string{"SET", key, fmt.Sprintf("%v", value)})
+	s.logSet(key, value, expiry)
 	return nil
 }
 
 func (s *Store) GetUnlocked(key string) (interface{}, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return nil, ErrKeyNotFound
-	}
-	if entry.ExpiresAt != nil && time.Now().After(*entry.ExpiresAt) {
-		return nil, ErrKeyExpired
 	}
 	return entry.Value, nil
 }
 
 func (s *Store) IncrUnlocked(key string) (int64, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
-		shard.data[key] = &Entry{
-			Value:     int64(1),
-			ExpiresAt: nil,
-		}
-		s.logAOF([]string{"INCR", key})
-		return 1, nil
-	}
-	if entry.ExpiresAt != nil && time.Now().After(*entry.ExpiresAt) {
-		delete(shard.data, key)
+		// Missing or expired: start from scratch.
 		shard.data[key] = &Entry{
 			Value:     int64(1),
 			ExpiresAt: nil,
@@ -77,9 +82,11 @@ func (s *Store) DelUnlocked(keys ...string) (int, error) {
 	count := 0
 	for _, key := range keys {
 		shard := s.getShard(key)
-		if _, ok := shard.data[key]; ok {
+		if entry, ok := shard.data[key]; ok {
+			if !isExpired(entry.ExpiresAt) {
+				count++
+			}
 			delete(shard.data, key)
-			count++
 			s.logAOF([]string{"DEL", key})
 		}
 	}
@@ -88,36 +95,33 @@ func (s *Store) DelUnlocked(keys ...string) (int, error) {
 
 func (s *Store) ExpireUnlocked(key string, duration time.Duration) bool {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return false
 	}
 	expiresAt := time.Now().Add(duration)
 	entry.ExpiresAt = &expiresAt
+	s.logExpiry(key, expiresAt)
 	return true
 }
 
 func (s *Store) TTLUnlocked(key string) time.Duration {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return -2 * time.Second
 	}
 	if entry.ExpiresAt == nil {
 		return -1 * time.Second
 	}
-	remaining := time.Until(*entry.ExpiresAt)
-	if remaining < 0 {
-		return -2 * time.Second
-	}
-	return remaining
+	return time.Until(*entry.ExpiresAt)
 }
 
 func (s *Store) KeysUnlocked(pattern string) []string {
 	keys := make([]string, 0)
 	for _, shard := range s.shards {
 		for k, entry := range shard.data {
-			if entry.ExpiresAt != nil && time.Now().After(*entry.ExpiresAt) {
+			if isExpired(entry.ExpiresAt) {
 				continue
 			}
 			keys = append(keys, k)
@@ -130,8 +134,9 @@ func (s *Store) KeysUnlocked(pattern string) []string {
 
 func (s *Store) HSetUnlocked(key, field, value string) (bool, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
+		// Missing or expired: the hash starts fresh.
 		hash := NewHash()
 		hash.Fields[field] = value
 		shard.data[key] = &Entry{
@@ -152,7 +157,7 @@ func (s *Store) HSetUnlocked(key, field, value string) (bool, error) {
 
 func (s *Store) HGetUnlocked(key, field string) (string, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return "", ErrKeyNotFound
 	}
@@ -169,7 +174,7 @@ func (s *Store) HGetUnlocked(key, field string) (string, error) {
 
 func (s *Store) HDelUnlocked(key string, fields ...string) (int, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return 0, nil
 	}
@@ -190,7 +195,7 @@ func (s *Store) HDelUnlocked(key string, fields ...string) (int, error) {
 
 func (s *Store) HGetAllUnlocked(key string) (map[string]string, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return nil, ErrKeyNotFound
 	}
@@ -207,7 +212,7 @@ func (s *Store) HGetAllUnlocked(key string) (map[string]string, error) {
 
 func (s *Store) HLenUnlocked(key string) (int, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return 0, ErrKeyNotFound
 	}
@@ -222,7 +227,7 @@ func (s *Store) HLenUnlocked(key string) (int, error) {
 
 func (s *Store) LPushUnlocked(key string, values ...string) (int, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		list := NewList()
 		for _, v := range values {
@@ -247,7 +252,7 @@ func (s *Store) LPushUnlocked(key string, values ...string) (int, error) {
 
 func (s *Store) RPushUnlocked(key string, values ...string) (int, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		list := NewList()
 		list.elements = append(list.elements, values...)
@@ -268,7 +273,7 @@ func (s *Store) RPushUnlocked(key string, values ...string) (int, error) {
 
 func (s *Store) LPopUnlocked(key string) (string, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return "", ErrKeyNotFound
 	}
@@ -291,7 +296,7 @@ func (s *Store) LPopUnlocked(key string) (string, error) {
 
 func (s *Store) RPopUnlocked(key string) (string, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return "", ErrKeyNotFound
 	}
@@ -314,7 +319,7 @@ func (s *Store) RPopUnlocked(key string) (string, error) {
 
 func (s *Store) LLenUnlocked(key string) (int, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return 0, nil
 	}
@@ -327,7 +332,7 @@ func (s *Store) LLenUnlocked(key string) (int, error) {
 
 func (s *Store) LRangeUnlocked(key string, start, stop int) ([]string, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return []string{}, nil
 	}
@@ -353,7 +358,7 @@ func (s *Store) LRangeUnlocked(key string, start, stop int) ([]string, error) {
 
 func (s *Store) LIndexUnlocked(key string, index int) (string, error) {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return "", ErrKeyNotFound
 	}
@@ -374,7 +379,7 @@ func (s *Store) LIndexUnlocked(key string, index int) (string, error) {
 
 func (s *Store) LTrimUnlocked(key string, start, stop int) error {
 	shard := s.getShard(key)
-	entry, ok := shard.data[key]
+	entry, ok := s.liveEntryUnlocked(shard, key)
 	if !ok {
 		return nil
 	}

@@ -38,6 +38,7 @@ type TCPServer struct {
 	done     chan struct{}
 	pubsub   *pubsub.PubSub
 	clients  sync.Map
+	stopOnce sync.Once
 }
 
 // Config holds TCP server configuration.
@@ -51,6 +52,9 @@ type Config struct {
 func NewTCPServer(store *store.Store, config *Config, ps *pubsub.PubSub) *TCPServer {
 	if ps == nil {
 		ps = pubsub.New()
+	}
+	if config == nil {
+		config = &Config{}
 	}
 	return &TCPServer{
 		store:  store,
@@ -68,61 +72,62 @@ func (s *TCPServer) Start(addr string) error {
 	if err != nil {
 		return fmt.Errorf("failed to start TCP server: %w", err)
 	}
+	listener := s.listener
 
-	if s.config.TLSConfig != nil {
-		s.listener = tls.NewListener(s.listener, s.config.TLSConfig)
+	if s.config != nil && s.config.TLSConfig != nil {
+		listener = tls.NewListener(listener, s.config.TLSConfig)
+		s.listener = listener
 		slog.Info("tcp server listening with TLS", "addr", addr, "component", "tcp")
 	} else {
 		slog.Info("tcp server listening", "addr", addr, "component", "tcp")
 	}
 
-	go s.acceptConnections()
+	go s.acceptConnections(listener)
 	return nil
 }
 
-// Stop signals the server to shut down, closes all client connections,
-// and releases the listener.
+// Stop signals the server to shut down, stores no new requests, closes all
+// client connections, and releases the listener. It is safe to call Stop
+// multiple times.
 func (s *TCPServer) Stop() error {
-	// Signal shutdown
-	close(s.done)
+	var err error
+	s.stopOnce.Do(func() {
+		// 1. Signal shutdown first so no new requests are accepted.
+		close(s.done)
 
-	// Close all client connections
-	s.clients.Range(func(key, value interface{}) bool {
-		if client, ok := key.(*Client); ok {
-			client.conn.Close()
+		// 2. Close the listener to unblock Accept.
+		if l := s.listener; l != nil {
+			if closeErr := l.Close(); closeErr != nil {
+				err = fmt.Errorf("failed to close listener: %w", closeErr)
+			}
+			s.listener = nil
 		}
-		return true
+
+		// 3. Close all client connections.
+		s.clients.Range(func(key, value interface{}) bool {
+			if client, ok := key.(*Client); ok {
+				client.conn.Close()
+			}
+			return true
+		})
 	})
-
-	// Close the listener
-	if s.listener != nil {
-		if err := s.listener.Close(); err != nil {
-			return fmt.Errorf("failed to close listener: %w", err)
-		}
-		s.listener = nil
-	}
-	return nil
+	return err
 }
 
-func (s *TCPServer) acceptConnections() {
+func (s *TCPServer) acceptConnections(listener net.Listener) {
 	for {
-		select {
-		case <-s.done:
-			return
-		default:
-			conn, err := s.listener.Accept()
-			if err != nil {
-				// Only log if not shutting down
-				select {
-				case <-s.done:
-					return
-				default:
-					slog.Error("failed to accept connection", "error", err, "component", "tcp")
-				}
+		conn, err := listener.Accept()
+		if err != nil {
+			// Only log if not shutting down
+			select {
+			case <-s.done:
 				return
+			default:
+				slog.Error("failed to accept connection", "error", err, "component", "tcp")
 			}
-			go s.handleConnection(conn)
+			return
 		}
+		go s.handleConnection(conn)
 	}
 }
 
@@ -148,8 +153,10 @@ func (s *TCPServer) handleConnection(conn net.Conn) {
 			return
 		default:
 			// Set read deadline
-			if err := conn.SetReadDeadline(time.Now().Add(s.config.ClientTimeout)); err != nil {
-				return
+			if s.config != nil && s.config.ClientTimeout > 0 {
+				if err := conn.SetReadDeadline(time.Now().Add(s.config.ClientTimeout)); err != nil {
+					return
+				}
 			}
 
 			// Parse RESP command

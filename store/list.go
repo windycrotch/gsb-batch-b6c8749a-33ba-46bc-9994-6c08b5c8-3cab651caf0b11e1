@@ -72,7 +72,7 @@ func (s *Store) LPush(key string, values ...string) (int, error) {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		list := NewList()
 		// Prepend values so first arg ends up closest to head
 		for _, v := range values {
@@ -114,7 +114,7 @@ func (s *Store) RPush(key string, values ...string) (int, error) {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		list := NewList()
 		list.elements = append(list.elements, values...)
 		shard.data[key] = &Entry{
@@ -151,7 +151,7 @@ func (s *Store) LPop(key string) (string, error) {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return "", ErrKeyNotFound
 	}
 
@@ -190,7 +190,7 @@ func (s *Store) RPop(key string) (string, error) {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return "", ErrKeyNotFound
 	}
 
@@ -227,7 +227,7 @@ func (s *Store) LLen(key string) (int, error) {
 	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return 0, nil
 	}
 
@@ -251,7 +251,7 @@ func (s *Store) LRange(key string, start, stop int) ([]string, error) {
 	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return []string{}, nil
 	}
 
@@ -293,7 +293,7 @@ func (s *Store) LIndex(key string, index int) (string, error) {
 	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return "", ErrKeyNotFound
 	}
 
@@ -328,7 +328,7 @@ func (s *Store) LTrim(key string, start, stop int) error {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return nil
 	}
 

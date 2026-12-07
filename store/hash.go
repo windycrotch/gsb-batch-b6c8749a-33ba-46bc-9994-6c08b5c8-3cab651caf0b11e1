@@ -27,7 +27,8 @@ func (s *Store) HSet(key, field, value string) (bool, error) {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
+		// Missing or expired: the hash starts fresh.
 		hash := NewHash()
 		hash.Fields[field] = value
 		shard.data[key] = &Entry{
@@ -64,7 +65,7 @@ func (s *Store) HGet(key, field string) (string, error) {
 	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return "", ErrKeyNotFound
 	}
 
@@ -93,7 +94,7 @@ func (s *Store) HDel(key string, fields ...string) (int, error) {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return 0, nil
 	}
 
@@ -125,7 +126,7 @@ func (s *Store) HGetAll(key string) (map[string]string, error) {
 	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return nil, ErrKeyNotFound
 	}
 
@@ -153,7 +154,7 @@ func (s *Store) HLen(key string) (int, error) {
 	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || isExpired(entry.ExpiresAt) {
 		return 0, ErrKeyNotFound
 	}
 
