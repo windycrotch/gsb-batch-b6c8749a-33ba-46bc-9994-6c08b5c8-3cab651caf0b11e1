@@ -89,6 +89,11 @@ type Service struct {
 	clients       ClientLookup
 	refreshTokens RefreshTokenStore
 	kid           string
+
+	// clock is the time source for rotation tombstones and the reuse
+	// leeway. Nil uses time.Now; tests inject a controlled clock to make
+	// grace-period boundary checks deterministic.
+	clock func() time.Time
 }
 
 // NewService creates a new token Service, loading the private key from the
@@ -266,7 +271,7 @@ func (s *Service) RefreshWithDPoP(ctx context.Context, rawRefreshToken, jktThumb
 }
 
 func (s *Service) refreshInternal(ctx context.Context, rawRefreshToken, jktThumbprint string) (*api.AuthResult, error) {
-	keyEncoded, record, err := s.lookupRefreshToken(ctx, rawRefreshToken)
+	keyEncoded, rawRecord, record, err := s.lookupRefreshToken(ctx, rawRefreshToken)
 	if err != nil {
 		return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
 	}
@@ -307,12 +312,16 @@ func (s *Service) refreshInternal(ctx context.Context, rawRefreshToken, jktThumb
 		roles = user.Roles
 	}
 
-	// Rotate: consume the old record atomically. A concurrent refresh with
-	// the same token loses here and gets no tokens.
-	if err := s.consumeRefreshToken(ctx, keyEncoded, subject); err != nil {
+	// Rotate: claim the old record atomically and persist the rotation
+	// tombstone. GETDEL makes the claim single-winner under concurrency; a
+	// loser gets errRefreshReused and no tokens. A tombstone write failure is
+	// not swallowed: consume restores the live record and returns an error,
+	// so this refresh issues nothing and the client can retry the same token.
+	if err := s.consumeRefreshToken(ctx, keyEncoded, rawRecord, subject); err != nil {
 		if errors.Is(err, errRefreshReused) {
 			return nil, fmt.Errorf("invalid refresh token: %w", api.ErrUnauthorized)
 		}
+		s.logger.Error("refresh rotation failed", zap.String("subject", subject), zap.Error(err))
 		return nil, fmt.Errorf("refresh: %w", api.ErrInternalError)
 	}
 

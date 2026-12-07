@@ -37,6 +37,13 @@ import (
 //     token again (outside a short leeway for client retries) revokes every
 //     refresh token of that subject, so a copied token cannot keep a parallel
 //     chain alive next to the legitimate client.
+//
+// Rotation linearization: consumeRefreshToken uses GETDEL as the single
+// claim point, so concurrent submissions of the same token have exactly one
+// winner. The tombstone write that follows is part of the rotation's
+// correctness contract: if it fails, the live record is restored and the
+// refresh returns an error instead of issuing tokens, leaving the old token
+// usable for the client's retry. The marker error is never logged-and-swallowed.
 const (
 	refreshEpochKeyPrefix = "rt_epoch:"
 	refreshUsedKeyPrefix  = "rt_used:"
@@ -65,11 +72,21 @@ func (s *Service) RevokeAllRefreshTokens(ctx context.Context, subject string) er
 	if subject == "" {
 		return fmt.Errorf("revoke all refresh tokens: empty subject")
 	}
-	now := strconv.FormatInt(time.Now().UnixNano(), 10)
+	now := strconv.FormatInt(s.now().UnixNano(), 10)
 	if err := s.redis.Set(ctx, refreshEpochKeyPrefix+subject, now, s.cfg.RefreshTokenTTL).Err(); err != nil {
 		return fmt.Errorf("revoke all refresh tokens: %w", err)
 	}
 	return nil
+}
+
+// now returns the current time. The clock seam exists so tests can exercise
+// the grace-period boundary deterministically; production leaves clock nil
+// and gets time.Now.
+func (s *Service) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
 }
 
 // RevokeRefreshFamily invalidates every refresh token of one family, rotated
@@ -141,45 +158,47 @@ func decodeRefreshRecord(raw string) refreshTokenData {
 }
 
 // lookupRefreshToken verifies rawToken and returns its live record without
-// consuming it. A missing record is checked against the rotation tombstone:
-// a rotated token presented again after refreshReuseLeeway revokes all of
-// the subject's refresh tokens and returns errRefreshReused.
-func (s *Service) lookupRefreshToken(ctx context.Context, rawToken string) (string, refreshTokenData, error) {
+// consuming it. The raw Redis value is returned alongside the decoded record
+// so a failed rotation can restore the exact record it claimed. A missing
+// record is checked against the rotation tombstone: a rotated token presented
+// again after refreshReuseLeeway revokes all of the subject's refresh tokens
+// and returns errRefreshReused.
+func (s *Service) lookupRefreshToken(ctx context.Context, rawToken string) (string, string, refreshTokenData, error) {
 	keyEncoded, err := s.refreshKeyFromToken(rawToken)
 	if err != nil {
-		return "", refreshTokenData{}, err
+		return "", "", refreshTokenData{}, err
 	}
 
 	raw, err := s.redis.Get(ctx, refreshKeyPrefix+keyEncoded).Result()
 	if errors.Is(err, redis.Nil) {
-		return "", refreshTokenData{}, s.checkRefreshReuse(ctx, keyEncoded)
+		return "", "", refreshTokenData{}, s.checkRefreshReuse(ctx, keyEncoded)
 	}
 	if err != nil {
-		return "", refreshTokenData{}, fmt.Errorf("lookup refresh token: %w", err)
+		return "", "", refreshTokenData{}, fmt.Errorf("lookup refresh token: %w", err)
 	}
 
 	data := decodeRefreshRecord(raw)
 	epoch, err := s.refreshEpoch(ctx, data.Subject)
 	if err != nil {
-		return "", refreshTokenData{}, err
+		return "", "", refreshTokenData{}, err
 	}
 	if epoch != 0 && data.IssuedAt <= epoch {
 		// Revoked by a revoke-all; drop the record so it is not checked again.
 		_ = s.redis.Del(ctx, refreshKeyPrefix+keyEncoded).Err()
-		return "", refreshTokenData{}, fmt.Errorf("refresh token revoked")
+		return "", "", refreshTokenData{}, fmt.Errorf("refresh token revoked")
 	}
 
 	if data.FamilyID != "" {
 		n, err := s.redis.Exists(ctx, refreshFamilyRevokedKeyPrefix+data.FamilyID).Result()
 		if err != nil {
-			return "", refreshTokenData{}, fmt.Errorf("lookup refresh family: %w", err)
+			return "", "", refreshTokenData{}, fmt.Errorf("lookup refresh family: %w", err)
 		}
 		if n > 0 {
 			_ = s.redis.Del(ctx, refreshKeyPrefix+keyEncoded).Err()
-			return "", refreshTokenData{}, fmt.Errorf("refresh token revoked")
+			return "", "", refreshTokenData{}, fmt.Errorf("refresh token revoked")
 		}
 	}
-	return keyEncoded, data, nil
+	return keyEncoded, raw, data, nil
 }
 
 // checkRefreshReuse handles a refresh token whose live record is gone.
@@ -196,7 +215,11 @@ func (s *Service) checkRefreshReuse(ctx context.Context, keyEncoded string) erro
 	if err := json.Unmarshal([]byte(raw), &used); err != nil || used.Subject == "" {
 		return errRefreshReused
 	}
-	if time.Since(time.Unix(0, used.UsedAt)) <= refreshReuseLeeway {
+	if s.now().Sub(time.Unix(0, used.UsedAt)) <= refreshReuseLeeway {
+		// A duplicate presentation inside the leeway is a client retry of the
+		// rotation that just happened. Reject it without touching the
+		// subject's other sessions: the legitimate client holds the
+		// successor token.
 		return errRefreshReused
 	}
 
@@ -215,25 +238,59 @@ func (s *Service) checkRefreshReuse(ctx context.Context, keyEncoded string) erro
 	return errRefreshReused
 }
 
-// consumeRefreshToken atomically removes the live record for keyEncoded and
-// leaves a rotation tombstone. Returns errRefreshReused if another request
-// consumed it first.
-func (s *Service) consumeRefreshToken(ctx context.Context, keyEncoded, subject string) error {
-	if err := s.redis.GetDel(ctx, refreshKeyPrefix+keyEncoded).Err(); err != nil {
+// consumeRefreshToken claims the live record for keyEncoded and leaves a
+// rotation tombstone that makes a later replay detectable.
+//
+// GETDEL is the atomic claim point: under concurrent submissions of the same
+// token exactly one caller receives the record; every other caller gets
+// errRefreshReused and is rejected without revoking anything (the winner's
+// tombstone is fresh, so their duplicates are treated as in-leeway retries).
+//
+// The tombstone write is part of the rotation's correctness contract rather
+// than best-effort bookkeeping. If it fails, the claimed record is restored
+// verbatim (same key, same value, fresh TTL) and the error is returned to the
+// caller: the refresh must not issue new tokens, and the client's retry with
+// the same old token must succeed. Only after the tombstone is durable does
+// the caller proceed to mint the successor pair.
+func (s *Service) consumeRefreshToken(ctx context.Context, keyEncoded, rawRecord, subject string) error {
+	liveKey := refreshKeyPrefix + keyEncoded
+
+	if err := s.redis.GetDel(ctx, liveKey).Err(); err != nil {
 		if errors.Is(err, redis.Nil) {
 			return errRefreshReused
 		}
 		return fmt.Errorf("consume refresh token: %w", err)
 	}
 
-	tombstone, err := json.Marshal(usedRefreshRecord{Subject: subject, UsedAt: time.Now().UnixNano()})
-	if err == nil {
-		err = s.redis.Set(ctx, refreshUsedKeyPrefix+keyEncoded, tombstone, s.cfg.RefreshTokenTTL).Err()
-	}
+	tombstone, err := json.Marshal(usedRefreshRecord{Subject: subject, UsedAt: s.now().UnixNano()})
 	if err != nil {
-		s.logger.Warn("failed to record rotated refresh token", zap.String("subject", subject), zap.Error(err))
+		// Marshal of the fixed tombstone struct cannot fail in practice, but
+		// keep the rollback contract uniform.
+		s.restoreRefreshRecord(ctx, liveKey, rawRecord)
+		return fmt.Errorf("encode rotation tombstone: %w", err)
+	}
+
+	if err := s.redis.Set(ctx, refreshUsedKeyPrefix+keyEncoded, tombstone, s.cfg.RefreshTokenTTL).Err(); err != nil {
+		s.logger.Error("failed to write rotation used marker; restoring the live refresh record",
+			zap.String("subject", subject), zap.String("key", keyEncoded), zap.Error(err))
+		s.restoreRefreshRecord(ctx, liveKey, rawRecord)
+		return fmt.Errorf("record rotated refresh token: %w", err)
 	}
 	return nil
+}
+
+// restoreRefreshRecord puts a record that was claimed but could not be
+// tombstoned back into Redis so the old token remains usable. It is a
+// best-effort compensation: the caller already fails the refresh with the
+// marker error; a failed restore is logged loudly rather than swallowed.
+func (s *Service) restoreRefreshRecord(ctx context.Context, liveKey, rawRecord string) {
+	if rawRecord == "" {
+		return
+	}
+	if err := s.redis.Set(ctx, liveKey, rawRecord, s.cfg.RefreshTokenTTL).Err(); err != nil {
+		s.logger.Error("failed to restore refresh record after rotation marker failure",
+			zap.String("key", liveKey), zap.Error(err))
+	}
 }
 
 // revokeRefreshToken invalidates a single refresh token (RFC 7009 revocation

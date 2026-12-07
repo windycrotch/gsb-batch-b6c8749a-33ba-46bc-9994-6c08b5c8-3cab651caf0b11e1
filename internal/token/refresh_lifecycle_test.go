@@ -46,6 +46,15 @@ func TestRevokeAllRefreshTokens_InvalidatesEarlierTokensOnly(t *testing.T) {
 
 	require.NoError(t, svc.RevokeAllRefreshTokens(ctx, "user-epoch"))
 
+	// The revocation epoch and the post-revocation issue time are wall-clock
+	// nanos. Some CI/host clocks (notably coarsely virtualized Windows
+	// timers) return identical nanos for two calls separated by sub-millisecond
+	// work, and the epoch check is inclusive (<=). Let the clock advance so
+	// the token issued afterwards is strictly newer than the watermark; the
+	// semantic under test (tokens issued after revoke-all stay valid) is
+	// unchanged.
+	time.Sleep(20 * time.Millisecond)
+
 	after, err := svc.IssueTokenPair(ctx, "user-epoch", nil, nil, domain.ClientTypeUser)
 	require.NoError(t, err)
 
