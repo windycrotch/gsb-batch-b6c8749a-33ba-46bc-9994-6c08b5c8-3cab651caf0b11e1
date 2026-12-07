@@ -113,12 +113,21 @@ func isStreamTransport(transport string) bool {
 	return transport == "tls" || transport == "tcp-out"
 }
 
-// dialStream dials the platform for the stream transports — TLS (SIPS) or
-// plain TCP — registers the connection for bidirectional SIP (the
+// dialStream dials the platform for the stream transports, serialized with
+// every other dial/re-dial (dialMu) so a registration cycle and a re-dial
+// can never establish two connections to the platform at once.
+func (s *Server) dialStream(ctx context.Context) error {
+	s.dialMu.Lock()
+	defer s.dialMu.Unlock()
+	return s.dialStreamLocked(ctx)
+}
+
+// dialStreamLocked dials the platform for the stream transports — TLS (SIPS)
+// or plain TCP — registers the connection for bidirectional SIP (the
 // platform's INVITE/BYE/SUBSCRIBE arrive on the same connection), and
 // starts its read goroutine. Safe to call again after a drop: the fresh
-// connection replaces the stale streamRemote key.
-func (s *Server) dialStream(ctx context.Context) error {
+// connection replaces the stale streamRemote key. Caller holds dialMu.
+func (s *Server) dialStreamLocked(ctx context.Context) error {
 	addr := net.JoinHostPort(s.cfg.PlatformSIPAddress, strconv.Itoa(s.cfg.PlatformSIPPort))
 	var conn net.Conn
 	if s.cfg.Transport == "tls" {
@@ -170,7 +179,10 @@ func (s *Server) dialStream(ctx context.Context) error {
 
 	// Inbound SIP over the same connection (responses feed the REGISTER
 	// flow via handleResponse → regRespCh; requests dispatch normally).
-	go handleStreamConnection(ctx, conn, s)
+	// The table entry was stored above under s.mu; the read loop must NOT
+	// re-store it (a delayed goroutine start would otherwise resurrect a
+	// dead connection over its replacement).
+	go s.streamReadLoop(ctx, conn, remote)
 	go func() {
 		<-ctx.Done()
 		_ = conn.Close()
@@ -194,14 +206,18 @@ func (s *Server) startStreamClient(ctx context.Context) error {
 }
 
 // ensureStreamConn re-dials the platform when the stream connection has
-// dropped (the read goroutine removes it from tcpConns on exit). Called
-// before every re-registration attempt for the stream transports, so a
-// platform restart (or network blip) heals on the next cycle instead of
-// failing sends forever.
+// dropped (the read goroutine removes it from tcpConns on exit, and a
+// failed send drops the dead entry eagerly). Called before every
+// re-registration attempt for the stream transports, so a platform restart
+// (or network blip) heals on the next cycle instead of failing sends
+// forever. The check and the dial run under dialMu, so a re-dial and a
+// registration-triggered dial can never establish two connections.
 func (s *Server) ensureStreamConn(ctx context.Context) {
 	if !isStreamTransport(s.cfg.Transport) {
 		return
 	}
+	s.dialMu.Lock()
+	defer s.dialMu.Unlock()
 	s.mu.Lock()
 	remote := s.streamRemote
 	s.mu.Unlock()
@@ -211,18 +227,36 @@ func (s *Server) ensureStreamConn(ctx context.Context) {
 		}
 	}
 	slog.Info("gb28181: stream connection lost — re-dialing", "transport", s.cfg.Transport)
-	if err := s.dialStream(ctx); err != nil {
+	if err := s.dialStreamLocked(ctx); err != nil {
+		// Leave the table empty: the next registration cycle retries the
+		// dial instead of erroring on a stale entry forever.
 		slog.Warn("gb28181: stream re-dial failed", "error", err)
 	}
 }
 
-// handleStreamConnection adapts the stream connection (TLS or plain TCP)
-// to the shared Content-Length framed SIP reader.
+// streamReadLoop runs the SIP read loop of an outbound stream connection.
+// The connection-table entry is owned by dialStreamLocked; on exit the loop
+// removes the entry ONLY if it still points at this connection — a re-dial
+// may already have installed its replacement, and deleting that would
+// strand the device with a live connection it cannot send on.
+func (s *Server) streamReadLoop(ctx context.Context, conn net.Conn, remote string) {
+	defer func() {
+		s.tcpConns.CompareAndDelete(remote, conn)
+		_ = conn.Close()
+	}()
+	slog.Info("gb28181: stream read loop started", "remote", remote)
+	readSIPStream(ctx, bufio.NewReader(conn), conn, s)
+}
+
+// handleStreamConnection adapts an inbound listener connection (TLS
+// listener) to the shared Content-Length framed SIP reader.
 func handleStreamConnection(ctx context.Context, conn net.Conn, s *Server) {
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
 	s.tcpConns.Store(remote, conn)
-	defer s.tcpConns.Delete(remote)
+	// Remove only our own entry: a newer connection from the same peer may
+	// have replaced this one in the table while the read loop was running.
+	defer s.tcpConns.CompareAndDelete(remote, conn)
 	slog.Info("gb28181: stream read loop started", "remote", remote)
 
 	reader := bufio.NewReader(conn)

@@ -44,6 +44,10 @@ type Server struct {
 	// streamRemote is the outbound stream connection's remote-address
 	// key (transport "tls" / "tcp-out")
 	streamRemote string
+	// dialMu serializes outbound stream dials (initial dial + re-dials) so
+	// a registration cycle and a re-dial never establish two platform
+	// connections at once.
+	dialMu sync.Mutex
 	// infoQueries supplies the 2022 five information-query answers when
 	// installed (SetInfoQueryProvider).
 	infoQueries InfoQueryProvider
@@ -955,11 +959,23 @@ func (s *Server) sendToPlatform(msg SipMessage, platformAddr *net.UDPAddr) error
 		s.mu.Lock()
 		remote := s.streamRemote
 		s.mu.Unlock()
-		if conn, ok := s.tcpConns.Load(remote); ok {
-			_, err := conn.(net.Conn).Write(msg.Serialize())
-			return err
+		if remote != "" {
+			if conn, ok := s.tcpConns.Load(remote); ok {
+				c := conn.(net.Conn)
+				if _, err := c.Write(msg.Serialize()); err != nil {
+					// The connection is dead (platform restart, half-open
+					// TCP): drop the entry — only if it still names this
+					// connection — so the next registration cycle re-dials
+					// instead of erroring on the stale entry forever.
+					if s.tcpConns.CompareAndDelete(remote, c) {
+						_ = c.Close()
+					}
+					return err
+				}
+				return nil
+			}
 		}
-		return fmt.Errorf("gb28181: no SIPS connection to platform")
+		return fmt.Errorf("gb28181: no stream connection to platform")
 	}
 	_, err := s.sipConn.WriteToUDP(msg.Serialize(), platformAddr)
 	return err

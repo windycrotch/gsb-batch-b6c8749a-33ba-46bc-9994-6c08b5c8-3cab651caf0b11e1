@@ -56,7 +56,9 @@ func handleTCPConnection(ctx context.Context, conn net.Conn, s *Server) {
 
 	// Register connection in tcpConns map
 	s.tcpConns.Store(remoteAddr, conn)
-	defer s.tcpConns.Delete(remoteAddr)
+	// Remove only our own entry: a newer connection from the same peer may
+	// have replaced this one in the table while the read loop was running.
+	defer s.tcpConns.CompareAndDelete(remoteAddr, conn)
 
 	readSIPStream(ctx, bufio.NewReader(conn), conn, s)
 }
@@ -242,11 +244,20 @@ func readSIPStream(ctx context.Context, reader *bufio.Reader, conn net.Conn, s *
 	}
 }
 
-// sendToTCP sends data to a specific TCP connection.
+// sendToTCP sends data to a specific TCP connection. A failed write means
+// the connection is dead: the entry is dropped (only if it still names this
+// connection) so the outbound stream transports re-dial on the next
+// registration cycle instead of erroring on the stale entry forever.
 func (s *Server) sendToTCP(data []byte, addr *net.TCPAddr) error {
 	if conn, ok := s.tcpConns.Load(addr.String()); ok {
-		_, err := conn.(net.Conn).Write(data)
-		return err
+		c := conn.(net.Conn)
+		if _, err := c.Write(data); err != nil {
+			if s.tcpConns.CompareAndDelete(addr.String(), c) {
+				_ = c.Close()
+			}
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("no TCP connection for %s", addr.String())
 }
