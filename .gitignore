@@ -1,0 +1,62 @@
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Build artifacts
+bin/
+build/
+tmp/
+
+# Coverage & test
+coverage.out
+coverage.txt
+test-results/
+*.cover
+*.html
+
+# IDE/editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment files (NEVER commit these - contain secrets)
+.env
+.env.local
+.env.production
+.env.*.local
+.env_templates
+
+# Keep .env.example as a template (safe to commit)
+
+# Binary (root only, not examples/helm/genieacs-relay/)
+/genieacs-relay
+# AI assistant tooling — local only, never committed
+.claude/*
+!.claude/settings.json
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+.mcp.json
+.cursor/
+.cursorrules
+.aider*
+.omc/
+
+# Screenshots and dev tool artifacts
+.playwright-mcp/
+graphify-out/
+
+# Binary built from cmd/healthcheck for the container health probe
+/healthcheck
+.claude/HANDOFF.md
+.claude/tasks/
+.claude/settings.local.json
