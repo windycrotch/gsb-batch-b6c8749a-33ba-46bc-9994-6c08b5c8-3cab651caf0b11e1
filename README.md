@@ -132,7 +132,39 @@ netease, qq, qq_wx, kugou, bilibili, soda
 
 `/api/v1/music/search` 的 `q` 可以是关键词，也可以是平台分享链接。链接解析会自动识别歌曲、歌单或专辑。
 
-`/music/url`、`/music/stream` 和 `/music/inspect` 均支持 `quality` 参数。请求的档位不可用时，API 会按平台音质阶梯自动降级，并在响应或 `X-Audio-Quality` 头中返回实际档位。音质查询接口默认只返回平台支持的完整档位；增加 `probe=true` 后会探测当前 Cookie 对应的真实可用范围。
+`/music/url`、`/music/stream` 和 `/music/inspect` 均支持 `quality` 参数。请求的档位不可用时，API 会按平台音质阶梯自动降级；响应体中的 `quality`（实际档位）与 `X-Audio-Quality` 响应头始终一致，并通过 `requested_quality` / `fallback_from` / `degraded` 与 `X-Audio-Quality-Requested`、`X-Audio-Quality-Degraded` 头暴露“从哪个请求档位降下来”。请求了平台目录中不存在的档位（或无法识别的档位名）时按既有规则返回错误，不会静默降级。
+
+### 搜索聚合的失败可见性
+
+`/api/v1/music/search` 与兼容路由 `/music/search` 复用同一个 `handler.UnifiedSearch` 与 `service.AggregateSearch`，失败语义完全一致：
+
+- 部分平台失败：HTTP 仍为 `200`，`data` 中保留成功平台的 `songs` / `playlists` / `albums`（字段结构不变），同时新增：
+  - `data.failures`：失败平台数组，每项为 `{"source": "平台名", "reason": "错误/超时原因"}`；
+  - `data.failed_sources`：失败平台名数组；
+  - `data.partial`：是否部分失败；`data.all_failed`：是否全部失败；
+  - `data.total_sources` / `data.succeeded_sources`：请求平台数与成功数。
+- 全部平台失败：返回 HTTP `502`，信封 `code=502`、`msg` 说明全部失败，`data.failures` 列出每个平台及原因，不再表现为成功。
+- 合并按请求的 `sources` 顺序确定性输出；每条结果的 `source` 以实际发起请求的平台为准（不信任 provider 自填），同源同 ID 的重复行被折叠；不同平台的同一歌曲保留为各自带源标记的条目，不重复也不串源。
+- 失败信息只出现在响应体中（服务端日志另有记录），调用方无需查日志即可判断结果完整性。
+
+音质解析响应（`/music/url`、`/music/inspect`）在原有 `url` / `quality` / `ext` 基础上新增 `requested_quality`、`fallback_from`、`degraded`、`attempted_qualities`；`/music/stream` 为二进制流，等价信息通过 `X-Audio-Quality`、`X-Audio-Quality-Requested`、`X-Audio-Quality-Degraded` 响应头暴露（已加入 CORS `Access-Control-Expose-Headers`）。
+
+### 本地平台桩验收
+
+无需真实平台或网络即可复现全部验收场景。`service.RegisterSourceStub(source, SourceStub{...})` 是测试注入缝：可注册内存态的搜索/歌单/专辑函数与音质目录、`provider.AudioQualityProvider` 桩，优先级高于内置生产适配器；`service.ResetSourceStubs()` 用于清理。
+
+```bash
+# 全量测试（含 A1-A8 桩场景），并单独 verbose 运行验收用例
+bash scripts/acceptance-check.sh
+
+# 带竞态检测（并发混合档位场景）
+bash scripts/acceptance-check.sh -race
+
+# 只看并发混合档位 / 路由对照等单个场景
+go test -count=1 -v ./router/ -run 'TestAcceptanceA4|TestAcceptanceA3'
+```
+
+对应测试：`router/acceptance_stub_test.go`（A1-A8 经真实 gin 路由与 httptest 平台桩）与 `service/aggregate_test.go`（聚合、去重、降级溯源与并发隔离）。
 
 ### Ranking
 

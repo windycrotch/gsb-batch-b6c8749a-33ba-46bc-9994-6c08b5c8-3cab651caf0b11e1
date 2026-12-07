@@ -359,12 +359,11 @@ func UnifiedSearch(c *gin.Context) {
 		}
 	}
 
-	var allSongs []model.Song
-	var allPlaylists []model.Playlist
-	var allAlbums []model.Playlist
-	var errorMsg string
-
 	if isShareLink(keyword) {
+		var allSongs []model.Song
+		var allPlaylists []model.Playlist
+		var allAlbums []model.Playlist
+
 		src := service.DetectSource(keyword)
 		if src == "" {
 			c.JSON(400, Response{Code: 400, Msg: "不支持该链接的解析，或无法识别来源"})
@@ -406,70 +405,19 @@ func UnifiedSearch(c *gin.Context) {
 			}
 		}
 		if !parsed {
-			errorMsg = fmt.Sprintf("解析失败: 暂不支持 %s 平台的此链接类型或解析出错", src)
+			c.JSON(500, Response{Code: 500, Msg: fmt.Sprintf("解析失败: 暂不支持 %s 平台的此链接类型或解析出错", src)})
+			return
 		}
-	} else {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-
-		for _, src := range sources {
-			wg.Add(1)
-			go func(s string) {
-				defer wg.Done()
-				if searchType == "album" {
-					if fn := service.GetAlbumSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allAlbums = append(allAlbums, res...)
-							mu.Unlock()
-						}
-					}
-				} else if searchType == "playlist" {
-					if fn := service.GetPlaylistSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allPlaylists = append(allPlaylists, res...)
-							mu.Unlock()
-						}
-					}
-				} else {
-					if fn := service.GetSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allSongs = append(allSongs, res...)
-							mu.Unlock()
-						}
-					}
-				}
-			}(src)
-		}
-		wg.Wait()
-	}
-
-	if errorMsg != "" {
-		c.JSON(500, Response{Code: 500, Msg: errorMsg})
+		writeLinkSearchSuccess(c, searchType, allSongs, allPlaylists, allAlbums)
 		return
 	}
 
-	c.JSON(200, Response{
-		Code: 200,
-		Msg:  "success",
-		Data: gin.H{
-			"type":      searchType,
-			"songs":     allSongs,
-			"playlists": allPlaylists,
-			"albums":    allAlbums,
-		},
-	})
+	// Keyword search: concurrent multi-source aggregation with explicit
+	// per-platform failure collection, deterministic merge order and
+	// source-safe deduplication. Both /api/v1/music/search and /music/search
+	// route here, so failure visibility semantics are identical.
+	agg := service.AggregateSearch(searchType, keyword, sources)
+	writeSearchAggregate(c, agg)
 }
 
 // ==========================================
@@ -514,14 +462,14 @@ func StreamMusic(c *gin.Context) {
 	quality := requestedAudioQuality(c)
 
 	if source == "soda" {
-		info, resolvedQuality, err := service.ResolveSodaDownloadInfo(tempSong, quality)
+		info, resolution, err := service.ResolveSodaDownloadInfoDetail(tempSong, quality)
 		if err != nil {
 			c.String(502, "Soda info error")
 			return
 		}
 		tempSong.Ext = info.Format
 		filename := fmt.Sprintf("%s - %s.%s", name, artist, songExtension(tempSong, info.URL))
-		c.Header("X-Audio-Quality", resolvedQuality)
+		setQualityHeaders(c, resolution)
 		req, err := buildReq("GET", info.URL, "soda", "")
 		if err != nil {
 			c.String(502, "Soda request error")
@@ -550,7 +498,7 @@ func StreamMusic(c *gin.Context) {
 		return
 	}
 	filename := fmt.Sprintf("%s - %s.%s", name, artist, songExtension(tempSong, resolved.URL))
-	c.Header("X-Audio-Quality", resolved.Quality)
+	setQualityHeaders(c, resolved)
 
 	req, err := buildReq("GET", resolved.URL, source, c.GetHeader("Range"))
 	if err != nil {
@@ -592,30 +540,31 @@ func InspectMusic(c *gin.Context) {
 	song := songFromQuery(c)
 	src := song.Source
 	durStr := c.Query("duration")
+	qualityParam := requestedAudioQuality(c)
 
 	var urlStr string
-	var err error
-	var resolvedQuality string
+	var resolution service.ResolvedAudioQuality
 
 	if src == "soda" {
-		info, sodaQuality, sErr := service.ResolveSodaDownloadInfo(song, requestedAudioQuality(c))
+		info, sodaResolution, sErr := service.ResolveSodaDownloadInfoDetail(song, qualityParam)
 		if sErr != nil {
-			c.JSON(200, gin.H{"valid": false})
+			c.JSON(200, gin.H{"valid": false, "error": sErr.Error()})
 			return
 		}
 		urlStr = info.URL
-		resolvedQuality = sodaQuality
+		resolution = sodaResolution
 		song.Ext = info.Format
 	} else {
-		resolved, resolveErr := service.ResolveDownloadURL(src, song, requestedAudioQuality(c))
-		err = resolveErr
-		urlStr = resolved.URL
-		resolvedQuality = resolved.Quality
-		if err != nil || urlStr == "" {
-			c.JSON(200, gin.H{"valid": false})
+		resolved, resolveErr := service.ResolveDownloadURL(src, song, qualityParam)
+		if resolveErr != nil || resolved.URL == "" {
+			c.JSON(200, gin.H{"valid": false, "error": resolveErr.Error()})
 			return
 		}
+		urlStr = resolved.URL
+		resolution = resolved
 	}
+
+	setQualityHeaders(c, resolution)
 
 	req, _ := buildReq("GET", urlStr, src, "bytes=0-1")
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -647,12 +596,15 @@ func InspectMusic(c *gin.Context) {
 	}
 
 	c.JSON(200, gin.H{
-		"valid":   valid,
-		"url":     urlStr,
-		"quality": resolvedQuality,
-		"ext":     songExtension(song, urlStr),
-		"size":    fmt.Sprintf("%.1f MB", float64(size)/1024/1024),
-		"bitrate": bitrate,
+		"valid":             valid,
+		"url":               urlStr,
+		"quality":           resolution.Quality,
+		"requested_quality": resolution.RequestedQuality,
+		"fallback_from":     resolution.FallbackFrom,
+		"degraded":          resolution.Degraded,
+		"ext":               songExtension(song, urlStr),
+		"size":              fmt.Sprintf("%.1f MB", float64(size)/1024/1024),
+		"bitrate":           bitrate,
 	})
 }
 
@@ -818,13 +770,22 @@ func GetMusicUrl(c *gin.Context) {
 	src := song.Source
 	resolved, err := service.ResolveDownloadURL(src, song, requestedAudioQuality(c))
 	if err != nil {
+		// Unsupported requested tiers (or no playable tier) follow the existing
+		// error rule instead of silently returning a downgraded URL.
 		c.JSON(500, Response{Code: 500, Msg: err.Error()})
 		return
 	}
+	// The header must always describe the same actual tier as the body's
+	// quality field.
+	setQualityHeaders(c, resolved)
 	c.JSON(200, Response{Code: 200, Msg: "success", Data: gin.H{
-		"url":     resolved.URL,
-		"quality": resolved.Quality,
-		"ext":     songExtension(song, resolved.URL),
+		"url":                 resolved.URL,
+		"quality":             resolved.Quality,
+		"requested_quality":   resolved.RequestedQuality,
+		"fallback_from":       resolved.FallbackFrom,
+		"degraded":            resolved.Degraded,
+		"attempted_qualities": resolved.Attempted,
+		"ext":                 songExtension(song, resolved.URL),
 	}})
 }
 

@@ -241,6 +241,9 @@ func GetSourceDescription(source string) string {
 }
 
 func GetSearchFunc(source string) SearchFunc {
+	if stub, ok := lookupSourceStub(source); ok && stub.Search != nil {
+		return stub.Search
+	}
 	if p, ok := sourceProvider(source, CM.Get(source)).(provider.MusicProvider); ok {
 		return p.Search
 	}
@@ -248,6 +251,9 @@ func GetSearchFunc(source string) SearchFunc {
 }
 
 func GetAlbumSearchFunc(source string) SearchPlaylistFunc {
+	if stub, ok := lookupSourceStub(source); ok && stub.SearchAlbum != nil {
+		return stub.SearchAlbum
+	}
 	if p, ok := sourceProvider(source, CM.Get(source)).(provider.AlbumProvider); ok {
 		return p.SearchAlbum
 	}
@@ -275,6 +281,9 @@ func GetParseFunc(source string) func(string) (*model.Song, error) {
 // --- 追加：歌单相关工厂函数 ---
 
 func GetPlaylistSearchFunc(source string) SearchPlaylistFunc {
+	if stub, ok := lookupSourceStub(source); ok && stub.SearchPlaylist != nil {
+		return stub.SearchPlaylist
+	}
 	if p, ok := sourceProvider(source, CM.Get(source)).(provider.PlaylistProvider); ok {
 		return p.SearchPlaylist
 	}

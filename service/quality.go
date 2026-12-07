@@ -21,9 +21,40 @@ import (
 	"github.com/guohuiyuan/music-lib/spotify"
 )
 
+// ResolvedAudioQuality is the outcome of negotiating an audio tier for one
+// request. Quality is the tier actually delivered (and must equal the
+// X-Audio-Quality response header); RequestedQuality is the canonical tier the
+// caller asked for. When the resolver walked the platform's fallback ladder
+// down to a lower tier, Degraded is true and FallbackFrom records the tier the
+// degradation started from. All fields are per-call values: the resolver keeps
+// no request-scoped mutable state, so concurrent resolutions for different
+// tiers can never pollute each other.
 type ResolvedAudioQuality struct {
-	URL     string `json:"url"`
-	Quality string `json:"quality"`
+	URL              string   `json:"url"`
+	Quality          string   `json:"quality"`
+	RequestedQuality string   `json:"requested_quality,omitempty"`
+	FallbackFrom     string   `json:"fallback_from,omitempty"`
+	Degraded         bool     `json:"degraded"`
+	Attempted        []string `json:"attempted_qualities,omitempty"`
+}
+
+// qualityResolutionFromOrder builds the rich resolution result for the tier
+// that succeeded. requestedTier is the first tier of the fallback order, which
+// is exactly the canonical (possibly alias-normalized) requested tier.
+func qualityResolutionFromOrder(order []model.AudioQuality, used model.AudioQuality, url string, attempted []string) ResolvedAudioQuality {
+	requestedTier := string(order[0])
+	actualTier := string(used)
+	resolution := ResolvedAudioQuality{
+		URL:              url,
+		Quality:          actualTier,
+		RequestedQuality: requestedTier,
+		Attempted:        append([]string(nil), attempted...),
+	}
+	if requestedTier != string(model.AudioQualityAuto) && actualTier != requestedTier {
+		resolution.Degraded = true
+		resolution.FallbackFrom = requestedTier
+	}
+	return resolution
 }
 
 var audioQualitySourceOrder = []string{
@@ -64,6 +95,9 @@ func GetAudioQualitySourceNames() []string {
 
 func GetAudioQualityChoices(source string) ([]model.AudioQualityOption, error) {
 	source = strings.ToLower(strings.TrimSpace(source))
+	if stub, ok := lookupSourceStub(source); ok && stub.QualityOptions != nil {
+		return append([]model.AudioQualityOption(nil), stub.QualityOptions...), nil
+	}
 	factory, ok := audioQualityChoices[source]
 	if !ok {
 		return nil, fmt.Errorf("unsupported audio quality source: %s", source)
@@ -110,33 +144,54 @@ func ResolveDownloadURL(source string, song *model.Song, requestedQuality string
 	return resolveDownloadURL(qualityProvider, song, requestedQuality)
 }
 
+// ResolveSodaDownloadInfo resolves the soda download info and returns the
+// actual delivered quality tier. It is kept for backwards compatibility; new
+// callers that need degradation provenance should use
+// ResolveSodaDownloadInfoDetail.
 func ResolveSodaDownloadInfo(song *model.Song, requestedQuality string) (*soda.DownloadInfo, string, error) {
-	sodaProvider := soda.New(CM.Get("soda"))
-	order, err := audioQualityFallbackOrder(song, requestedQuality)
+	info, resolution, err := ResolveSodaDownloadInfoDetail(song, requestedQuality)
 	if err != nil {
 		return nil, "", err
 	}
+	return info, resolution.Quality, nil
+}
 
+// ResolveSodaDownloadInfoDetail is the soda-specific resolution path (soda
+// streams additionally carry PlayAuth for backend decryption) and returns the
+// same requested→actual quality provenance as ResolveDownloadURL.
+func ResolveSodaDownloadInfoDetail(song *model.Song, requestedQuality string) (*soda.DownloadInfo, ResolvedAudioQuality, error) {
+	sodaProvider := soda.New(CM.Get("soda"))
+	order, err := audioQualityFallbackOrder(song, requestedQuality)
+	if err != nil {
+		return nil, ResolvedAudioQuality{}, err
+	}
+
+	attempted := make([]string, 0, len(order))
 	var lastErr error
 	for _, quality := range order {
-		info, resolveErr := sodaProvider.GetDownloadInfoWithQuality(song, string(quality))
+		qualityName := string(quality)
+		attempted = append(attempted, qualityName)
+		info, resolveErr := sodaProvider.GetDownloadInfoWithQuality(song, qualityName)
 		if resolveErr == nil && info != nil && strings.TrimSpace(info.URL) != "" {
-			return info, string(quality), nil
+			return info, qualityResolutionFromOrder(order, quality, info.URL, attempted), nil
 		}
 		if resolveErr != nil {
 			lastErr = resolveErr
 		} else {
-			lastErr = fmt.Errorf("soda returned an empty download URL for quality %s", quality)
+			lastErr = fmt.Errorf("soda returned an empty download URL for quality %s", qualityName)
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no playable soda quality was found")
 	}
-	return nil, "", fmt.Errorf("audio unavailable from quality %s downward: %w", order[0], lastErr)
+	return nil, ResolvedAudioQuality{}, fmt.Errorf("audio unavailable from quality %s downward: %w", order[0], lastErr)
 }
 
 func audioQualityProviderForSource(source string) provider.AudioQualityProvider {
 	source = strings.ToLower(strings.TrimSpace(source))
+	if stub, ok := lookupSourceStub(source); ok && stub.QualityProvider != nil {
+		return stub.QualityProvider
+	}
 	candidate := sourceProvider(source, CM.Get(source))
 	if candidate == nil {
 		return nil
@@ -158,19 +213,19 @@ func resolveDownloadURL(
 		return ResolvedAudioQuality{}, err
 	}
 
+	attempted := make([]string, 0, len(order))
 	var lastErr error
 	for _, quality := range order {
-		downloadURL, resolveErr := qualityProvider.GetDownloadURLWithQuality(song, string(quality))
+		qualityName := string(quality)
+		attempted = append(attempted, qualityName)
+		downloadURL, resolveErr := qualityProvider.GetDownloadURLWithQuality(song, qualityName)
 		if resolveErr == nil && strings.TrimSpace(downloadURL) != "" {
-			return ResolvedAudioQuality{
-				URL:     downloadURL,
-				Quality: string(quality),
-			}, nil
+			return qualityResolutionFromOrder(order, quality, downloadURL, attempted), nil
 		}
 		if resolveErr != nil {
 			lastErr = resolveErr
 		} else {
-			lastErr = fmt.Errorf("source returned an empty download URL for quality %s", quality)
+			lastErr = fmt.Errorf("source returned an empty download URL for quality %s", qualityName)
 		}
 	}
 	if lastErr == nil {
