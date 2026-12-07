@@ -218,9 +218,17 @@ func SetupTestServer(t *testing.T) (*TestInterface, func()) {
 }
 
 // SetupTestServerSimple creates a test IMAP server without cleanup function
-// for backward compatibility with existing tests
+// for backward compatibility with existing tests.
+//
+// The DBManager owns open SQLite handles; on Windows those handles prevent
+// t.TempDir() from removing the database directory at test end, which makes
+// the TempDir cleanup fail even when every assertion passed. Register the
+// returned cleanup with t.Cleanup so the database connections are closed
+// before the temporary directories are removed (cleanups run LIFO: this
+// cleanup is registered after t.TempDir's, so it runs first).
 func SetupTestServerSimple(t *testing.T) *TestInterface {
-	srv, _ := SetupTestServer(t)
+	srv, cleanup := SetupTestServer(t)
+	t.Cleanup(cleanup)
 	return srv
 }
 
@@ -254,6 +262,12 @@ func CreateTestDB(t *testing.T) *db.DBManager {
 	if err != nil {
 		t.Fatalf("Failed to initialize test DBManager: %v", err)
 	}
+
+	// Close all SQLite handles before t.TempDir's cleanup removes the
+	// directory. On Windows open files make RemoveAll fail, which would
+	// mark the test failed even when all assertions passed. Cleanups run
+	// LIFO: this is registered after the TempDir cleanup, so it runs first.
+	t.Cleanup(func() { _ = dbManager.Close() })
 
 	return dbManager
 }

@@ -3,6 +3,7 @@ package selection
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"net"
 	"strings"
 
@@ -120,6 +121,10 @@ func HandleSelect(deps ServerDeps, conn net.Conn, tag string, parts []string, st
 	cmd := strings.ToUpper(parts[1])
 	isExamine := (cmd == "EXAMINE")
 
+	// Carry the access mode on the selection state so every later write
+	// command can enforce it: EXAMINE is read-only, SELECT is read-write.
+	state.SelectedReadOnly = isExamine
+
 	// Send REQUIRED untagged responses in the correct order per RFC 3501
 	// For SELECT: FLAGS, EXISTS, RECENT
 	// For EXAMINE: EXISTS, RECENT, then FLAGS (per RFC 3501 example)
@@ -172,62 +177,81 @@ func HandleClose(deps ServerDeps, conn net.Conn, tag string, state *models.Clien
 		return
 	}
 
-	// Per RFC 3501: CLOSE permanently removes all messages with \Deleted flag
-	// from the currently selected mailbox, and returns to authenticated state
-	// No untagged EXPUNGE responses are sent (unlike EXPUNGE command)
-
-	// Important: Per RFC 3501, if mailbox is read-only (selected with EXAMINE),
-	// no messages are removed and no error is given.
-	// Since we don't currently track read-only state in ClientState,
-	// we always perform the expunge operation.
-	// TODO: Add ReadOnly field to ClientState to properly handle EXAMINE
+	mailboxID := state.SelectedMailboxID
+	readOnly := state.SelectedReadOnly
 
 	// Get user database
 	userDB, err := deps.GetUserDB(resolveStateEmail(state))
 	if err != nil {
-		// Clear selection and return
-		state.SelectedMailboxID = 0
-		state.SelectedFolder = ""
-		deps.SendResponse(conn, fmt.Sprintf("%s OK CLOSE completed", tag))
+		// Keep the selection so the session state still matches the database;
+		// report the failure instead of silently dropping the selection.
+		deps.SendResponse(conn, fmt.Sprintf("%s NO CLOSE failed: database error: %v", tag, err))
 		return
 	}
 
-	// Delete all messages with \Deleted flag from the mailbox
-	// Query for all messages with \Deleted flag in the current mailbox
-	rows, err := userDB.Query(`
-		SELECT id FROM message_mailbox
-		WHERE mailbox_id = ? AND flags LIKE '%\Deleted%'
-	`, state.SelectedMailboxID)
-
-	if err == nil {
-		defer func() { _ = rows.Close() }()
-
-		// Collect all message_mailbox IDs to delete
-		var idsToDelete []int64
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err == nil {
-				idsToDelete = append(idsToDelete, id)
-			}
-		}
-
-		// Delete the messages from message_mailbox table
-		// This removes them from the mailbox but keeps the message data
-		for _, id := range idsToDelete {
-			_, _ = userDB.Exec(`DELETE FROM message_mailbox WHERE id = ?`, id)
+	// Per RFC 3501 §6.4.2: CLOSE permanently removes all messages with the
+	// \Deleted flag from the currently selected mailbox and returns to the
+	// authenticated state. No untagged EXPUNGE responses are sent (unlike
+	// the EXPUNGE command).
+	//
+	// A mailbox opened with EXAMINE is read-only: CLOSE must not remove any
+	// message, but it still returns the connection to the authenticated
+	// state with a tagged OK.
+	if !readOnly {
+		// Delete all \Deleted messages in one atomic transaction so the
+		// database can never be left with a partially closed mailbox.
+		if err := expungeDeletedMessagesTx(userDB, mailboxID); err != nil {
+			log.Printf("CLOSE failed to expunge mailbox %d: %v", mailboxID, err)
+			// Keep selection and cached counts intact on failure so the
+			// client can retry and session state stays consistent with DB.
+			deps.SendResponse(conn, fmt.Sprintf("%s NO CLOSE failed: %v", tag, err))
+			return
 		}
 	}
 
-	// Return to authenticated state by clearing the selected mailbox
+	// Return to authenticated state and drop every selection-related cache
+	// (counts, recent, UID validity/next and the read-only mode). The next
+	// SELECT re-reads EXISTS/RECENT/UID data from the database, so the
+	// post-CLOSE view always reflects the real remaining messages.
+	resetSelectionState(state)
+
+	// Always complete successfully per RFC 3501
+	deps.SendResponse(conn, fmt.Sprintf("%s OK CLOSE completed", tag))
+}
+
+// expungeDeletedMessagesTx removes every message_mailbox row carrying the
+// \Deleted flag in the given mailbox within a single transaction. The bulk
+// delete is atomic: either all marked rows are removed or none are.
+func expungeDeletedMessagesTx(userDB *sql.DB, mailboxID int64) error {
+	tx, err := userDB.Begin()
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`
+		DELETE FROM message_mailbox
+		WHERE mailbox_id = ? AND flags LIKE '%\Deleted%'
+	`, mailboxID); err != nil {
+		return fmt.Errorf("delete \\Deleted messages: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit expunge transaction: %w", err)
+	}
+	return nil
+}
+
+// resetSelectionState clears all per-selection session state, returning the
+// connection to the authenticated (not-selected) state.
+func resetSelectionState(state *models.ClientState) {
 	state.SelectedFolder = ""
 	state.SelectedMailboxID = 0
+	state.SelectedReadOnly = false
 	state.LastMessageCount = 0
 	state.LastRecentCount = 0
 	state.UIDValidity = 0
 	state.UIDNext = 0
-
-	// Always complete successfully per RFC 3501
-	deps.SendResponse(conn, fmt.Sprintf("%s OK CLOSE completed", tag))
 }
 
 // ===== UNSELECT =====
@@ -249,13 +273,8 @@ func HandleUnselect(deps ServerDeps, conn net.Conn, tag string, parts []string, 
 		return
 	}
 
-	// Close mailbox without expunging messages
-	state.SelectedFolder = ""
-	state.SelectedMailboxID = 0
-	// Reset state tracking
-	state.LastMessageCount = 0
-	state.LastRecentCount = 0
-	state.UIDValidity = 0
-	state.UIDNext = 0
+	// Close mailbox without expunging messages; clear all selection caches
+	// and the read-only access mode.
+	resetSelectionState(state)
 	deps.SendResponse(conn, fmt.Sprintf("%s OK UNSELECT completed", tag))
 }

@@ -183,6 +183,12 @@ func handleUIDSearch(deps ServerDeps, conn net.Conn, tag string, parts []string,
 // handleUIDStore implements UID STORE command
 // Updates flags for messages by UID
 func handleUIDStore(deps ServerDeps, conn net.Conn, tag string, parts []string, state *models.ClientState) {
+	// EXAMINE selections are read-only: UID STORE must not modify flags.
+	if state.SelectedReadOnly {
+		deps.SendResponse(conn, fmt.Sprintf("%s NO [READ-ONLY] UID STORE not permitted on a read-only (EXAMINE) mailbox", tag))
+		return
+	}
+
 	if len(parts) < 6 {
 		deps.SendResponse(conn, fmt.Sprintf("%s BAD UID STORE requires UID sequence, operation, and flags", tag))
 		return
@@ -487,6 +493,12 @@ func flagSetToString(flagSet map[string]bool) string {
 // Syntax: UID EXPUNGE <uid-set>
 // Permanently removes messages in the UID set that have the \Deleted flag
 func handleUIDExpunge(deps ServerDeps, conn net.Conn, tag string, parts []string, state *models.ClientState) {
+	// EXAMINE selections are read-only: no expunges.
+	if state.SelectedReadOnly {
+		deps.SendResponse(conn, fmt.Sprintf("%s NO [READ-ONLY] UID EXPUNGE not permitted on a read-only (EXAMINE) mailbox", tag))
+		return
+	}
+
 	if len(parts) < 4 {
 		deps.SendResponse(conn, fmt.Sprintf("%s BAD UID EXPUNGE requires UID sequence", tag))
 		return

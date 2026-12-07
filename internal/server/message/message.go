@@ -817,9 +817,18 @@ func HandleStore(deps ServerDeps, conn net.Conn, tag string, parts []string, sta
 		return
 	}
 
-	// Parse command: STORE sequence data-item value
-	if len(parts) < 4 {
-		deps.SendResponse(conn, fmt.Sprintf("%s BAD STORE requires sequence set, data item, and value", tag))
+	// An EXAMINE selection is read-only: no flag changes, no auto-moves.
+	// Reject before parsing/executing anything so the batch is a no-op.
+	if state.SelectedReadOnly {
+		deps.SendResponse(conn, fmt.Sprintf("%s NO [READ-ONLY] Mailbox selected with EXAMINE is read-only; STORE is not permitted", tag))
+		return
+	}
+
+	// Parse command: STORE sequence data-item flag-list. The flag list is
+	// present as at least one token (it may arrive as a single "(\\Seen)"
+	// token or as several tokens when the parenthesized list contains spaces).
+	if len(parts) < 5 {
+		deps.SendResponse(conn, fmt.Sprintf("%s BAD STORE requires sequence set, data item, and flag list", tag))
 		return
 	}
 
@@ -850,117 +859,27 @@ func HandleStore(deps ServerDeps, conn net.Conn, tag string, parts []string, sta
 		return
 	}
 
-	// Parse sequence set
-	sequences := utils.ParseSequenceSetWithDB(sequenceSet, state.SelectedMailboxID, userDB)
-	if len(sequences) == 0 {
-		deps.SendResponse(conn, fmt.Sprintf("%s BAD Invalid sequence set", tag))
+	// Apply the whole batch atomically. ApplySequenceStore validates the
+	// sequence set, computes every new flag and performs flag updates plus
+	// Junk/NonJunk moves inside one transaction; on any failure it rolls
+	// back and returns a reason, so no partial marks or moves remain.
+	result, err := ApplySequenceStore(userDB, state.SelectedMailboxID, sequenceSet, dataItem, silent, newFlags)
+	if err != nil {
+		log.Printf("STORE batch %s failed in mailbox %d: %v", tag, state.SelectedMailboxID, err)
+		deps.SendResponse(conn, fmt.Sprintf("%s NO STORE failed: %v", tag, err))
 		return
 	}
 
-	// Process each message in the sequence
-	for _, seqNum := range sequences {
-		// Get message by sequence number
-		query := `
-			SELECT mm.message_id, mm.uid, mm.flags, mm.internal_date
-			FROM message_mailbox mm
-			WHERE mm.mailbox_id = ?
-			ORDER BY mm.uid ASC
-			LIMIT 1 OFFSET ?
-		`
-		var messageID, uid int64
-		var currentFlags, internalDate string
-		err := userDB.QueryRow(query, state.SelectedMailboxID, seqNum-1).Scan(&messageID, &uid, &currentFlags, &internalDate)
-		if err != nil {
-			// Message not found - skip
-			continue
-		}
-
-		// Calculate new flags based on operation
-		updatedFlags := CalculateNewFlags(currentFlags, newFlags, dataItem)
-
-		// Check if Junk or NonJunk flags were added
-		currentFlagsSet := parseFlagsToSet(currentFlags)
-		updatedFlagsSet := parseFlagsToSet(updatedFlags)
-
-		junkAdded := !currentFlagsSet["Junk"] && updatedFlagsSet["Junk"]
-		nonJunkAdded := !currentFlagsSet["NonJunk"] && updatedFlagsSet["NonJunk"]
-
-		// Auto-move messages based on Junk/NonJunk flags
-		// These flags are mutually exclusive - ensure only one is set
-		if junkAdded {
-			// Remove NonJunk flag if present (mutually exclusive with Junk)
-			cleanedFlags := removeFlagFromSet(updatedFlagsSet, "NonJunk")
-			cleanedFlagsStr := flagSetToString(cleanedFlags)
-
-			// Move to Spam folder, saving the current mailbox as original
-			err = MoveMessageToMailbox(userDB, messageID, state.SelectedMailboxID, "Spam", state.UserID, cleanedFlagsStr, internalDate, &state.SelectedMailboxID)
-			if err != nil {
-				log.Printf("Failed to move message %d to Spam: %v", messageID, err)
-			} else {
-				log.Printf("Auto-moved message %d to Spam folder (Junk flag added)", messageID)
-				// Send EXPUNGE notification to tell client the message is gone from this mailbox
-				if !silent {
-					deps.SendResponse(conn, fmt.Sprintf("* %d EXPUNGE", seqNum))
-				}
-				// Message was moved - don't send FETCH response since it's no longer in this mailbox
-				continue
-			}
-		} else if nonJunkAdded {
-			// Remove Junk flag if present (mutually exclusive with NonJunk)
-			cleanedFlags := removeFlagFromSet(updatedFlagsSet, "Junk")
-			cleanedFlagsStr := flagSetToString(cleanedFlags)
-
-			// Determine restoration target
-			targetFolder := "INBOX"
-			var prevMailboxID sql.NullInt64
-			dbErr := userDB.QueryRow("SELECT previous_mailbox_id FROM message_mailbox WHERE message_id = ? AND mailbox_id = ?", messageID, state.SelectedMailboxID).Scan(&prevMailboxID)
-			if dbErr != nil && dbErr != sql.ErrNoRows {
-				log.Printf("Failed to query previous_mailbox_id for message %d: %v", messageID, dbErr)
-			}
-
-			if prevMailboxID.Valid {
-				// Try to get the name of the previous mailbox
-				var prevName string
-				dbErr = userDB.QueryRow("SELECT name FROM mailboxes WHERE id = ?", prevMailboxID.Int64).Scan(&prevName)
-				if dbErr != nil && dbErr != sql.ErrNoRows {
-					log.Printf("Failed to get name for previous mailbox ID %d: %v", prevMailboxID.Int64, dbErr)
-				} else if dbErr == nil {
-					targetFolder = prevName
-				}
-			}
-
-			// Move to target folder (original or INBOX)
-			err = MoveMessageToMailbox(userDB, messageID, state.SelectedMailboxID, targetFolder, state.UserID, cleanedFlagsStr, internalDate, nil)
-			if err != nil {
-				log.Printf("Failed to move message %d to %s: %v", messageID, targetFolder, err)
-			} else {
-				log.Printf("Auto-moved message %d to %s (NonJunk flag added)", messageID, targetFolder)
-				// Send EXPUNGE notification to tell client the message is gone from this mailbox
-				if !silent {
-					deps.SendResponse(conn, fmt.Sprintf("* %d EXPUNGE", seqNum))
-				}
-				// Message was moved - don't send FETCH response since it's no longer in this mailbox
-				continue
-			}
-		}
-
-		// Update flags in database (only if message wasn't moved)
-		updateQuery := "UPDATE message_mailbox SET flags = ? WHERE message_id = ? AND mailbox_id = ?"
-		_, err = userDB.Exec(updateQuery, updatedFlags, messageID, state.SelectedMailboxID)
-		if err != nil {
-			log.Printf("Failed to update flags for message %d: %v", messageID, err)
-			continue
-		}
-
-		// Send untagged FETCH response unless .SILENT
-		if !silent {
-			flagsFormatted := "()"
-			if updatedFlags != "" {
-				flagsFormatted = fmt.Sprintf("(%s)", updatedFlags)
-			}
-			deps.SendResponse(conn, fmt.Sprintf("* %d FETCH (FLAGS %s)", seqNum, flagsFormatted))
-		}
+	// Commit succeeded: now emit the collected untagged notifications in
+	// protocol order (FETCH for flag updates, EXPUNGE for auto-moves).
+	for _, eventLine := range result.Events {
+		deps.SendResponse(conn, eventLine)
 	}
+
+	// Keep the session's count/recent caches aligned with the committed
+	// state (a batch containing Junk moves can change the EXISTS count).
+	state.LastMessageCount = result.MessageCount
+	state.LastRecentCount = result.RecentCount
 
 	deps.SendResponse(conn, fmt.Sprintf("%s OK STORE completed", tag))
 }
@@ -1584,14 +1503,12 @@ func HandleExpunge(deps ServerDeps, conn net.Conn, tag string, parts []string, s
 		return
 	}
 
-	// Per RFC 3501: EXPUNGE permanently removes all messages with \Deleted flag
-	// Before returning OK, an untagged EXPUNGE response is sent for each message removed
-	// The key difference from CLOSE: EXPUNGE sends untagged responses showing which
-	// messages were deleted
-
-	// Important: Per RFC 3501, if mailbox is read-only (selected with EXAMINE),
-	// EXPUNGE should return NO
-	// TODO: Add ReadOnly field to ClientState to properly handle EXAMINE
+	// A mailbox opened with EXAMINE is read-only: EXPUNGE must not remove
+	// anything and returns a tagged NO with the [READ-ONLY] response code.
+	if state.SelectedReadOnly {
+		deps.SendResponse(conn, fmt.Sprintf("%s NO [READ-ONLY] EXPUNGE not permitted on a read-only (EXAMINE) mailbox", tag))
+		return
+	}
 
 	// Get user database
 	userDB, err := deps.GetUserDB(resolveStateEmail(state))
@@ -1600,91 +1517,26 @@ func HandleExpunge(deps ServerDeps, conn net.Conn, tag string, parts []string, s
 		return
 	}
 
-	// Query for all messages with \Deleted flag, ordered by sequence number
-	// We need to get the sequence numbers before deletion
-	rows, err := userDB.Query(`
-		SELECT id, uid FROM message_mailbox
-		WHERE mailbox_id = ? AND flags LIKE '%\Deleted%'
-		ORDER BY uid ASC
-	`, state.SelectedMailboxID)
-
+	// Remove all \Deleted messages atomically. ApplyExpunge computes the
+	// adjusted EXPUNGE sequence numbers from the pre-delete ordering and
+	// deletes in one transaction; on failure nothing is removed and the
+	// client gets a NO with the reason instead of a false OK.
+	result, err := ApplyExpunge(userDB, state.SelectedMailboxID)
 	if err != nil {
+		log.Printf("EXPUNGE %s failed in mailbox %d: %v", tag, state.SelectedMailboxID, err)
 		deps.SendResponse(conn, fmt.Sprintf("%s NO EXPUNGE failed: %v", tag, err))
 		return
 	}
-	defer func() { _ = rows.Close() }()
 
-	// Collect messages to delete with their UIDs
-	type messageToDelete struct {
-		id  int64
-		uid int64
-	}
-	var messagesToDelete []messageToDelete
-	for rows.Next() {
-		var msg messageToDelete
-		if err := rows.Scan(&msg.id, &msg.uid); err == nil {
-			messagesToDelete = append(messagesToDelete, msg)
-		}
-	}
-	_ = rows.Close()
-
-	// If no messages to delete, just return OK
-	if len(messagesToDelete) == 0 {
-		deps.SendResponse(conn, fmt.Sprintf("%s OK EXPUNGE completed", tag))
-		return
+	// Send untagged EXPUNGE responses only after the commit succeeded.
+	for _, eventLine := range result.Events {
+		deps.SendResponse(conn, eventLine)
 	}
 
-	// Get all messages in the mailbox to calculate sequence numbers
-	allRows, err := userDB.Query(`
-		SELECT id, uid FROM message_mailbox
-		WHERE mailbox_id = ?
-		ORDER BY uid ASC
-	`, state.SelectedMailboxID)
-
-	if err != nil {
-		deps.SendResponse(conn, fmt.Sprintf("%s NO EXPUNGE failed: %v", tag, err))
-		return
-	}
-	defer func() { _ = allRows.Close() }()
-
-	// Build a map of message IDs to sequence numbers
-	sequenceMap := make(map[int64]int)
-	seqNum := 1
-	for allRows.Next() {
-		var id, uid int64
-		if err := allRows.Scan(&id, &uid); err == nil {
-			sequenceMap[id] = seqNum
-			seqNum++
-		}
-	}
-	_ = allRows.Close()
-
-	// Delete messages and send EXPUNGE responses
-	// Important: As we delete messages, sequence numbers change for subsequent messages
-	// We need to account for this by tracking how many messages we've deleted
-	deletedCount := 0
-	for _, msg := range messagesToDelete {
-		// Get the original sequence number for this message
-		originalSeqNum := sequenceMap[msg.id]
-
-		// Adjust for previously deleted messages in this EXPUNGE operation
-		// When we delete message N, all messages after it shift down by 1
-		adjustedSeqNum := originalSeqNum - deletedCount
-
-		// Send untagged EXPUNGE response with the adjusted sequence number
-		deps.SendResponse(conn, fmt.Sprintf("* %d EXPUNGE", adjustedSeqNum))
-
-		// Delete the message from the mailbox
-		_, _ = userDB.Exec(`DELETE FROM message_mailbox WHERE id = ?`, msg.id)
-
-		deletedCount++
-	}
-
-	// Update state tracking
-	state.LastMessageCount -= len(messagesToDelete)
-	if state.LastMessageCount < 0 {
-		state.LastMessageCount = 0
-	}
+	// Refresh session caches from the committed database state so subsequent
+	// NOOP/SELECT logic and the client's view never disagree.
+	state.LastMessageCount = result.MessageCount
+	state.LastRecentCount = result.RecentCount
 
 	// Send completion response
 	deps.SendResponse(conn, fmt.Sprintf("%s OK EXPUNGE completed", tag))
