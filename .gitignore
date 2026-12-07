@@ -1,0 +1,99 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
+# IDE and Editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Temporary and log files
+TODO.md
+logs.txt
+*.log
+tmp/*
+tmp/
+.task/
+gen/*
+
+# K3s dev overlay (contains real credentials)
+examples/kustomize/overlays/k3s-dev/
+
+# Sensitive files - NEVER commit these
+secret.md
+.omc/
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+credentials.json
+secrets.yaml
+secrets.yml
+config/local.yaml
+config/local.yml
+config/config-dev.yml
+config/config-prod.yaml
+# No cfg.yaml needed - OID mappings are generated dynamically in code
+
+# Build outputs
+/bin/
+/dist/
+/build/
+bin/
+
+# User-specific directories
+/sumitroajiprabowo/
+/cepatkilatteknologi/
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# K6 load test results
+k6-results.json
+
+# Backup files
+*.bak
+*.backup
+
+# AI assistant tooling — local only, never committed
+.claude/*
+!.claude/settings.json
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+.mcp.json
+.cursor/
+.cursorrules
+.aider*
+.omc/
+
+# Local artefacts — screenshots, tool output, coverage
+*.png
+graphify-out/
+.playwright-mcp/
+coverage*.out
+.claude/HANDOFF.md
+.claude/tasks/
+.claude/settings.local.json

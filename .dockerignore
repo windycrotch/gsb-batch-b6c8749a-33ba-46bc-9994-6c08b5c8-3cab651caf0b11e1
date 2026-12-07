@@ -1,0 +1,65 @@
+# Git
+.git
+.gitignore
+.gitattributes
+
+# CI/CD
+.github/
+Makefile
+Dockerfile*
+docker-compose*.yml
+
+# Documentation
+*.md
+docs/
+
+# Development tools
+.task/
+Taskfile.yml
+*.toml
+!.air.toml
+.editorconfig
+.gitleaks.toml
+.golangci.yml
+lefthook.yml
+CODEOWNERS
+
+# Test and coverage
+*_test.go
+coverage.out
+coverage.html
+test-results/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Examples and local
+/sumitroajiprabowo/
+examples/kustomize/overlays/k3s-dev/
+
+# AI assistant tooling — local only, never committed
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+.mcp.json
+.cursor/
+.cursorrules
+.aider*
+.omc/
+
+# Screenshots and dev tool artifacts
+.playwright-mcp/
+graphify-out/
