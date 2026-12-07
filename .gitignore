@@ -1,0 +1,52 @@
+# Keep .gitignore and .dockerignore in sync.
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+/dist/**
+!/dist/dist.go
+/dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+go.work
+go.work.sum
+
+# Secrets
+/keys.txt
+*.pem
+*.env
+*.secret
+*.jwk
+
+# Testing
+tests.xml
+coverage.*
+codeclimate.json
+/coverage
+/coverage-frontend
+/playwright-report
+/playwright-screenshots
+/test-results
+/test-results-sipass
+/a11y-report
+/blob-report
+
+# Binaries
+/charon

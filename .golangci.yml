@@ -1,0 +1,96 @@
+version: "2"
+linters:
+  default: all
+  disable:
+    - arangolint
+    - cyclop
+    - depguard
+    - funcorder
+    - funlen
+    - gocognit
+    - gocyclo
+    - godox
+    - gomodguard
+    - nlreturn
+    - unqueryvet
+    - varnamelen
+    - wsl
+    - wsl_v5
+  settings:
+    errcheck:
+      check-type-assertions: true
+    exhaustruct:
+      allow-empty: true
+    goconst:
+      ignore-string-values:
+        - "RS256"
+        - "client_secret_post"
+        - "client_secret_basic"
+        - "can_update"
+        - "can_use"
+        - "is_current"
+        - "code"
+        - "email"
+        - "none"
+        - "refresh_token"
+        - "profile"
+        - "Authorization"
+    gocritic:
+      disabled-checks:
+        - ifElseChain
+    godot:
+      scope: all
+    govet:
+      disable:
+        - fieldalignment
+      enable-all: true
+    lll:
+      line-length: 170
+    nestif:
+      min-complexity: 15
+    nolintlint:
+      require-specific: true
+      allow-unused: false
+    staticcheck:
+      checks:
+        - all
+    tagalign:
+      strict: true
+    testifylint:
+      require-error:
+        fn-pattern: ^(NoError|NotErrorIs)$
+  exclusions:
+    generated: strict
+    warn-unused: true
+    rules:
+      - linters:
+          - govet
+        text: 'shadow: declaration of "(err|errE)" shadows declaration'
+      - linters:
+          - revive
+        text: "exported: exported var Err"
+      - linters:
+          - goconst
+          - lll
+          - wrapcheck
+        path: .*_test\.go
+formatters:
+  enable:
+    - gofmt
+    - gofumpt
+    - goimports
+    # - gci
+    # - golines
+    # - swaggo
+  settings:
+    goimports:
+      local-prefixes:
+        - gitlab.com/charon/charon
+  exclusions:
+    generated: strict
+    warn-unused: true
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+run:
+  timeout: 4m
