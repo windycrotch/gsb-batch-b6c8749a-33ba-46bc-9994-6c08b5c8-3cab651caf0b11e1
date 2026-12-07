@@ -45,17 +45,21 @@ order by
 ### List files on Linux host and show the stream used for output
 This query is used to analyze the output stream from a specific command executed on a Linux host. It can help in identifying any potential issues or errors that occurred during the execution of the command.
 
+`stream` is either `stdout` or `stderr`, and `line_number` starts at 1 and increases independently within each stream, so the two streams can be told apart and re-ordered correctly. Lines are reported the same way for local and remote connections, regardless of the command's exit code.
+
 ```sql+postgres
 select
   _ctx ->> 'connection_name' as host,
   line,
-  stream
+  stream,
+  line_number
 from
   exec_command_line 
 where
   command = 'ls non_existing_file' 
 order by
   _ctx ->> 'connection_name',
+  stream,
   line_number;
 ```
 
@@ -63,13 +67,15 @@ order by
 select
   json_extract(_ctx, '$.connection_name') as host,
   line,
-  stream
+  stream,
+  line_number
 from
   exec_command_line 
 where
   command = 'ls non_existing_file' 
 order by
   json_extract(_ctx, '$.connection_name'),
+  stream,
   line_number;
 ```
 

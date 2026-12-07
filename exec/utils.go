@@ -70,7 +70,10 @@ func prepareCommand(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateD
 
 	plugin.Logger(ctx).Debug("listLocalCommand", "cmdargs", cmdargs)
 
-	cmd := exec.CommandContext(ctx, cmdargs[0], cmdargs[1:]...)
+	// Note: deliberately not exec.CommandContext - cancellation is handled by
+	// the runner, which kills the whole process tree rather than only the
+	// shell process started here.
+	cmd := exec.Command(cmdargs[0], cmdargs[1:]...)
 
 	// Dir specifies the working directory of the command.
 	// If Dir is the empty string (this is default), runs the command

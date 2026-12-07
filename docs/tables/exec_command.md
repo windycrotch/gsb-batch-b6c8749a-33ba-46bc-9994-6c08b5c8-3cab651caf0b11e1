@@ -346,13 +346,14 @@ where
 ### Handle failing commands
 Determine the areas in which commands are failing by analyzing the output of those commands. This can be especially useful for diagnosing and troubleshooting issues in your system.
 
+`stdout_output`, `stderr_output` and `exit_code` are reported independently of whether the command succeeded or failed, on both local and remote connections. Use `exit_code` to detect failure and pick whichever stream you need.
+
 ```sql+postgres
 select
   _ctx ->> 'connection_name' as host,
-  case
-    when exit_code = 0 then stdout_output
-    else stderr_output
-  end as output
+  exit_code,
+  stdout_output,
+  stderr_output
 from
   exec_command 
 where
@@ -362,10 +363,9 @@ where
 ```sql+sqlite
 select
   json_extract(_ctx, '$.connection_name') as host,
-  case
-    when exit_code = 0 then stdout_output
-    else stderr_output
-  end as output
+  exit_code,
+  stdout_output,
+  stderr_output
 from
   exec_command 
 where
