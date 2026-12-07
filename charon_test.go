@@ -53,7 +53,48 @@ func (s *Service) TestingUpdateOrganization(ctx context.Context, organization *O
 func (s *Service) TestingBlockAccounts(
 	ctx context.Context, identity *Identity, organizationID, orgIdentityID identifier.Identifier, organizationNote, userNote string,
 ) errors.E {
-	return s.blockAccounts(ctx, identity, organizationID, orgIdentityID, organizationNote, userNote)
+	accountIDs, errE := s.getAccountsForIdentityWithLock(identity.Ref())
+	if errE != nil {
+		return errE
+	}
+	// The historical test helper blocks both the identity and all its accounts,
+	// matching the BlockedUserAndAccounts transition of the HTTP entrypoint.
+	_, errE = s.applyOrganizationMemberBlock(
+		organizationID, orgIdentityID, accountIDs, BlockedUserAndAccounts, organizationNote, userNote,
+	)
+	return errE
+}
+
+// TestingSetBlockPersistenceFault installs a hook invoked before each block-state
+// persistence. Returning a non-nil error aborts the block transition and triggers
+// rollback. Pass nil to remove the hook. It is used by failure-path tests.
+func (s *Service) TestingSetBlockPersistenceFault(fault func(store string) errors.E) {
+	s.blockPersistenceFault = fault
+}
+
+// TestingApplyOrganizationMemberBlock runs the unified block/unblock state
+// transition directly, exposing the change report to internal tests.
+func (s *Service) TestingApplyOrganizationMemberBlock(
+	organizationID, orgIdentityID identifier.Identifier,
+	accountIDs map[identifier.Identifier][][]IdentityRef,
+	blockType BlockedUserType, organizationNote, userNote string,
+) (organizationMemberBlockChange, errors.E) {
+	return s.applyOrganizationMemberBlock(
+		organizationID, orgIdentityID, accountIDs, blockType, organizationNote, userNote,
+	)
+}
+
+// TestingIsOrganizationMemberBlocked reports the live block state for a member.
+func (s *Service) TestingIsOrganizationMemberBlocked(
+	ctx context.Context, organizationID, orgIdentityID, accountID identifier.Identifier,
+) (bool, errors.E) {
+	return s.isOrganizationMemberBlocked(ctx, organizationID, orgIdentityID, accountID)
+}
+
+// TestingSetAuthorizationGateHook installs a hook invoked inside the OIDC
+// authorize completion's block-check critical section. Pass nil to remove it.
+func (s *Service) TestingSetAuthorizationGateHook(hook func()) {
+	s.authorizationGateHook = hook
 }
 
 // TestingSetActivityTimestampStep moves the timestamp of every next recorded activity for the given

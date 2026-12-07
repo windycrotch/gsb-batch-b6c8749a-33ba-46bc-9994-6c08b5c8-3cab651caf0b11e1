@@ -224,6 +224,33 @@ func (s *Service) completeOIDCAuthorize(w http.ResponseWriter, req *http.Request
 
 	subject := *flow.Identity.GetOrganization(&flow.OrganizationID).ID
 
+	// Final block gate, linearized with block/unblock commits. We hold the
+	// block-state read lock from the check until the authorization grant has
+	// been persisted by NewAuthorizeResponse: a block commit that acquires the
+	// write lock first is visible here and denies the grant, while a grant that
+	// reaches NewAuthorizeResponse first is ordered before the block commit.
+	// This guarantees that a block already committed never still issues
+	// organization access to an in-flight login, regardless of interleaving.
+	s.identitiesBlockedMu.RLock()
+	blockState, errE := s.loadMemberBlockStateLocked(client.OrganizationID)
+	if errE != nil {
+		s.identitiesBlockedMu.RUnlock()
+		s.InternalServerErrorWithError(w, req, errE)
+		return true
+	}
+	if blockState.isBlocked(subject, session.AccountID) {
+		s.identitiesBlockedMu.RUnlock()
+		errE = errors.WithStack(ErrIdentityBlocked)
+		s.WithError(ctx, errE)
+		oidc.WriteAuthorizeError(ctx, w, authorizeRequest, errors.Wrap(fosite.ErrAccessDenied, "organization member is blocked"))
+		return true
+	}
+
+	// Test seam for deterministic block/login interleaving; nil in production.
+	if s.authorizationGateHook != nil {
+		s.authorizationGateHook()
+	}
+
 	// We grant all non-role requested scopes (user picks an identity that satisfies them) and expand/validate
 	// role scopes against the user's current roles in the organization.
 	grantRequestedScopes(authorizeRequest, organization.Roles[subject])
@@ -269,6 +296,9 @@ func (s *Service) completeOIDCAuthorize(w http.ResponseWriter, req *http.Request
 	}
 
 	response, err := oidc.NewAuthorizeResponse(ctx, authorizeRequest, oidcSession)
+	// The authorization grant (code session) is now persisted, so the
+	// critical section that linearizes the block check with the grant ends.
+	s.identitiesBlockedMu.RUnlock()
 	if err != nil {
 		errE = withFositeError(err)
 		s.WithError(ctx, errE)

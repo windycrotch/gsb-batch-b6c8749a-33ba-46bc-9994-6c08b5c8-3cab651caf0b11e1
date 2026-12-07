@@ -43,6 +43,25 @@ func (s *Service) OIDCIntrospectPostAPI(w http.ResponseWriter, req *http.Request
 	ar := ir.GetAccessRequester().(*fosite.AccessRequest)              //nolint:errcheck,forcetypeassert
 	ar.RequestedAt = ar.GetSession().(*OIDCSession).JWTClaims.IssuedAt //nolint:forcetypeassert,errcheck
 
+	// A blocked member's tokens are reported as inactive even when they have
+	// not expired, so relying applications and resource servers stop accepting
+	// tokens issued before the block.
+	targetSession := ar.GetSession().(*OIDCSession) //nolint:errcheck,forcetypeassert
+	blocked, errE := s.oidcSessionMemberBlocked(ctx, targetSession)
+	if errE != nil {
+		s.InternalServerErrorWithError(w, req, errE)
+		return
+	}
+	if blocked {
+		w.Header().Set("Content-Type", "application/json;charset=UTF-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		_ = json.NewEncoder(w).Encode(&struct { //nolint:errchkjson
+			Active bool `json:"active"`
+		}{Active: false})
+		return
+	}
+
 	if ir.GetTokenUse() == "refresh_token" {
 		// We want to handle refresh tokens differently and output refresh token expiration time.
 		// See: https://github.com/ory/fosite/issues/801

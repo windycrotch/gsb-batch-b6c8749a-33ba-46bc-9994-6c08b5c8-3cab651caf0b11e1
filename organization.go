@@ -953,101 +953,6 @@ func (s *Service) setOrganization(id identifier.Identifier, data []byte) errors.
 	return s.organizations.Set(id, data)
 }
 
-func (s *Service) deleteBlock(organizationID, orgIdentityID identifier.Identifier) (bool, errors.E) {
-	s.identitiesBlockedMu.Lock()
-	defer s.identitiesBlockedMu.Unlock()
-
-	blocked, errE := s.loadIdentitiesBlocked(organizationID)
-	if errE != nil {
-		return false, errE
-	}
-	if blocked == nil {
-		return false, nil
-	}
-
-	_, ok := blocked[orgIdentityID]
-	delete(blocked, orgIdentityID)
-
-	errE = s.saveIdentitiesBlocked(organizationID, blocked)
-	if errE != nil {
-		return false, errE
-	}
-
-	return ok, nil
-}
-
-func (s *Service) setBlock(organizationID, orgIdentityID identifier.Identifier, organizationNote, userNote string) (bool, errors.E) {
-	s.identitiesBlockedMu.Lock()
-	defer s.identitiesBlockedMu.Unlock()
-
-	blocked, errE := s.loadIdentitiesBlocked(organizationID)
-	if errE != nil {
-		return false, errE
-	}
-	if blocked == nil {
-		blocked = map[identifier.Identifier]blockedNotes{}
-	}
-
-	_, ok := blocked[orgIdentityID]
-
-	// It is OK to overwrite the note because we do not allow multiple notes for the same identity.
-	blocked[orgIdentityID] = blockedNotes{
-		OrganizationNote: organizationNote,
-		UserNote:         userNote,
-	}
-
-	errE = s.saveIdentitiesBlocked(organizationID, blocked)
-	if errE != nil {
-		return false, errE
-	}
-
-	return !ok, nil
-}
-
-func (s *Service) setAccountsBlock(
-	organizationID, orgIdentityID identifier.Identifier, accountIDs map[identifier.Identifier][][]IdentityRef,
-	organizationNote, userNote string,
-) ([]AccountRef, errors.E) {
-	s.identitiesBlockedMu.Lock()
-	defer s.identitiesBlockedMu.Unlock()
-
-	current, errE := s.loadAccountsBlocked(organizationID)
-	if errE != nil {
-		return nil, errE
-	}
-	if current == nil {
-		current = map[identifier.Identifier]map[identifier.Identifier]blockedNotes{}
-	}
-
-	blockedAccountIDs := []AccountRef{}
-
-	for accountID := range accountIDs {
-		if current[accountID] == nil {
-			current[accountID] = map[identifier.Identifier]blockedNotes{}
-		}
-
-		_, ok := current[accountID][orgIdentityID]
-
-		// It is OK to overwrite the note because we do not allow multiple notes for the same account & identity pair.
-		current[accountID][orgIdentityID] = blockedNotes{
-			OrganizationNote: organizationNote,
-			UserNote:         userNote,
-		}
-
-		// We log only the first time the identity is blocked.
-		if !ok {
-			blockedAccountIDs = append(blockedAccountIDs, AccountRef{ID: accountID})
-		}
-	}
-
-	errE = s.saveAccountsBlocked(organizationID, current)
-	if errE != nil {
-		return nil, errE
-	}
-
-	return blockedAccountIDs, nil
-}
-
 func (s *Service) createOrganization(ctx context.Context, organization *Organization) errors.E {
 	co := s.charonOrganization()
 
@@ -1575,6 +1480,21 @@ func (s *Service) OrganizationIdentityGetAPI(w http.ResponseWriter, req *http.Re
 	} else if errE != nil {
 		s.InternalServerErrorWithError(w, req, errE)
 		return
+	} else {
+		// The caller authenticated with a token audience for this organization.
+		// A member blocked in the organization must be rejected even when using
+		// a token issued before the block; admin dashboard tokens use the Charon
+		// app audience and take the fallback branch above instead.
+		blocked, blockErrE := s.isOrganizationMemberBlocked(ctx, *organization.ID, currentIdentityID, accountID)
+		if blockErrE != nil {
+			s.InternalServerErrorWithError(w, req, blockErrE)
+			return
+		}
+		if blocked {
+			s.WithError(ctx, errors.WithStack(ErrIdentityBlocked))
+			waf.Error(w, req, http.StatusUnauthorized)
+			return
+		}
 	}
 
 	var identity *Identity
@@ -1848,97 +1768,22 @@ func (s *Service) isIdentityOrAccountBlockedInOrganization(_ context.Context, id
 	s.identitiesBlockedMu.RLock()
 	defer s.identitiesBlockedMu.RUnlock()
 
-	// Check if the identity is blocked in the organization.
-	idOrg := identity.GetOrganization(&organizationID)
-	if idOrg != nil {
-		blocked, errE := s.loadIdentitiesBlocked(organizationID)
-		if errE != nil {
-			return false, errE
-		}
-		if _, ok := blocked[*idOrg.ID]; ok {
-			return true, nil
-		}
-	}
-
-	// Check if the account is blocked in the organization.
-	accountsBlocked, errE := s.loadAccountsBlocked(organizationID)
+	state, errE := s.loadMemberBlockStateLocked(organizationID)
 	if errE != nil {
 		return false, errE
 	}
-	if _, ok := accountsBlocked[accountID]; ok {
-		return true, nil
+
+	// For a membership which is being newly added the identity has no
+	// organization-scoped ID yet (and identity may be nil when an identity is
+	// being created), so only the account-layer check can match in that case.
+	var orgIdentityID identifier.Identifier
+	if identity != nil {
+		if idOrg := identity.GetOrganization(&organizationID); idOrg != nil {
+			orgIdentityID = *idOrg.ID
+		}
 	}
 
-	return false, nil
-}
-
-func (s *Service) unblockIdentity(ctx context.Context, organizationID, orgIdentityID identifier.Identifier) errors.E {
-	ok, errE := s.deleteBlock(organizationID, orgIdentityID)
-	if errE != nil {
-		return errE
-	}
-
-	// We log only the first time the identity is unblocked.
-	if !ok {
-		return nil
-	}
-
-	organizationRef := OrganizationRef{ID: organizationID}
-
-	return s.logActivity(ctx, ActivityIdentityUnblocked, []OrganizationIdentityRef{{
-		Identity:     IdentityRef{ID: orgIdentityID},
-		Organization: organizationRef,
-	}}, []OrganizationRef{organizationRef}, nil, nil, nil, nil, nil, organizationRef)
-}
-
-func (s *Service) blockIdentity(
-	ctx context.Context, organizationID, orgIdentityID identifier.Identifier,
-	organizationNote, userNote string,
-) errors.E {
-	ok, errE := s.setBlock(organizationID, orgIdentityID, organizationNote, userNote)
-	if errE != nil {
-		return errE
-	}
-
-	// We log only the first time the identity is blocked.
-	if !ok {
-		return nil
-	}
-
-	organizationRef := OrganizationRef{ID: organizationID}
-
-	return s.logActivity(ctx, ActivityIdentityBlocked, []OrganizationIdentityRef{{
-		Identity:     IdentityRef{ID: orgIdentityID},
-		Organization: organizationRef,
-	}}, []OrganizationRef{organizationRef}, nil, nil, nil, nil, nil, organizationRef)
-}
-
-func (s *Service) blockAccounts(
-	ctx context.Context, identity *Identity, organizationID, orgIdentityID identifier.Identifier,
-	organizationNote, userNote string,
-) errors.E {
-	accountIDs, errE := s.getAccountsForIdentityWithLock(identity.Ref())
-	if errE != nil {
-		return errE
-	}
-
-	blockedAccountIDs, errE := s.setAccountsBlock(organizationID, orgIdentityID, accountIDs, organizationNote, userNote)
-	if errE != nil {
-		return errE
-	}
-
-	if len(blockedAccountIDs) == 0 {
-		return nil
-	}
-
-	organizationRef := OrganizationRef{ID: organizationID}
-
-	// All accounts have access to the identity, so it is OK to have the identity itself logged and exposed.
-	// We do never expose accounts, so we can log for all of them all together once.
-	return s.logActivity(ctx, ActivityAccountBlocked, []OrganizationIdentityRef{{
-		Identity:     IdentityRef{ID: orgIdentityID},
-		Organization: organizationRef,
-	}}, []OrganizationRef{organizationRef}, nil, nil, blockedAccountIDs, nil, nil, organizationRef)
+	return state.isBlocked(orgIdentityID, accountID), nil
 }
 
 // OrganizationBlockUserGet is the frontend handler for blocking organization's user.
@@ -2009,24 +1854,83 @@ func (s *Service) OrganizationBlockUserPostAPI(w http.ResponseWriter, req *http.
 
 	switch blockRequest.Type {
 	case BlockedUserNotBlocked:
-		errE := s.unblockIdentity(ctx, *organization.ID, *idOrg.ID)
+		// Unblock clears both the identity-layer and the account-layer rows of
+		// the member, so the member can immediately sign in and use the
+		// organization's applications again.
+		change, errE := s.applyOrganizationMemberBlock(
+			*organization.ID, *idOrg.ID, nil, BlockedUserNotBlocked, "", "",
+		)
 		if errE != nil {
 			s.InternalServerErrorWithError(w, req, errE)
 			return
 		}
-	case BlockedUserAndAccounts:
-		errE := s.blockAccounts(ctx, identity, *organization.ID, *idOrg.ID, blockRequest.OrganizationNote, blockRequest.USerNote)
+
+		// We log only the first time the identity is unblocked; repeated
+		// unblock requests are idempotent and record no activity.
+		if change.IdentityUnblocked {
+			organizationRef := organization.Ref()
+			errE = s.logActivity(ctx, ActivityIdentityUnblocked, []OrganizationIdentityRef{{
+				Identity:     idOrg.Ref(),
+				Organization: organizationRef,
+			}}, []OrganizationRef{organizationRef}, nil, nil, nil, nil, nil, organizationRef)
+			if errE != nil {
+				s.InternalServerErrorWithError(w, req, errE)
+				return
+			}
+		}
+
+	case BlockedUserOnly, BlockedUserAndAccounts:
+		var accountIDs map[identifier.Identifier][][]IdentityRef
+		if blockRequest.Type == BlockedUserAndAccounts {
+			// All accounts with access to the identity are blocked as well.
+			accountIDs, errE = s.getAccountsForIdentityWithLock(identity.Ref())
+			if errE != nil {
+				s.InternalServerErrorWithError(w, req, errE)
+				return
+			}
+		}
+
+		change, errE := s.applyOrganizationMemberBlock(
+			*organization.ID, *idOrg.ID, accountIDs, blockRequest.Type,
+			blockRequest.OrganizationNote, blockRequest.USerNote,
+		)
 		if errE != nil {
+			// The transition is atomic with rollback, so a failure leaves the
+			// member in the pre-block available state and the client can retry.
 			s.InternalServerErrorWithError(w, req, errE)
 			return
 		}
-		fallthrough
-	case BlockedUserOnly:
-		errE := s.blockIdentity(ctx, *organization.ID, *idOrg.ID, blockRequest.OrganizationNote, blockRequest.USerNote)
-		if errE != nil {
-			s.InternalServerErrorWithError(w, req, errE)
-			return
+
+		organizationRef := organization.Ref()
+		scopedIdentity := []OrganizationIdentityRef{{
+			Identity:     idOrg.Ref(),
+			Organization: organizationRef,
+		}}
+
+		// Account-level activity is logged first, matching the historical order
+		// where the account block was committed before the identity block.
+		if len(change.AccountsBlocked) > 0 {
+			// All accounts have access to the identity, so it is OK to have the identity itself logged and exposed.
+			// We do never expose accounts, so we can log for all of them all together once.
+			errE = s.logActivity(ctx, ActivityAccountBlocked, scopedIdentity,
+				[]OrganizationRef{organizationRef}, nil, nil, change.AccountsBlocked, nil, nil, organizationRef)
+			if errE != nil {
+				s.InternalServerErrorWithError(w, req, errE)
+				return
+			}
 		}
+
+		// We log only the first time the identity is blocked; repeated block
+		// requests with the same state are idempotent and record no activity.
+		if change.IdentityBlocked {
+			errE = s.logActivity(ctx, ActivityIdentityBlocked, scopedIdentity,
+				[]OrganizationRef{organizationRef}, nil, nil, nil, nil, nil, organizationRef)
+			if errE != nil {
+				s.InternalServerErrorWithError(w, req, errE)
+				return
+			}
+		}
+
 	default:
 		errE := errors.New("unsupported type")
 		errors.Details(errE)["type"] = blockRequest.Type

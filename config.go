@@ -371,6 +371,16 @@ type Service struct {
 	accountsBlocked *Store
 	// We use only one mutex for both identitiesBlocked and accountsBlocked as they are always used together.
 	identitiesBlockedMu sync.RWMutex
+	// blockPersistenceFault, when non-nil, is invoked before each block-state
+	// persistence (with the store name, "identitiesBlocked" or "accountsBlocked").
+	// A non-nil error aborts the transition and rolls back any store already
+	// written. It is nil in production and set by tests to simulate write failures.
+	blockPersistenceFault func(store string) errors.E
+	// authorizationGateHook, when non-nil, is invoked by the OIDC authorize
+	// completion while holding the block-state read lock, after the final block
+	// check passed and before the authorization grant is persisted. Tests use
+	// it to deterministically interleave a block commit with an in-flight login.
+	authorizationGateHook func()
 
 	// activityTimestampStep is how far apart timestamps of consecutively recorded activities are
 	// moved, so that no two activities can share a timestamp. It is zero in production, where the

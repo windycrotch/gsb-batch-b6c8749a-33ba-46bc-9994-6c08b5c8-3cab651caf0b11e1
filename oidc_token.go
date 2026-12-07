@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ory/fosite"
+	"gitlab.com/tozd/go/errors"
 	"gitlab.com/tozd/identifier"
 	"gitlab.com/tozd/waf"
 )
@@ -81,6 +82,27 @@ func (s *Service) OIDCTokenPostAPI(w http.ResponseWriter, req *http.Request, _ w
 		ar.GrantedScope = filtered
 
 		grantRequestedScopes(accessRequest, organization.Roles[session.Subject])
+	}
+
+	// Re-check the block state at token issuance. This closes the interleaving
+	// where a block is committed after the authorization step but before the
+	// code is exchanged (or while a refresh token is used): a blocked member
+	// never receives new access tokens, even for grants started before the
+	// block. Client credentials represent a service client rather than a
+	// member and are not subject to organization member blocks.
+	if !accessRequest.GetGrantTypes().ExactOne("client_credentials") {
+		tokenSession := accessRequest.GetSession().(*OIDCSession) //nolint:errcheck,forcetypeassert
+		blocked, errE := s.oidcSessionMemberBlocked(ctx, tokenSession)
+		if errE != nil {
+			s.InternalServerErrorWithError(w, req, errE)
+			return
+		}
+		if blocked {
+			errE = errors.WithStack(ErrIdentityBlocked)
+			s.WithError(ctx, errE)
+			oidc.WriteAccessError(ctx, w, accessRequest, fosite.ErrAccessDenied)
+			return
+		}
 	}
 
 	response, err := oidc.NewAccessResponse(ctx, accessRequest)

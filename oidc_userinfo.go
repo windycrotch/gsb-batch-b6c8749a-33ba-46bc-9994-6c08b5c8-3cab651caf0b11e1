@@ -45,7 +45,17 @@ func (s *Service) oidcUserInfo(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	interim := ar.GetSession().(*OIDCSession).IDTokenClaims().ToMap() //nolint:forcetypeassert,errcheck
+	oidcSession := ar.GetSession().(*OIDCSession) //nolint:errcheck,forcetypeassert
+
+	// A member blocked in the organization that issued the token must not be
+	// able to use a token obtained before the block. The block state is read on
+	// every request, so the old session/authorization is rejected immediately
+	// instead of waiting for the token to expire.
+	if s.rejectIfOrganizationMemberBlocked(w, req, ctx, oidcSession) {
+		return
+	}
+
+	interim := oidcSession.IDTokenClaims().ToMap()
 	keysToDelete := []string{"aud", "auth_time", "exp", "iat", "iss", "jti", "nonce", "rat", "at_hash", "c_hash", "sid", "client_id"}
 	for _, key := range keysToDelete {
 		delete(interim, key)
