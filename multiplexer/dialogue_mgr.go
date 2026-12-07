@@ -51,8 +51,12 @@ type dialogueMgr struct {
 	resetPressure chan struct{} // non-nil while admission is paused
 	creditMu      sync.Mutex
 	credits       map[*dialogue]*packet.WindowUpdatePacket
-	creditWake    chan struct{}
-	creditDone    chan struct{}
+	// terminated holds dialogues whose terminal reset has been queued or whose
+	// credit writer has seen them closed. No WindowUpdate may be queued or
+	// written for them afterwards, regardless of packet-consume ordering.
+	terminated map[*dialogue]struct{}
+	creditWake chan struct{}
+	creditDone chan struct{}
 	// options
 	*multiplexerOpts
 	// under layer
@@ -154,6 +158,7 @@ func NewDialogueMgr(cn conn.Conn, mpopts ...MultiplexerOption) (Multiplexer, err
 	dm.resets = make(map[uint64]*packet.StreamResetPacket)
 	dm.flowCtx, dm.flowCancel = context.WithCancel(context.Background())
 	dm.credits = make(map[*dialogue]*packet.WindowUpdatePacket)
+	dm.terminated = make(map[*dialogue]struct{})
 	dm.creditWake = make(chan struct{}, 1)
 	dm.creditDone = make(chan struct{})
 	// dialogue id counter
@@ -254,6 +259,13 @@ func (dm *dialogueMgr) DialogueOffline(dg delegate.DialogueDescriber) error {
 	closedCh := dm.dialogueClosedCh
 	dlgt := dm.dlgt
 	dm.mtx.Unlock()
+
+	// handlePkt (the only returnCredit caller) runs DialogueOffline at its
+	// FINI, so no credit return can follow this reclamation. Run it before the
+	// "not found" early return so negotiating dialogues are reclaimed as well.
+	dm.creditMu.Lock()
+	delete(dm.terminated, dg.(*dialogue))
+	dm.creditMu.Unlock()
 
 	if !ok {
 		dm.log.Warnf("dialogue offline, cliengID: %d, dialogueID: %d not found", clientID, dialogueID)

@@ -168,6 +168,12 @@ func (dm *dialogueMgr) returnCredit(dg *dialogue, id uint64, n, count uint32) {
 		dm.creditMu.Unlock()
 		return
 	}
+	// A reset already owns this dialogue's terminal state: any credit consumed
+	// concurrently must never produce a WindowUpdate for a closed stream.
+	if _, dead := dm.terminated[dg]; dead {
+		dm.creditMu.Unlock()
+		return
+	}
 	p := dm.credits[dg]
 	if p == nil {
 		p = packet.NewWindowUpdatePacket(id, 0, 0)
@@ -204,6 +210,14 @@ func (dm *dialogueMgr) writeCredits() {
 		dm.resets = make(map[uint64]*packet.StreamResetPacket)
 		batch := dm.credits
 		dm.credits = make(map[*dialogue]*packet.WindowUpdatePacket)
+		for dg := range batch {
+			if dg.ctx.Err() != nil {
+				// Closed while queued: remember it so a racing releaseReceive
+				// cannot requeue an update after this batch is drained.
+				dm.terminated[dg] = struct{}{}
+				delete(batch, dg)
+			}
+		}
 		dm.creditMu.Unlock()
 		for _, p := range resets {
 			if !dm.writeControl(p) {
@@ -212,12 +226,16 @@ func (dm *dialogueMgr) writeCredits() {
 			dm.resetWritten()
 		}
 		for dg, p := range batch {
-			if dg.ctx.Err() != nil {
-				continue
-			}
 			if !dm.writeControl(p) {
 				return
 			}
+			// A dialogue can close between the ctx check above and the socket
+			// write. Mark it now so every later returnCredit is suppressed.
+			dm.creditMu.Lock()
+			if dg.ctx.Err() != nil {
+				dm.terminated[dg] = struct{}{}
+			}
+			dm.creditMu.Unlock()
 		}
 	}
 }
@@ -282,6 +300,10 @@ func (dm *dialogueMgr) queueReset(dg *dialogue) error {
 	}
 	dm.resets[id] = packet.NewStreamResetPacket(id)
 	dm.resets[id].NegotiateID = dg.peerNegotiatingID
+	// Terminal state wins over any in-flight consume: purge queued credit and
+	// block every later WindowUpdate for this dialogue, including returns from
+	// a packet whose releaseReceive runs concurrently with this abort.
+	dm.terminated[dg] = struct{}{}
 	delete(dm.credits, dg)
 	dm.creditMu.Unlock()
 	select {

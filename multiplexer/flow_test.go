@@ -202,7 +202,7 @@ func (c *resetQueueConn) StreamReset() uint32 { return packet.StreamResetV1 }
 func (c *resetQueueConn) ForceClose()         { c.closed = true }
 func TestResetQueuePressurePreservesTransport(t *testing.T) {
 	c := &resetQueueConn{}
-	dm := &dialogueMgr{cn: c, flowCtx: context.Background(), resets: make(map[uint64]*packet.StreamResetPacket), credits: make(map[*dialogue]*packet.WindowUpdatePacket), creditWake: make(chan struct{}, 1), dialogues: make(map[uint64]*dialogue)}
+	dm := &dialogueMgr{cn: c, flowCtx: context.Background(), resets: make(map[uint64]*packet.StreamResetPacket), credits: make(map[*dialogue]*packet.WindowUpdatePacket), terminated: make(map[*dialogue]struct{}), creditWake: make(chan struct{}, 1), dialogues: make(map[uint64]*dialogue)}
 	for i := uint64(1); i <= 257; i++ {
 		dg := &dialogue{}
 		dm.dialogues[i] = dg
