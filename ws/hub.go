@@ -46,6 +46,9 @@ type Client struct {
 
 	PlayerID ds.ID
 
+	// arenaMu guards ArenaID and broadcastLoop's copy of it. The session
+	// goroutine sets the arena while disconnect and broadcast request it.
+	arenaMu sync.RWMutex
 	// ArenaID represents the game session/room this client is currently connected to.
 	ArenaID ds.ID
 
@@ -60,8 +63,11 @@ type Client struct {
 	conn *websocket.Conn
 
 	// send is a buffered channel used as an outbound message queue to the client.
-	// Messages are consumed by writePump in a separate goroutine.
-	send chan []byte
+	// Messages are consumed by writePump in a separate goroutine. sendMu guards
+	// send against a concurrent close from the hub registry loop.
+	sendMu sync.Mutex
+	closed bool
+	send   chan []byte
 }
 
 func newClient(hub *Hub, conn *websocket.Conn, playerID ds.ID) *Client {
@@ -79,12 +85,47 @@ func (c *Client) SetName(name string) {
 	c.Name = name
 }
 
+// SetArena records the arena this client plays in.
+func (c *Client) SetArena(id ds.ID) {
+	c.arenaMu.Lock()
+	c.ArenaID = id
+	c.arenaMu.Unlock()
+}
+
+// Arena returns the arena this client plays in, or nil ID when it has none.
+func (c *Client) Arena() ds.ID {
+	c.arenaMu.RLock()
+	defer c.arenaMu.RUnlock()
+
+	return c.ArenaID
+}
+
+// closeSend closes the outbound queue once, after which Send drops messages.
+func (c *Client) closeSend() {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	if !c.closed {
+		c.closed = true
+		close(c.send)
+	}
+}
+
 // Send enqueues an outbound message to the client.
 // It is non-blocking; if the buffer is full, the message is dropped.
 func (c *Client) Send(msg api.OutMessage) {
 	b, err := json.Marshal(msg)
 	if err != nil {
 		log.Printf("[ws] marshal error for client %s: %v", c.ID, err)
+		return
+	}
+
+	// A session goroutine may still be sending when the connection drops, so
+	// guard the closed channel: writing to it after close would panic.
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	if c.closed {
 		return
 	}
 
@@ -334,7 +375,7 @@ func (h *Hub) broadcastLoop() {
 	for bc := range h.broadcast {
 		h.mu.RLock()
 		for _, c := range h.clients {
-			if c.ArenaID == bc.RoomID {
+			if c.Arena() == bc.RoomID {
 				c.Send(bc.Message)
 			}
 		}
@@ -360,7 +401,7 @@ func (h *Hub) registryLoop() {
 			if _, ok := h.clients[c.ID]; ok {
 				delete(h.clients, c.ID)
 				delete(h.clientByPlayer, c.PlayerID)
-				close(c.send)
+				c.closeSend()
 			}
 			h.mu.Unlock()
 			log.Printf("[hub] disconnected: %s (player %s)", c.ID, c.PlayerID)

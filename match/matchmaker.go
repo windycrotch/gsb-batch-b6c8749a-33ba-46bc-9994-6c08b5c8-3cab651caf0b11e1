@@ -19,7 +19,14 @@ import (
 // matchmakingTimeout is how long a player can wait in the queue before a bot is paired with them.
 // TODO config.
 const matchmakingTimeout = 15 * time.Second
-const friendRoomTimeout = 10 * time.Minute
+
+// FriendRoomTimeout is how long a friend room's join code stays valid after
+// the room is created, whether or not its owner is still connected.
+const FriendRoomTimeout = 10 * time.Minute
+
+// deadCodeRetention is how long a used-up or expired code is remembered, so
+// a late joiner still learns why it failed instead of seeing "not found".
+const deadCodeRetention = FriendRoomTimeout
 
 // ErrFriendRoomNotFound is returned when no room matches the given join code.
 var ErrFriendRoomNotFound = errors.New("friend room not found")
@@ -34,7 +41,22 @@ type Callback func(arena *game.Arena, playerIndex int)
 type friendRoom struct {
 	entry queueEntry
 	code  string
-	at    time.Time
+	// expires is when the join code stops being valid.
+	expires time.Time
+	// ownerUser is the signed-in user behind the room's creator, captured
+	// when the room is made. It stays useful after the owner disconnects and
+	// its live profile is no longer available.
+	ownerUser ds.ID
+}
+
+// deadCode remembers a code that can no longer start a game. It keeps the
+// code reserved (so a new room never hands out the same code again) and
+// remembers what to tell a late joiner: "expired" for a code whose lifetime
+// ended, "not found" for one that was already used up.
+type deadCode struct {
+	// forgetAt is when the code may be reused and the entry dropped.
+	forgetAt time.Time
+	expired  bool
 }
 
 // codeAlphabet excludes visually ambiguous characters (0, O, 1, I).
@@ -72,15 +94,33 @@ type Matchmaker struct {
 	notify      Callback
 	profile     ProfileFunc
 	playerCount atomic.Int64
-	friendRooms sync.Map // string → friendRoom
+
+	// friendMu guards friendRooms and deadCodes. Every friend-room decision
+	// (create, claim, cancel, expire) happens under it, so a code can never be
+	// handed to two joiners or be both claimed and expired at the same time.
+	friendMu    sync.Mutex
+	friendRooms map[string]*friendRoom // code → live room
+	deadCodes   map[string]deadCode    // code → why it stopped working
+
+	// now reads the clock; tests replace it to exercise expiry without waiting.
+	now func() time.Time
 }
 
 // New creates a Matchmaker and starts the background queue watcher.
 // profile tells signed-in players from guests; it may be nil.
 func New(notify Callback, profile ProfileFunc) *Matchmaker {
+	return NewWithClock(notify, profile, time.Now)
+}
+
+// NewWithClock is like New but reads the current time from now. Tests use it
+// to exercise the join code's lifetime without waiting ten minutes.
+func NewWithClock(notify Callback, profile ProfileFunc, now func() time.Time) *Matchmaker {
 	mm := &Matchmaker{
-		notify:  notify,
-		profile: profile,
+		notify:      notify,
+		profile:     profile,
+		friendRooms: make(map[string]*friendRoom),
+		deadCodes:   make(map[string]deadCode),
+		now:         now,
 	}
 	go mm.watchQueue()
 	return mm
@@ -177,37 +217,70 @@ func (mm *Matchmaker) ArenaByPlayerID(playerID ds.ID) *game.Arena {
 }
 
 // CreateFriendRoom creates a waiting room and returns its join code.
+//
+// Making a room retires any rooms the same player still had waiting: the
+// player asked for a new code, so the old ones must stop working.
 func (mm *Matchmaker) CreateFriendRoom(playerID ds.ID, cb Callback) string {
-	code := mm.generateCode()
-	mm.friendRooms.Store(code, friendRoom{
-		entry: queueEntry{playerID: playerID, cb: cb, at: time.Now()},
-		code:  code,
-		at:    time.Now(),
-	})
+	mm.friendMu.Lock()
+	defer mm.friendMu.Unlock()
+
+	now := mm.now()
+	mm.retireRoomsOfLocked(playerID, now)
+	mm.cleanDeadCodesLocked(now)
+
+	code := mm.reserveCodeLocked(now)
+	ownerUser, _ := mm.userOf(playerID)
+
+	mm.friendRooms[code] = &friendRoom{
+		entry:     queueEntry{playerID: playerID, cb: cb, at: now},
+		code:      code,
+		expires:   now.Add(FriendRoomTimeout),
+		ownerUser: ownerUser,
+	}
+
 	log.Printf("[match] friend room created by %s, code %s", playerID, code)
 	return code
 }
 
 // JoinFriendRoom finds the room by code and starts the game.
-// Returns an error if the code is not found or has expired.
+// Returns an error if the code is not found or has expired. A code is
+// claimed by at most one joiner: the room is removed while mm.friendMu is
+// held, so two joiners racing for the same code cannot both start a game.
 func (mm *Matchmaker) JoinFriendRoom(code string, playerID ds.ID, cb Callback) error {
-	v, ok := mm.friendRooms.Load(code)
+	mm.friendMu.Lock()
+
+	now := mm.now()
+	mm.cleanDeadCodesLocked(now)
+
+	room, ok := mm.friendRooms[code]
 	if !ok {
+		// The code was used up, cancelled or expired earlier; remember which,
+		// so the joiner gets the same answer whenever it asks.
+		expired := mm.deadCodes[code].expired
+		mm.friendMu.Unlock()
+		if expired {
+			return ErrFriendRoomExpired
+		}
 		return ErrFriendRoomNotFound
 	}
 
-	room := v.(friendRoom)
-	if time.Since(room.at) > friendRoomTimeout {
-		mm.friendRooms.Delete(code)
+	if !now.Before(room.expires) {
+		mm.expireRoomLocked(room, now)
+		mm.friendMu.Unlock()
 		return ErrFriendRoomExpired
 	}
 
 	// Keep the room open: the owner is still waiting for someone else.
-	if mm.sameUser(room.entry.playerID, playerID) {
+	if mm.sameUserAsRoom(room, playerID) {
+		mm.friendMu.Unlock()
 		return ErrSameUser
 	}
 
-	mm.friendRooms.Delete(code)
+	// Claim the room: whoever gets here first removes it, and the losers
+	// find it already gone.
+	delete(mm.friendRooms, code)
+	mm.deadCodes[code] = deadCode{forgetAt: now.Add(deadCodeRetention)}
+	mm.friendMu.Unlock()
 
 	p1 := mm.newPlayer(room.entry.playerID, mm.nextPlayerName(), 0, false)
 	p2 := mm.newPlayer(playerID, mm.nextPlayerName(), 1, false)
@@ -222,17 +295,94 @@ func (mm *Matchmaker) JoinFriendRoom(code string, playerID ds.ID, cb Callback) e
 	return nil
 }
 
-// CancelFriendRoom removes the friend room created by playerID.
+// CancelFriendRoom removes every friend room created by playerID.
+// The codes stop working at once and a joiner is told they expired.
 func (mm *Matchmaker) CancelFriendRoom(playerID ds.ID) {
-	mm.friendRooms.Range(func(key, value any) bool {
-		room := value.(friendRoom)
-		if room.entry.playerID == playerID {
-			mm.friendRooms.Delete(key)
-			log.Printf("[match] friend room %s cancelled by %s", room.code, playerID)
-			return false
+	mm.friendMu.Lock()
+	defer mm.friendMu.Unlock()
+
+	now := mm.now()
+	mm.retireRoomsOfLocked(playerID, now)
+}
+
+// expireRoomLocked turns a live room into an expired code. The caller must
+// hold mm.friendMu.
+func (mm *Matchmaker) expireRoomLocked(room *friendRoom, now time.Time) {
+	delete(mm.friendRooms, room.code)
+	mm.deadCodes[room.code] = deadCode{expired: true, forgetAt: now.Add(deadCodeRetention)}
+	log.Printf("[match] friend room %s expired", room.code)
+}
+
+// retireRoomsOfLocked marks every live room created by this player as
+// expired and removes it, releasing the room. Rooms the same signed-in user
+// opened from another connection are retired too: one person should not keep
+// several rooms waiting at once, and a join from their own other connection
+// must never start a game. The caller must hold mm.friendMu.
+func (mm *Matchmaker) retireRoomsOfLocked(playerID ds.ID, now time.Time) {
+	ownUser, signedIn := mm.userOf(playerID)
+	for code, room := range mm.friendRooms {
+		ours := room.entry.playerID == playerID
+		if !ours && signedIn && !ownUser.IsNil() && room.ownerUser == ownUser {
+			ours = true
 		}
+		if !ours {
+			continue
+		}
+		mm.expireRoomLocked(room, now)
+		log.Printf("[match] friend room %s retired by %s", code, playerID)
+	}
+}
+
+// cleanDeadCodesLocked drops tombstones whose retention has passed, so the
+// table does not grow without bound. The caller must hold mm.friendMu.
+func (mm *Matchmaker) cleanDeadCodesLocked(now time.Time) {
+	for code, dead := range mm.deadCodes {
+		if !now.Before(dead.forgetAt) {
+			delete(mm.deadCodes, code)
+		}
+	}
+}
+
+// reserveCodeLocked returns a code that no live room or tombstone uses.
+// The caller must hold mm.friendMu.
+func (mm *Matchmaker) reserveCodeLocked(now time.Time) string {
+	for {
+		code := mm.generateCode()
+		if _, live := mm.friendRooms[code]; live {
+			continue
+		}
+		if dead, used := mm.deadCodes[code]; used && now.Before(dead.forgetAt) {
+			continue
+		}
+		return code
+	}
+}
+
+// sameUserAsRoom reports whether playerID belongs to the same person that
+// created the room, comparing connection IDs and the signed-in user captured
+// at creation time (which survives the owner disconnecting).
+func (mm *Matchmaker) sameUserAsRoom(room *friendRoom, playerID ds.ID) bool {
+	if room.entry.playerID == playerID {
 		return true
-	})
+	}
+
+	if !room.ownerUser.IsNil() {
+		if prof, ok := mm.profileOf(playerID); ok && prof.UserID == room.ownerUser {
+			return true
+		}
+	}
+
+	return mm.sameUser(room.entry.playerID, playerID)
+}
+
+// userOf returns the signed-in user behind playerID, or the nil ID.
+func (mm *Matchmaker) userOf(playerID ds.ID) (ds.ID, bool) {
+	prof, ok := mm.profileOf(playerID)
+	if !ok {
+		return ds.NilID, false
+	}
+
+	return prof.UserID, true
 }
 
 // watchQueue periodically checks for players who have been waiting too long and pairs them with a bot.
@@ -360,14 +510,16 @@ func (mm *Matchmaker) generateCode() string {
 	return string(b)
 }
 
-// cleanStaleFriendRooms removes friend rooms that have exceeded friendRoomTimeout.
+// cleanStaleFriendRooms removes friend rooms whose join code has expired.
 func (mm *Matchmaker) cleanStaleFriendRooms() {
-	mm.friendRooms.Range(func(key, value any) bool {
-		room := value.(friendRoom)
-		if time.Since(room.at) > friendRoomTimeout {
-			mm.friendRooms.Delete(key)
-			log.Printf("[match] friend room %s expired", room.code)
+	mm.friendMu.Lock()
+	defer mm.friendMu.Unlock()
+
+	now := mm.now()
+	for _, room := range mm.friendRooms {
+		if !now.Before(room.expires) {
+			mm.expireRoomLocked(room, now)
 		}
-		return true
-	})
+	}
+	mm.cleanDeadCodesLocked(now)
 }

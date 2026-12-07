@@ -84,8 +84,8 @@ func (gs *GameServer) onConnect(c *Client) {
 func (gs *GameServer) onDisconnect(c *Client) {
 	gs.matchmaker.Cancel(c.PlayerID)
 
-	if !c.ArenaID.IsNil() {
-		gs.hub.Broadcast(c.ArenaID, api.OutMessage{
+	if arena := c.Arena(); !arena.IsNil() {
+		gs.hub.Broadcast(arena, api.OutMessage{
 			Action: api.OppDisconnectedAction,
 			Data:   DisconnectResponse{PlayerID: c.PlayerID},
 		})
@@ -164,7 +164,7 @@ func (gs *GameServer) startSession(arena *game.Arena, c *Client) {
 		session.Start()
 	}
 
-	c.ArenaID = arena.ID
+	c.SetArena(arena.ID)
 }
 
 // pumpEvents forwards Session events to the corresponding WebSocket client.
