@@ -233,7 +233,7 @@ func TestSelectorScopeMissingTargetPods(t *testing.T) {
 	}
 }
 
-func TestRetainedPolicyPodScope(t *testing.T) {
+func TestDriftPodScopePrecedence(t *testing.T) {
 	t.Parallel()
 	for _, backend := range []securityv1alpha1.PolicyBackend{
 		securityv1alpha1.PolicyBackendKubernetes, securityv1alpha1.PolicyBackendIstio,
@@ -244,38 +244,35 @@ func TestRetainedPolicyPodScope(t *testing.T) {
 			target := scopeWorkload(wnp.Spec.TargetRef.Kind, "web", wnp.Namespace, map[string]string{"app": "web"})
 			r := newTestWNPreconciler(t, wnp, target)
 			require.Equal(t, metav1.ConditionTrue, reconcileScopePolicy(t, r, wnp).Status)
-			policy := renderedPolicyObject(backend)
-			require.NoError(t, r.Get(t.Context(), wnp.NamespacedName(), policy))
-			originalVersion := policy.GetResourceVersion()
+			requireRenderedScopePolicy(t, r, wnp)
+
+			// Drift the WNP selector to a label the target does not carry.
 			setPolicyAppSelector(wnp, "api")
 			wnp.Generation++
 			require.NoError(t, r.Update(t.Context(), wnp))
+
+			// A standalone pod matching the NEW selector must not change the
+			// condition while the target itself mismatches: mismatch takes
+			// precedence and the stale policy is withdrawn.
 			requestedPod := scopePod(wnp.Namespace, nil)
 			requestedPod.Name = "requested-selector-only"
 			requestedPod.Labels["app"] = "api"
 			require.NoError(t, r.Create(t.Context(), requestedPod))
-			require.Equal(t, reasonSelectorDoesNotMatchTarget, reconcileScopePolicy(t, r, wnp).Reason)
+			condition := reconcileScopePolicy(t, r, wnp)
+			require.Equal(t, reasonSelectorDoesNotMatchTarget, condition.Reason)
+			requirePolicyWithdrawn(t, r, wnp)
 
+			// A Job-owned pod carrying the OLD selector labels likewise does
+			// not resurrect an overlap reason or keep the old policy alive.
 			pod := scopePod(wnp.Namespace, new(scopeOwner("Job", "batch", "job")))
 			require.NoError(t, r.Create(t.Context(), pod))
-			condition := reconcileScopePolicy(t, r, wnp)
-			require.Equal(t, reasonSelectorOverlapsWorkload, condition.Reason)
-			require.Contains(t, condition.Message, "Retained policy selector")
-			require.Contains(t, condition.Message, "Pod default/selected-pod")
-			require.Contains(t, condition.Message, "Job default/batch")
-			require.NotContains(t, condition.Message, requestedPod.Name)
-			require.Equal(t, reasonSelectorOverlapsWorkload, reconcileScopePolicy(t, r, wnp).Reason)
-			require.InDelta(t, 1, testutil.ToFloat64(r.selectorOverlaps), 0)
-			requireRetainedPolicyVersion(t, r, policy, originalVersion)
-
-			require.NoError(t, r.Delete(t.Context(), pod))
+			condition = reconcileScopePolicy(t, r, wnp)
+			require.Equal(t, reasonSelectorDoesNotMatchTarget, condition.Reason)
+			require.NotContains(t, condition.Message, "Retained policy selector")
 			require.Equal(t, reasonSelectorDoesNotMatchTarget, reconcileScopePolicy(t, r, wnp).Reason)
-			pod.ResourceVersion = ""
-			require.NoError(t, r.Create(t.Context(), pod))
-			require.Equal(t, reasonSelectorOverlapsWorkload, reconcileScopePolicy(t, r, wnp).Reason)
-			require.InDelta(t, 2, testutil.ToFloat64(r.selectorOverlaps), 0)
-			requireRetainedPolicyVersion(t, r, policy, originalVersion)
+			require.InDelta(t, 0, testutil.ToFloat64(r.selectorOverlaps), 0)
 
+			// Switching to monitor converges to the dry-run / absent form.
 			wnp.Spec.Mode = securityv1alpha1.WorkloadNetworkPolicyModeMonitor
 			require.NoError(t, r.Update(t.Context(), wnp))
 			require.Equal(t, reasonSelectorDoesNotMatchTarget, reconcileScopePolicy(t, r, wnp).Reason)

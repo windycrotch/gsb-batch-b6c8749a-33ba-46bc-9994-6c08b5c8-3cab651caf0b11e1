@@ -22,6 +22,7 @@ const istioDryRunAnnotationKey = "istio.io/dry-run"
 func (r *WorkloadNetworkPolicyReconciler) reconcileIstioPolicy(
 	ctx context.Context,
 	wnp *securityv1alpha1.WorkloadNetworkPolicy,
+	withdraw bool,
 ) error {
 	ap := &istiosecurityv1.AuthorizationPolicy{
 		Name:      wnp.Name,
@@ -32,7 +33,22 @@ func (r *WorkloadNetworkPolicyReconciler) reconcileIstioPolicy(
 		return fmt.Errorf("failed to get AuthorizationPolicy: %w", err)
 	}
 	if err == nil && !metav1.IsControlledBy(ap, wnp) {
+		// The same-name AuthorizationPolicy exists but is owned by something
+		// else: never take it over, delete it, or rewrite it.
 		return &policyOwnershipConflictError{kind: "AuthorizationPolicy", key: wnp.NamespacedName()}
+	}
+
+	// A selector mismatch in protect mode withdraws the stale
+	// AuthorizationPolicy so it cannot keep enforcing the previous selector.
+	// Monitor mode instead keeps the object and marks it dry-run below.
+	if withdraw {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err := r.Delete(ctx, ap); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete AuthorizationPolicy: %w", err)
+		}
+		return nil
 	}
 
 	if _, err = controllerutil.CreateOrPatch(ctx, r.Client, ap, func() error {

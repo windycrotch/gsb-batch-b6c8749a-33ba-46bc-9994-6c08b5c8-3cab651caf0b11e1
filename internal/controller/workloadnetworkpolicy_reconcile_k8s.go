@@ -17,27 +17,35 @@ func (r *WorkloadNetworkPolicyReconciler) reconcileK8sPolicy(
 	ctx context.Context,
 	log logr.Logger,
 	wnp *securityv1alpha1.WorkloadNetworkPolicy,
+	withdraw bool,
 ) error {
 	np := &networkingv1.NetworkPolicy{
 		Name:      wnp.Name,
 		Namespace: wnp.Namespace,
 	}
 	err := r.Get(ctx, wnp.NamespacedName(), np)
-	switch {
-	case err != nil && !apierrors.IsNotFound(err):
+	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to get NetworkPolicy: %w", err)
-	case err == nil && !metav1.IsControlledBy(np, wnp):
+	}
+	if err == nil && !metav1.IsControlledBy(np, wnp) {
+		// The same-name NetworkPolicy exists but is owned by something else:
+		// never take it over, delete it, or rewrite it.
 		return &policyOwnershipConflictError{kind: "NetworkPolicy", key: wnp.NamespacedName()}
-	case apierrors.IsNotFound(err) &&
-		wnp.Spec.Mode == securityv1alpha1.WorkloadNetworkPolicyModeMonitor:
-		// Nothing to do in monitor mode if the policy doesn't exist
-		return nil
-	default:
 	}
 
-	if wnp.Spec.Mode == securityv1alpha1.WorkloadNetworkPolicyModeMonitor {
+	// Monitor mode never retains a Kubernetes NetworkPolicy. A selector
+	// mismatch in protect mode withdraws the stale enforcing policy. Both
+	// paths remove only a policy this WNP controls; the ownership check
+	// above rejects foreign objects before any delete.
+	if wnp.Spec.Mode == securityv1alpha1.WorkloadNetworkPolicyModeMonitor || withdraw {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		log.Info("Deleting NetworkPolicy", "name", np.Name, "namespace", np.Namespace)
-		return r.Delete(ctx, np)
+		if err := r.Delete(ctx, np); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete NetworkPolicy: %w", err)
+		}
+		return nil
 	}
 	return r.reconcileProtect(ctx, log, wnp, np)
 }

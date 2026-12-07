@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -155,7 +156,7 @@ func TestSelectorScopeWorkloadWatches(t *testing.T) {
 			}
 			require.NoError(t, apiClient.Delete(ctx, sibling))
 			waitForScopeCondition(t, apiClient, wnp.NamespacedName(), reasonSelectorScopeValid, metav1.ConditionTrue)
-			testRetainedPolicyWorkloadWatch(t, apiClient, wnp)
+			testDriftWithdrawalWorkloadWatch(t, apiClient, wnp)
 			require.NoError(t, apiClient.Delete(ctx, target))
 			waitForScopeCondition(t, apiClient, wnp.NamespacedName(), reasonTargetNotFound, metav1.ConditionFalse)
 		})
@@ -265,40 +266,38 @@ func TestSelectorScopePodWatches(t *testing.T) {
 
 			policy := renderedPolicyObject(backend)
 			require.NoError(t, c.Get(ctx, wnp.NamespacedName(), policy))
-			originalVersion := policy.GetResourceVersion()
 			require.NoError(t, c.Get(ctx, wnp.NamespacedName(), wnp))
 			setPolicyAppSelector(wnp, "api")
 			require.NoError(t, c.Update(ctx, wnp))
 			waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorDoesNotMatchTarget, metav1.ConditionFalse)
+			// Protect-mode drift withdraws the stale rendered policy.
+			require.EventuallyWithT(t, func(collect *assert.CollectT) {
+				err := c.Get(ctx, wnp.NamespacedName(), renderedPolicyObject(backend))
+				assert.True(collect, apierrors.IsNotFound(err), "expected withdrawn policy, got %v", err)
+			}, 5*time.Second, 50*time.Millisecond)
+
+			// Pods carrying either the old selector labels (app=web) or the
+			// new selector labels (app=api) do not override mismatch
+			// precedence while the target workload itself no longer matches.
 			pod = scopePod(namespace, nil)
 			require.NoError(t, c.Create(ctx, pod))
-			condition = waitForScopeCondition(
-				t,
-				c,
-				wnp.NamespacedName(),
-				reasonSelectorOverlapsWorkload,
-				metav1.ConditionFalse,
-			)
-			require.Contains(t, condition.Message, "Retained policy selector")
-			require.Contains(t, condition.Message, "Pod "+namespace+"/"+pod.Name)
+			waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorDoesNotMatchTarget, metav1.ConditionFalse)
 			pod.Labels["app"] = "api"
 			require.NoError(t, c.Update(ctx, pod))
 			waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorDoesNotMatchTarget, metav1.ConditionFalse)
 			pod.Labels["app"] = "web"
 			require.NoError(t, c.Update(ctx, pod))
-			waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorOverlapsWorkload, metav1.ConditionFalse)
+			waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorDoesNotMatchTarget, metav1.ConditionFalse)
 			require.NoError(t, c.Delete(ctx, pod, client.GracePeriodSeconds(0)))
 			waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorDoesNotMatchTarget, metav1.ConditionFalse)
-			require.NoError(t, c.Get(ctx, wnp.NamespacedName(), policy))
-			require.Equal(t, originalVersion, policy.GetResourceVersion())
 			require.EventuallyWithT(t, func(collect *assert.CollectT) {
-				assert.InDelta(collect, baseline+7, testutil.ToFloat64(r.selectorOverlaps), 0)
+				assert.InDelta(collect, baseline+5, testutil.ToFloat64(r.selectorOverlaps), 0)
 			}, 5*time.Second, 50*time.Millisecond)
 		})
 	}
 }
 
-func testRetainedPolicyWorkloadWatch(
+func testDriftWithdrawalWorkloadWatch(
 	t *testing.T,
 	c client.Client,
 	wnp *securityv1alpha1.WorkloadNetworkPolicy,
@@ -306,36 +305,55 @@ func testRetainedPolicyWorkloadWatch(
 	t.Helper()
 	var np networkingv1.NetworkPolicy
 	require.NoError(t, c.Get(t.Context(), wnp.NamespacedName(), &np))
-	originalVersion := np.ResourceVersion
+
 	patch := client.RawPatch(types.MergePatchType,
 		[]byte(`{"spec":{"kubernetes":{"podSelector":{"matchLabels":{"app":"missing"}}}}}`))
 	require.NoError(t, c.Patch(t.Context(), wnp, patch))
 	waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorDoesNotMatchTarget, metav1.ConditionFalse)
 
-	sibling := scopeWorkload(wnp.Spec.TargetRef.Kind, "retained-canary", wnp.Namespace,
-		map[string]string{"workload": "retained-canary", "app": "web", "tier": "canary"})
+	// Protect-mode drift withdraws the stale enforcing NetworkPolicy.
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		err := c.Get(t.Context(), wnp.NamespacedName(), &networkingv1.NetworkPolicy{})
+		assert.True(collect, apierrors.IsNotFound(err), "expected drifted NetworkPolicy to be withdrawn, got %v", err)
+	}, 10*time.Second, 50*time.Millisecond)
+
+	// A sibling carrying the old selector labels does not turn the state into
+	// an overlap while the target itself no longer matches the WNP selector.
+	sibling := scopeWorkload(wnp.Spec.TargetRef.Kind, "drift-canary", wnp.Namespace,
+		map[string]string{"workload": "drift-canary", "app": "web", "tier": "canary"})
 	require.NoError(t, c.Create(t.Context(), sibling))
 	condition := waitForScopeCondition(
 		t,
 		c,
 		wnp.NamespacedName(),
-		reasonSelectorOverlapsWorkload,
+		reasonSelectorDoesNotMatchTarget,
 		metav1.ConditionFalse,
 	)
-	require.Contains(t, condition.Message, wnp.Namespace+"/retained-canary")
-	require.Contains(t, condition.Message, "does not match")
-	require.NoError(t, c.Get(t.Context(), wnp.NamespacedName(), &np))
-	require.Equal(t, originalVersion, np.ResourceVersion)
+	require.Contains(t, condition.Message, wnp.Namespace+"/web")
+	require.NotContains(t, condition.Message, "Retained policy selector")
 
 	patch = client.RawPatch(types.MergePatchType,
 		[]byte(`{"spec":{"template":{"metadata":{"labels":{"app":"other"}}}}}`))
 	require.NoError(t, c.Patch(t.Context(), sibling, patch))
 	waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorDoesNotMatchTarget, metav1.ConditionFalse)
 	require.NoError(t, c.Delete(t.Context(), sibling))
+
+	// Restoring the selector makes the controller render the policy again.
 	patch = client.RawPatch(types.MergePatchType,
 		[]byte(`{"spec":{"kubernetes":{"podSelector":{"matchLabels":{"app":"web"}}}}}`))
 	require.NoError(t, c.Patch(t.Context(), wnp, patch))
 	waitForScopeCondition(t, c, wnp.NamespacedName(), reasonSelectorScopeValid, metav1.ConditionTrue)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		var rendered networkingv1.NetworkPolicy
+		if !assert.NoError(collect, c.Get(t.Context(), wnp.NamespacedName(), &rendered)) {
+			return
+		}
+		assert.Equal(collect, "web", rendered.Spec.PodSelector.MatchLabels["app"])
+		var freshWNP securityv1alpha1.WorkloadNetworkPolicy
+		if assert.NoError(collect, c.Get(t.Context(), wnp.NamespacedName(), &freshWNP)) {
+			assert.True(collect, metav1.IsControlledBy(&rendered, &freshWNP))
+		}
+	}, 10*time.Second, 50*time.Millisecond)
 }
 
 func waitForScopeCondition(
@@ -358,7 +376,8 @@ func waitForScopeCondition(
 			assert.Equal(collect, status, condition.Status)
 			assert.Equal(collect, wnp.Generation, condition.ObservedGeneration)
 		}
-		assert.NoError(collect, c.Get(t.Context(), key, renderedPolicyObject(wnp.Spec.Backend)))
+		// Policy presence is scenario-dependent (a protect-mode mismatch
+		// withdraws the rendered policy), so callers assert it explicitly.
 	}, 10*time.Second, 50*time.Millisecond)
 	return condition
 }

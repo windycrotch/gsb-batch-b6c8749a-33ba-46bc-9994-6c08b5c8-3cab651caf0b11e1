@@ -15,6 +15,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -72,7 +74,7 @@ func (r *WorkloadNetworkPolicyReconciler) Reconcile(
 		return ctrl.Result{}, err
 	}
 	if conflicting && !conflict.winner {
-		return ctrl.Result{}, r.updateReadyCondition(ctx, &wnp, conflict.condition)
+		return ctrl.Result{}, r.persistReadyCondition(ctx, req.NamespacedName, conflict.condition)
 	}
 
 	condition, err := r.reconcilePolicy(ctx, log, &wnp)
@@ -82,7 +84,26 @@ func (r *WorkloadNetworkPolicyReconciler) Reconcile(
 	if conflicting {
 		condition = conflict.condition
 	}
-	return ctrl.Result{}, errors.Join(err, r.updateReadyCondition(ctx, &wnp, condition))
+	return ctrl.Result{}, errors.Join(err, r.persistReadyCondition(ctx, req.NamespacedName, condition))
+}
+
+// persistReadyCondition writes the Ready condition and retries optimistic-lock
+// conflicts against a freshly fetched WNP. Each retry re-evaluates the
+// condition transition against the latest persisted status, so a stale
+// reconciliation result can never overwrite a newer status and the overlap /
+// duplicate counters advance at most once per genuine transition.
+func (r *WorkloadNetworkPolicyReconciler) persistReadyCondition(
+	ctx context.Context,
+	key types.NamespacedName,
+	condition metav1.Condition,
+) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var latest securityv1alpha1.WorkloadNetworkPolicy
+		if err := r.Get(ctx, key, &latest); err != nil {
+			return err
+		}
+		return r.updateReadyCondition(ctx, &latest, condition)
+	})
 }
 
 // reconcilePolicy checks the policy scope and renders the data-plane object.
@@ -97,19 +118,19 @@ func (r *WorkloadNetworkPolicyReconciler) reconcilePolicy(
 		return metav1.Condition{}, err
 	}
 
-	if condition.Reason == reasonSelectorDoesNotMatchTarget &&
-		wnp.Spec.Mode != securityv1alpha1.WorkloadNetworkPolicyModeMonitor {
-		retainedCondition, checkErr := r.checkRetainedPolicyScope(ctx, wnp, condition)
-		if checkErr != nil {
-			return condition, checkErr
-		}
-		return retainedCondition, nil
-	}
+	// The target workload's pod template labels no longer match the policy
+	// selector. A policy rendered from the previous selector would keep
+	// enforcing a scope the WNP no longer describes, so in protect mode the
+	// stale rendered policy is withdrawn. In monitor mode the backend render
+	// path keeps the observable dry-run form (Istio dry-run annotation; no
+	// Kubernetes NetworkPolicy).
+	withdrawStalePolicy := condition.Reason == reasonSelectorDoesNotMatchTarget &&
+		wnp.Spec.Mode == securityv1alpha1.WorkloadNetworkPolicyModeProtect
 
 	if wnp.Spec.IsKubernetesBackend() {
-		err = r.reconcileK8sPolicy(ctx, log, wnp)
+		err = r.reconcileK8sPolicy(ctx, log, wnp, withdrawStalePolicy)
 	} else {
-		err = r.reconcileIstioPolicy(ctx, wnp)
+		err = r.reconcileIstioPolicy(ctx, wnp, withdrawStalePolicy)
 	}
 	if err != nil {
 		reason := reasonPolicyReconciliationFailed

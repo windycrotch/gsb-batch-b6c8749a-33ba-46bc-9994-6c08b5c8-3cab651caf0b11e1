@@ -31,8 +31,10 @@ func TestWorkloadNetworkPolicyMonitorAfterTargetMismatch(t *testing.T) {
 			require.Equal(t, metav1.ConditionTrue, reconcileScopePolicy(t, r, wnp).Status)
 			policy := renderedPolicyObject(backend)
 			require.NoError(t, r.Get(t.Context(), wnp.NamespacedName(), policy))
-			originalVersion := policy.GetResourceVersion()
 
+			// The WNP selector drifts away from the target's pod template
+			// labels while the WNP is still in protect mode. The stale
+			// enforcing policy must be withdrawn instead of retained.
 			if wnp.Spec.IsKubernetesBackend() {
 				wnp.Spec.Kubernetes.PodSelector.MatchLabels["app"] = "missing"
 			} else {
@@ -41,9 +43,12 @@ func TestWorkloadNetworkPolicyMonitorAfterTargetMismatch(t *testing.T) {
 			wnp.Generation++
 			require.NoError(t, r.Update(t.Context(), wnp))
 			require.Equal(t, reasonSelectorDoesNotMatchTarget, reconcileScopePolicy(t, r, wnp).Reason)
-			require.NoError(t, r.Get(t.Context(), wnp.NamespacedName(), policy))
-			require.Equal(t, originalVersion, policy.GetResourceVersion())
+			err := r.Get(t.Context(), wnp.NamespacedName(), renderedPolicyObject(backend))
+			require.True(t, apierrors.IsNotFound(err), "protect drift must withdraw the stale policy, got %v", err)
 
+			// Switching to monitor while the scope is still invalid converges
+			// to the observable dry-run form (Istio dry-run annotation,
+			// Kubernetes no NetworkPolicy).
 			wnp.Spec.Mode = securityv1alpha1.WorkloadNetworkPolicyModeMonitor
 			wnp.Generation++
 			require.NoError(t, r.Update(t.Context(), wnp))
