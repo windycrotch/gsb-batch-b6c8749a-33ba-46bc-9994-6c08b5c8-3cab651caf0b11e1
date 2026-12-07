@@ -254,6 +254,13 @@ func (a *actorRebalance) Do(ctx context.Context, val types.Instance) *actor.Acto
 	// 幂等标记槽的迁移状态
 	for _, shardStatus := range cluster.Definition().Status.Shards {
 		shard := shardsSlots[int(shardStatus.Index)]
+		if shard == nil {
+			// The plan still references a shard that no longer exists (e.g. an
+			// extra StatefulSet already cleaned during a scale-down). There is
+			// nothing to migrate for it; a later reconcile folds the stale entry
+			// away.
+			continue
+		}
 		currentSlots := shard.Slots()
 
 		for _, status := range shardStatus.Slots {

@@ -27,7 +27,6 @@ import (
 	cops "github.com/chideat/valkey-operator/internal/ops/cluster"
 	"github.com/chideat/valkey-operator/internal/util"
 	"github.com/chideat/valkey-operator/pkg/kubernetes"
-	"github.com/chideat/valkey-operator/pkg/slot"
 	"github.com/chideat/valkey-operator/pkg/types"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -69,6 +68,20 @@ func (a *actorCleanResource) Do(ctx context.Context, val types.Instance) *actor.
 	cluster := val.(types.ClusterInstance)
 	cr := cluster.Definition()
 
+	// Hard gate: cleaning deletes StatefulSets and pods with GracePeriodSeconds=0.
+	// It must only run once the slot migration has finished and every extra shard
+	// is *proven* slotless. If anything is uncertain (disconnected node, unreadable
+	// slot map, importing slot on a target shard, migration recorded in status),
+	// hand the work back to the rebalance path instead of deleting data.
+	if cops.IsDisconnectedButIntact(cluster) {
+		logger.Info("cluster disconnected but slots intact; refusing to clean extra shards")
+		return actor.NewResult(cops.CommandRequeue)
+	}
+	if !cops.CanCleanupExtraShards(cluster) {
+		logger.Info("extra shards not yet provably slotless; deferring resource cleanup")
+		return actor.NewResult(cops.CommandRebalance)
+	}
+
 	var (
 		failedNodeId = []string{}
 		shards       = cluster.Shards()
@@ -77,10 +90,7 @@ func (a *actorCleanResource) Do(ctx context.Context, val types.Instance) *actor.
 	for _, shard := range shards {
 		if shard.Index() >= int(cr.Spec.Replicas.Shards) {
 			// if not empty, break clean. should clean by order
-			if !(shard.Slots().Count(slot.SlotAssigned) == 0 &&
-				shard.Slots().Count(slot.SlotMigrating) == 0 &&
-				shard.Slots().Count(slot.SlotImporting) == 0) {
-
+			if !cops.ShardSlotlessVerified(shard) {
 				break
 			}
 
@@ -108,11 +118,8 @@ func (a *actorCleanResource) Do(ctx context.Context, val types.Instance) *actor.
 
 		for _, shard := range shards {
 			if shard.Index() >= int(cr.Spec.Replicas.Shards) {
-				// if not empty, break clean. should clean by order
-				if !(shard.Slots().Count(slot.SlotAssigned) == 0 &&
-					shard.Slots().Count(slot.SlotMigrating) == 0 &&
-					shard.Slots().Count(slot.SlotImporting) == 0) {
-
+				// if not provably empty, break clean. should clean by order
+				if !cops.ShardSlotlessVerified(shard) {
 					break
 				}
 

@@ -97,6 +97,16 @@ func (g *RuleEngine) Inspect(ctx context.Context, val types.Instance) *actor.Act
 	check_1 := func() *actor.ActorResult {
 		logger.V(3).Info("check_1")
 
+		// While a scale-down is migrating slots off the extra shards, a hot update
+		// (password / config) must not preempt the migration: writing an ACL or
+		// CONFIG SET on nodes whose slots are in flight races the hand-over and
+		// can leave the cluster half-updated. The scale-down branch below drives
+		// the migration to completion; the hot update runs on the next reconcile.
+		if ScaleDownInProgress(cluster) {
+			logger.V(3).Info("scale-down slot migration in progress; deferring hot config update")
+			return nil
+		}
+
 		// check password, make sure the password sync with the cr setting
 		// before update password, we should first make sure all the pods enabled acl.
 		if changed, err := g.isPasswordChanged(ctx, cluster); err != nil {
@@ -239,6 +249,26 @@ func (g *RuleEngine) Inspect(ctx context.Context, val types.Instance) *actor.Act
 			}
 		}
 
+		// 4.3 scale-down path. The three states below are exclusive and ordered:
+		//   wait    - disconnected but every slot is still owned; do not migrate
+		//             or fail over, just wait for reconnection.
+		//   migrate - slots still live on / cannot be proven gone from the extra
+		//             shards (migration in flight, or a target shard still
+		//             importing). Keep re-driving the migration; never clean.
+		//   cleanup - migration finished and every extra shard is proven slotless;
+		//             only now may the extra StatefulSets be deleted.
+		switch DecideScaleDown(cluster) {
+		case ScaleDownWait:
+			logger.V(3).Info("scale-down paused: cluster disconnected but slots intact")
+			return actor.NewResult(CommandRequeue)
+		case ScaleDownMigrate:
+			logger.V(3).Info("scale-down: slots not yet migrated away from extra shards")
+			return actor.NewResult(CommandRebalance)
+		case ScaleDownCleanup:
+			logger.V(3).Info("scale-down: extra shards slotless, cleaning resources")
+			return actor.NewResult(CommandCleanResource)
+		}
+
 		shardsWithoutSlot := 0
 		for _, shard := range cluster.Shards() {
 			// Use the slots the shard actually owns (ShardAssignedSlots, ungated) rather
@@ -250,18 +280,19 @@ func (g *RuleEngine) Inspect(ctx context.Context, val types.Instance) *actor.Act
 			}
 		}
 		if int(cr.Spec.Replicas.Shards) == len(cluster.Shards()) {
-			// 4.4 check if there exists new shards, do slots migrating
+			// 4.4 shards match the spec, but some shard owns no slot. Usually that
+			// means new shards still wait for their slots (scale-up). But when every
+			// slot is already owned somewhere, this is a scale-down that was
+			// cancelled after the slots had moved off the extra shards: keep those
+			// slots where they landed instead of reassigning them back to the
+			// initial layout.
+			if ShouldPreserveMigratedLayout(cluster) {
+				logger.V(3).Info("layout already covers all slots; preserving migrated slots")
+				return nil
+			}
 			if shardsWithoutSlot > 0 {
 				return actor.NewResult(CommandRebalance)
 			}
-		} else if gap := len(cluster.Shards()) - int(cr.Spec.Replicas.Shards); gap > shardsWithoutSlot {
-			// 4.5 found extra shards with slots, do scale down
-			//
-			// CommandRebalance actor should yield CommandDeleteResource when slots migrate finished
-			return actor.NewResult(CommandRebalance)
-		} else if gap > 0 && gap == shardsWithoutSlot {
-			// 4.6 found extra shards without slots, clean extra statefulset
-			return actor.NewResult(CommandCleanResource)
 		}
 		for _, shard := range cluster.Status().Shards {
 			for _, status := range shard.Slots {
@@ -411,11 +442,20 @@ func (g *RuleEngine) allocateSlots(ctx context.Context, cluster types.ClusterIns
 		}
 	}
 
-	// if not fullfilled, not allow rebalance
-	if !cluster.IsInService() {
+	// if not fullfilled, not allow rebalance. Use AllSlotsOwned rather than
+	// IsInService: the latter unions shard.Slots() and drops importing slots, so a
+	// slot mid hand-over reads as missing and the plan gets recomputed underneath
+	// a running migration.
+	if !AllSlotsOwned(cluster) {
 		return nil
 	}
 
+	// Resolve the recorded plan against what the nodes actually report before any
+	// decision. buildStatusOfShards(nil) keeps importing/migrating entries that are
+	// genuinely still in flight, dissolves those that already completed (the
+	// destination owns the slot), and folds a cancelled scale-down into the live
+	// layout. Skipping this step would leave stale status entries that make every
+	// later check believe a migration is still running.
 	needUpdateShardStatus := func() bool {
 		for _, shard := range cluster.Definition().Status.Shards {
 			for _, status := range shard.Slots {
@@ -431,21 +471,45 @@ func (g *RuleEngine) allocateSlots(ctx context.Context, cluster types.ClusterIns
 		shardStatus := buildStatusOfShards(cluster, nil)
 
 		if !reflect.DeepEqual(cluster.Definition().Status.Shards, shardStatus) {
-			logger.V(3).Info("rebalance slots", "shards", cluster.Definition().Status.Shards, "new shards", shardStatus)
+			logger.V(3).Info("reconcile slots against live state", "shards", cluster.Definition().Status.Shards, "new shards", shardStatus)
 			if err := cluster.RewriteShards(ctx, shardStatus); err != nil {
 				return actor.RequeueWithError(err)
 			}
 			return actor.Requeue()
 		}
-		// NOTE: if cluster is already in rebalance state, we should wait for the rebalance finish before next scaling
+		// A migration is still in flight and the recorded plan matches the nodes.
+		// Keep it; the Rebalance actor drives it. Do not recompute from the partial
+		// live state, which would pick a different target each reconcile and restart
+		// the migration forever.
+		logger.V(3).Info("slot migration still in flight; keeping the recorded plan")
+		return nil
+	}
+
+	// A cancelled scale-down: the shard count is back to the original value but
+	// the slots already migrated away stayed on their destination shards, leaving
+	// one or more shards empty. Reallocating would reassign every slot back to the
+	// initial layout — exactly the rollback that must not happen. Normalise the
+	// recorded status to the live layout instead.
+	if ShouldPreserveMigratedLayout(cluster) {
+		shardStatus := buildStatusOfShards(cluster, nil)
+		if !reflect.DeepEqual(cluster.Definition().Status.Shards, shardStatus) {
+			logger.V(3).Info("preserving migrated slots after cancelled scale-down")
+			if err := cluster.RewriteShards(ctx, shardStatus); err != nil {
+				return actor.RequeueWithError(err)
+			}
+			return actor.Requeue()
+		}
 		return nil
 	}
 
 	if currentSize := len(cluster.Definition().Status.Shards); currentSize != int(cr.Spec.Replicas.Shards) {
 		var oldSlots []*slot.Slots
 		for _, shard := range cluster.Shards() {
-			if shard.Slots().Count(slot.SlotAssigned) > 0 {
-				oldSlots = append(oldSlots, shard.Slots())
+			// Count slots that are importing/migrating too: a slot handed over but
+			// whose flags have not settled yet belongs to the destination already,
+			// and dropping it here plans a migration that moves it twice.
+			if owned := ShardSlotsIncludingMoving(shard); owned.Count(slot.SlotAssigned) > 0 {
+				oldSlots = append(oldSlots, owned)
 			}
 		}
 

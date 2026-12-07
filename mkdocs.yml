@@ -81,6 +81,7 @@ nav:
   - How-to guides:
       - Valkey Sentinel on Kubernetes: guides/valkey-sentinel-on-kubernetes.md
       - Valkey Cluster on Kubernetes: guides/valkey-cluster-on-kubernetes.md
+      - Cluster scale-down: guides/cluster-scale-down.md
       - Best practices: guides/best-practices.md
   - Examples: examples/README.md
   - API reference:

@@ -46,5 +46,6 @@ examples/
 ├── basic/              # Simple examples for getting started
 ├── production/         # Production-ready configurations
 ├── users/             # User and ACL management examples
+├── scale-down/        # Local, reproducible cluster scale-down scenarios
 └── README.md          # This file
 ```
