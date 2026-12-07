@@ -16,6 +16,7 @@ package exchange
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/Breeze0806/go-etl/datax/core/transport/channel"
 	"github.com/Breeze0806/go-etl/datax/transform"
@@ -31,8 +32,12 @@ var (
 
 // RecordExchanger - A component responsible for exchanging records
 type RecordExchanger struct {
-	tran       transform.Transformer
-	ch         *channel.Channel
+	tran transform.Transformer
+	ch   *channel.Channel
+
+	// shutdownMu protects isShutdown, which can be read by a record
+	// receiving goroutine while Shutdown is invoked by the lifecycle owner.
+	shutdownMu sync.RWMutex
 	isShutdown bool
 }
 
@@ -49,10 +54,17 @@ func NewRecordExchanger(ch *channel.Channel, tran transform.Transformer) *Record
 	}
 }
 
+// IsShutdown reports whether the exchanger has been shut down.
+func (r *RecordExchanger) IsShutdown() bool {
+	r.shutdownMu.RLock()
+	defer r.shutdownMu.RUnlock()
+	return r.isShutdown
+}
+
 // GetFromReader - Retrieves records from the Reader
 // An error will be reported if the exchanger is closed, the channel is empty, or a termination message is received
 func (r *RecordExchanger) GetFromReader() (newRecord element.Record, err error) {
-	if r.isShutdown {
+	if r.IsShutdown() {
 		return nil, ErrShutdown
 	}
 	record, ok := r.ch.Pop()
@@ -73,7 +85,9 @@ func (r *RecordExchanger) GetFromReader() (newRecord element.Record, err error) 
 
 // Shutdown - Closes the exchanger
 func (r *RecordExchanger) Shutdown() error {
+	r.shutdownMu.Lock()
 	r.isShutdown = true
+	r.shutdownMu.Unlock()
 	return nil
 }
 
@@ -85,7 +99,7 @@ func (r *RecordExchanger) CreateRecord() (element.Record, error) {
 // SendWriter - Writes a record (recode) to the writer, potentially transforming it through a transformer
 // An error will be reported if the transformation fails or if the channel is closed
 func (r *RecordExchanger) SendWriter(record element.Record) (err error) {
-	if r.isShutdown {
+	if r.IsShutdown() {
 		return ErrShutdown
 	}
 

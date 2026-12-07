@@ -94,6 +94,14 @@ func (c *Container) Do() error {
 }
 
 // Start initiates the execution of tasks using the task scheduler based on the JSON configurations.
+//
+// Each taskExecer is dispatched exactly once to the scheduler. The retry
+// lifecycle (failure -> retry wait -> success or abandon) runs serialized
+// inside taskExecer.Do, which guarantees that the previous read/write chain
+// has fully exited and released its channel before the next attempt starts.
+// The container waits for every task watcher, and each watcher returns only
+// after Do has converged, so Start's return is the drain barrier for all
+// started read/write goroutines on the normal, retry-abandon and cancel paths.
 func (c *Container) Start() (err error) {
 	log.Infof("datax job(%v) taskgruop(%v)  start", c.jobID, c.taskGroupID)
 	defer log.Infof("datax job(%v) taskgruop(%v)  end", c.jobID, c.taskGroupID)
@@ -105,6 +113,8 @@ func (c *Container) Start() (err error) {
 		int(c.Config().GetInt64OrDefaullt(coreconst.DataxCoreContainerTaskGroupMaxWorkerNumber, 4)), len(taskConfigs))
 	defer c.scheduler.Stop()
 	log.Infof("datax job(%v) taskgruop(%v) manager config", c.jobID, c.taskGroupID)
+
+	var tasks []*taskExecer
 	for i := range taskConfigs {
 		var taskExecer *taskExecer
 
@@ -112,58 +122,34 @@ func (c *Container) Start() (err error) {
 		if err != nil {
 			return err
 		}
+		// The failover policy is owned by the task executor's serialized
+		// attempt loop; the container no longer re-queues a running task.
+		taskExecer.setRetryPolicy(c.retryMaxCount, c.retryInterval)
 		// Add the task executor to the pending execution queue.
 		c.tasks.pushRemain(taskExecer)
+		tasks = append(tasks, taskExecer)
 	}
+
 	log.Infof("datax job(%v) taskgruop(%v) start tasks", c.jobID, c.taskGroupID)
-	var tasks []*taskExecer
-	for i := 0; i < len(taskConfigs); i++ {
-		// Move tasks from the pending execution queue to the running queue.
-		te, ok := c.tasks.popRemainAndAddRun()
-		if !ok {
-			continue
+	// Move every task from the pending queue to the running queue and begin
+	// its single scheduler-backed execution. The scheduler's worker pool
+	// bounds actual chain concurrency.
+	for _, te := range tasks {
+		if _, ok := c.tasks.popRemainAndAddRun(); !ok {
+			// The task was just pushed, so this cannot happen unless the
+			// manager state was corrupted; keep the error explicit.
+			return errors.Errorf("task(%v) is missing from the pending queue", te.Key())
 		}
-		tasks = append(tasks, te)
-		// Begin the execution of tasks.
 		if err = c.startTaskExecer(te); err != nil {
 			return
 		}
 	}
-	log.Infof("datax job(%v) taskgruop(%v) manage tasks", c.jobID, c.taskGroupID)
-	ticker := time.NewTicker(c.sleepInterval)
-	defer ticker.Stop()
-QueueLoop:
-	// The task queue is not empty.
-	for !c.tasks.isRunsEmpty() {
-		for !c.tasks.isEmpty() {
-			select {
-			case <-c.ctx.Done():
-				break QueueLoop
-			default:
-			}
-			// Move tasks from the pending execution queue to the running queue.
-			te, ok := c.tasks.popRemainAndAddRun()
-			if !ok {
-				select {
-				case <-ticker.C:
-				case <-c.ctx.Done():
-					break QueueLoop
-				}
-				continue
-			}
-			if err = c.startTaskExecer(te); err != nil {
-				return
-			}
-		}
-		select {
-		case <-c.ctx.Done():
-			break QueueLoop
-		case <-ticker.C:
-		}
-	}
+
 	log.Infof("datax job(%v) taskgruop(%v) wait tasks end", c.jobID, c.taskGroupID)
-	// Wait for all tasks to complete.
+	// Wait for all task watchers. Each watcher exits only after the task's
+	// Do has returned, and Do joins every started read/write goroutine.
 	c.wg.Wait()
+
 	if c.ctx.Err() != nil {
 		return c.ctx.Err()
 	}
@@ -183,7 +169,11 @@ QueueLoop:
 	return nil
 }
 
-// startTaskExecer initiates a task.
+// startTaskExecer initiates a task. The task's result channel is consumed by
+// a single watcher goroutine that records the converged final error and
+// removes the task from the running queue. Retries are handled inside
+// te.Do, so this watcher never re-queues the task and there is no window in
+// which an old chain and a retry chain can coexist.
 func (c *Container) startTaskExecer(te *taskExecer) (err error) {
 	log.Debugf("datax job(%v) taskgruop(%v) task(%v) push", c.jobID, c.taskGroupID, te.Key())
 	c.wg.Add(1)
@@ -207,28 +197,10 @@ func (c *Container) startTaskExecer(te *taskExecer) (err error) {
 		for {
 			select {
 			case te.Err = <-errChan:
-				// If a task fails and the number of retries does not exceed the maximum retry limit, and the task supports failure retries, then decide whether to retry the task.
-				if te.Err != nil && te.WriterSuportFailOverport() && te.AttemptCount() <= c.retryMaxCount {
-					log.Debugf("datax job(%v) taskgruop(%v) task(%v) shutdown and retry. attemptCount: %v err: %v",
-						c.jobID, c.taskGroupID, te.Key(), te.AttemptCount(), te.Err)
-					// Close a task.
-					te.Shutdown()
-					timer := time.NewTimer(c.retryInterval)
-					defer timer.Stop()
-					select {
-					case <-timer.C:
-					case <-c.ctx.Done():
-						return
-					}
-					// Move a task from the running queue back to the pending execution queue.
-					c.tasks.removeRunAndPushRemain(te)
-				} else {
-					// Remove a task from the task scheduler.
-					c.tasks.removeRun(te)
-					c.setStats(te)
-				}
-				return
-			case <-c.ctx.Done():
+				// Do has already run the full retry axis and joined all
+				// chain goroutines; converge the bookkeeping and stats.
+				c.tasks.removeRun(te)
+				c.setStats(te)
 				return
 			case <-statsTimer.C:
 				c.setStats(te)

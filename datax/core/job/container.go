@@ -306,6 +306,11 @@ func (c *Container) schedule() (err error) {
 					c.setStats(taskGroup, i)
 					return
 				case <-c.ctx.Done():
+					// Cancellation must not abandon a running task group:
+					// wait for its terminal result so the task group has
+					// joined all read/write goroutines and released its
+					// channels before this watcher (and schedule's wg) returns.
+					taskGroup.Err = <-errChan
 					c.setStats(taskGroup, i)
 					return
 				case <-statsTimer.C:
