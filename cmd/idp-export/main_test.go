@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -97,19 +98,23 @@ func TestRunWritesDocuments(t *testing.T) {
 			if doc["issuer"] != tt.issuer {
 				t.Errorf("issuer = %v, want %s", doc["issuer"], tt.issuer)
 			}
-			di, err := os.Stat(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if di.Mode().Perm() != 0o755 {
-				t.Errorf("dir mode = %o, want 755", di.Mode().Perm())
-			}
-			fi, err := os.Stat(filepath.Join(dir, "jwks.json"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if fi.Mode().Perm() != 0o644 {
-				t.Errorf("file mode = %o, want 644", fi.Mode().Perm())
+			// Unix permission bits are not modeled by Windows; Go reports
+			// 0777/0666 there regardless of the modes the exporter requested.
+			if runtime.GOOS != "windows" {
+				di, err := os.Stat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if di.Mode().Perm() != 0o755 {
+					t.Errorf("dir mode = %o, want 755", di.Mode().Perm())
+				}
+				fi, err := os.Stat(filepath.Join(dir, "jwks.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if fi.Mode().Perm() != 0o644 {
+					t.Errorf("file mode = %o, want 644", fi.Mode().Perm())
+				}
 			}
 		})
 	}

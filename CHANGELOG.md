@@ -10,9 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `validate -strict` exits 1 on any warning (ignored unknown key, shadowed grant, inactive audit trail), for CI gating.
 - `validate -sources DIR` reads every `s3://` source from `DIR/KEY`, so a config repo validates without S3 access.
+- Audit records and the `authz.decision` log line carry `configVersion`, the monotonic Provider generation of the single config snapshot a request was decided and issued under; `matchedVia` is also set on tag-auth-branch denials so a throttled or mismatched tag read is attributable to the tag path.
 
 ### Changed
 
+- The issuance chain pins one immutable config snapshot per request across subject/condition matching, tag resolution, session policy scoping and the AWS consumer's account/transitive-tag reads (via the request context): a reload mid-request either completes on the pinned generation or the stale gate switches and re-runs every decision on the new one; a failed reload keeps serving the last-good generation.
 - An invalid `cache` block (unknown `type`, missing table, bucket or prefix) is a `Validate()` error, so `cmd/validate` catches it instead of the Lambda cold start.
 - `cmd/validate` runs the service's cold start itself, minus network warm-ups, so it rejects exactly what the Lambda rejects; `cache.NewCache` reuses `Cache.Validate`.
 - `make fmt` applies `go fix` modernizers; CI fails when `go fix` would still rewrite code.

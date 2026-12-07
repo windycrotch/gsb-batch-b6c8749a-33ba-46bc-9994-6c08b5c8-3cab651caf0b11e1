@@ -32,6 +32,9 @@ type auditRecord struct {
 	Stage             string `json:"stage,omitempty"` // failing stage; deny only
 	Action            string `json:"action,omitempty"`
 
+	// ConfigVersion is the Provider generation the whole request was decided and issued under; 0 for a static snapshot.
+	ConfigVersion uint64 `json:"configVersion"`
+
 	// SourceIPFrom: "frontend" (AWS-attested) or "x-forwarded-for" (spoofable).
 	SourceIP     string `json:"sourceIp,omitempty"`
 	SourceIPFrom string `json:"sourceIpFrom,omitempty"`
@@ -47,7 +50,7 @@ type auditRecord struct {
 	Subject  string   `json:"subject,omitempty"` // canonical identity (types.Claims.Subject)
 	Audience []string `json:"audience,omitempty"`
 
-	// MatchedVia: "explicit" (role_mappings/role_groups) or "tag-auth". Allow only.
+	// MatchedVia: "explicit" (mappings/groups) or "tag-auth"; set on an allow and on any tag-branch deny.
 	MatchedVia    string `json:"matchedVia,omitempty"`
 	RequestedRole string `json:"requestedRole,omitempty"`
 	GrantedRole   string `json:"grantedRole,omitempty"` // allow only
@@ -146,6 +149,7 @@ func auditLogAttrs(rec *auditRecord, logClaimValues bool) []slog.Attr {
 		slog.String("jwtMode", rec.JWTMode),
 		slog.String("decision", rec.Decision),
 		slog.String("matchedRole", rec.matchedRole()),
+		slog.Uint64("configVersion", rec.ConfigVersion),
 		slog.Int64("processingMs", rec.ProcessingMS),
 	}
 	appendIf := func(key, value string) {
@@ -159,6 +163,7 @@ func auditLogAttrs(rec *auditRecord, logClaimValues bool) []slog.Attr {
 	appendIf("sessionName", rec.SessionName)
 	appendIf("stage", rec.Stage)
 	appendIf("action", rec.Action)
+	appendIf("matchedVia", rec.MatchedVia)
 	appendIf("tokenId", rec.TokenID)
 	appendIf("sourceIdentity", rec.SourceIdentity)
 	appendIf("sessionNameSource", rec.SessionNameSource)

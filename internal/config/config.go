@@ -317,6 +317,17 @@ type Config struct {
 	index                    authzIndex                 `mapstructure:"-" json:"-"` // per-issuer owner-bucketed index over effective (see index.go)
 	mappedRoles              map[string]struct{}        `mapstructure:"-" json:"-"` // mappedRoleKey of every role a mapping names; tag-auth never grants these
 	auditable                map[string]map[string]bool `mapstructure:"-" json:"-"` // per-issuer claim names the config references (see auditable.go)
+
+	// generation is the applied snapshot version: 0 for a static config, else one monotonic Provider swap step.
+	generation uint64 `mapstructure:"-" json:"-"`
+}
+
+// Generation returns the applied snapshot version an audit record can name as the request's config.
+func (c *Config) Generation() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.generation
 }
 
 // envKeyReplacer must match the SetEnvKeyReplacer configured in LoadConfig.

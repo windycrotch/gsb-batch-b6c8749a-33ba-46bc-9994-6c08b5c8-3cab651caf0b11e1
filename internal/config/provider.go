@@ -53,12 +53,13 @@ func WithClock(now func() time.Time) ProviderOption {
 // Provider serves the active configuration and lazily refreshes it, swapping atomically from a pristine base.
 type Provider struct {
 	current       atomic.Pointer[Config]
-	base          *Config      // pristine env/file/defaults config, cloned on each refresh
-	interval      atomic.Int64 // nanoseconds; <= 0 means disabled
-	format        string       // viper config type ("json"/"yaml"/"toml")
-	lastRefresh   atomic.Int64 // unix nanos of last successful refresh; 0 = never
-	lastAttempt   atomic.Int64 // unix nanos of last refresh attempt, success or failure; 0 = never
-	failures      atomic.Int32 // consecutive failed attempts
+	generation    atomic.Uint64 // applied-snapshot counter; incremented on every successful swap
+	base          *Config       // pristine env/file/defaults config, cloned on each refresh
+	interval      atomic.Int64  // nanoseconds; <= 0 means disabled
+	format        string        // viper config type ("json"/"yaml"/"toml")
+	lastRefresh   atomic.Int64  // unix nanos of last successful refresh; 0 = never
+	lastAttempt   atomic.Int64  // unix nanos of last refresh attempt, success or failure; 0 = never
+	failures      atomic.Int32  // consecutive failed attempts
 	now           func() time.Time
 	sem           chan struct{}              // 1-slot lock serializing refreshes; a channel so stale callers can wait with ctx
 	fetch         FetchFunc                  // nil if there's no primary remote/S3 config overlay
@@ -312,6 +313,8 @@ func (p *Provider) refreshLocked(ctx context.Context) error {
 	if only && p.idpFrozen && p.frozenIdP == nil {
 		return errors.New("reload sets idp.only but no idp was built at startup: restart to apply")
 	}
+	// Stamp after all validation/merge succeeded; a failed refresh returns earlier without moving the counter.
+	cfg.generation = p.generation.Add(1)
 	p.current.Store(cfg)
 	p.fragments = nextFragments
 	p.overlaySum, p.built = sum, true

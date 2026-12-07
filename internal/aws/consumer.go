@@ -70,6 +70,14 @@ func (a *AwsConsumer) cfg() *gtvcfg.Config {
 	return a.Config
 }
 
+// cfgFor returns the request-pinned snapshot when present, else the live config source (startup warm-ups).
+func (a *AwsConsumer) cfgFor(ctx context.Context) *gtvcfg.Config {
+	if snap := gtvcfg.SnapshotFrom(ctx); snap != nil {
+		return snap
+	}
+	return a.cfg()
+}
+
 // SetConfigSource wires a live-config getter so the consumer enforces the active config after hot-reload.
 func (a *AwsConsumer) SetConfigSource(fn func() *gtvcfg.Config) { a.configSource = fn }
 
@@ -101,7 +109,7 @@ func (a *AwsConsumer) SessionName(ctx context.Context, name string) string {
 
 // spokeCredsFor returns cached spoke-role credentials for account; (nil, nil) for the hub or with cross-account off.
 func (a *AwsConsumer) spokeCredsFor(ctx context.Context, account string) (aws.CredentialsProvider, error) {
-	cfg := a.cfg()
+	cfg := a.cfgFor(ctx)
 	if cfg == nil || cfg.CrossAccount == nil || !cfg.CrossAccount.Enabled {
 		return nil, nil
 	}
@@ -289,7 +297,7 @@ func (a *AwsConsumer) AssumeRole(ctx context.Context, roleArn, sessionName strin
 	}
 
 	// Transitive so ABAC survives further role chaining by the target role.
-	if cfg := a.cfg(); cfg != nil && cfg.SessionTagsTransitive {
+	if cfg := a.cfgFor(ctx); cfg != nil && cfg.SessionTagsTransitive {
 		if keys := TransitiveKeys(assumeRoleInput.Tags); len(keys) > 0 {
 			assumeRoleInput.TransitiveTagKeys = keys
 		}
@@ -306,7 +314,7 @@ func (a *AwsConsumer) AssumeRole(ctx context.Context, roleArn, sessionName strin
 		return nil, fmt.Errorf("resolve caller identity: %w", err)
 	}
 
-	if !targetAllowed(a.cfg(), account, hub) {
+	if !targetAllowed(a.cfgFor(ctx), account, hub) {
 		return nil, fmt.Errorf("%w: %s", ErrAccountNotAllowed, roleArn)
 	}
 
@@ -442,7 +450,7 @@ func (a *AwsConsumer) IsTargetAccountAllowed(ctx context.Context, roleArn string
 	if err != nil {
 		return false, fmt.Errorf("resolve hub account: %w", err)
 	}
-	return targetAllowed(a.cfg(), account, hub), nil
+	return targetAllowed(a.cfgFor(ctx), account, hub), nil
 }
 
 // targetAllowed is the cross_account rule: disabled means hub-only.
@@ -471,7 +479,7 @@ type cachedMiss struct {
 
 // GetRoleTags returns roleARN's IAM tags, read with spoke credentials when cross-account.
 func (a *AwsConsumer) GetRoleTags(ctx context.Context, roleARN string) (map[string]string, error) {
-	// Checked against the live config before the cache so a revoked account is refused immediately.
+	// Checked against the request's pinned snapshot so a mid-flight reload cannot change this account rule.
 	allowed, err := a.IsTargetAccountAllowed(ctx, roleARN)
 	if err != nil {
 		return nil, err

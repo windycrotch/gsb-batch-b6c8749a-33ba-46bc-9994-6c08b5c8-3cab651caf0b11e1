@@ -313,7 +313,9 @@ func TestRunOverrideWithRemoteOverlay(t *testing.T) {
 func TestRunOverrideDroppedByRemoteOverlayRejected(t *testing.T) {
 	c := loadBase(t, baseYAML+"s3_config_bucket: \"cfg\"\ns3_config_path: \"overlay.yaml\"\n")
 	dir := t.TempDir()
-	other := writeFile(t, dir, "other.yaml", goodFragment)
+	// Slash form so the Windows backslash path inside the quoted YAML list
+	// entry is not parsed as a YAML escape; local reads accept forward slashes.
+	other := filepath.ToSlash(writeFile(t, dir, "other.yaml", goodFragment))
 	consumer := overlayConsumer{body: "config_fragments: [\"" + other + "\"]\n"}
 	_, err := run(c, overrides{"s3://cfg/fragments/team-data.yaml": writeFile(t, dir, "team-data.yaml", goodFragment)}, "", false, consumer)
 	require.ErrorContains(t, err, "override matches no configured source: s3://cfg/fragments/team-data.yaml")

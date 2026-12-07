@@ -98,8 +98,9 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 	r.provider.RefreshIfDue(ctx)
 	cfg := r.provider.Get()
 
-	// One config generation for both extraction and authorization.
+	// Pin one generation for extraction, authorization and every downstream read; a later reload either re-pins in the stale branch or this pointer serves the whole request.
 	input.Config = cfg
+	ctx = config.WithSnapshot(ctx, cfg)
 
 	jwtMode := inputMode(input)
 	logevent.Debug(ctx, log, logevent.TokenExtract, "extracting claims", slog.String("jwtMode", jwtMode))
@@ -109,6 +110,7 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 		Frontend:      r.frontend,
 		JWTMode:       jwtMode,
 		RequestedRole: requestData.Role,
+		ConfigVersion: cfg.Generation(),
 	}
 	rec.SourceIP, _ = ctx.Value(SourceIPContextKey).(string)
 	rec.SourceIPFrom, _ = ctx.Value(SourceIPSourceContextKey).(string)
@@ -143,6 +145,9 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 		if fresh := r.provider.Get(); fresh != cfg {
 			cfg = fresh
 			input.Config, o.cfg = cfg, cfg
+			// Whole-request switch: re-extraction and every later decision/AWS read run on the new snapshot.
+			ctx = config.WithSnapshot(ctx, cfg)
+			rec.ConfigVersion = cfg.Generation()
 			authed := claims
 			if claims, err = r.extractor.Extract(ctx, input); err != nil {
 				rec.setIdentity(cfg, authed)
@@ -204,6 +209,8 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 	mayTagAuth := !allowed && cfg.TagAuthMayGrant(requestedRole)
 	lookupFailed, lookupTransient := false, false
 	if mayTagAuth {
+		// Attribute tag-branch denials (mismatch or read failure) to tag-auth, not just tag grants.
+		rec.MatchedVia = "tag-auth"
 		roleTags, terr := r.consumer.GetRoleTags(ctx, requestedRole)
 		if terr != nil {
 			lookupFailed = true
@@ -212,7 +219,6 @@ func (r *RequestProcessor) authorizeRequest(ctx context.Context, requestData *Re
 				slog.String("error", terr.Error()))
 		} else if cfg.TagAuth.Authorize(roleTags, claimsMap, claims.Issuer, claims.Subject) {
 			allowed = true
-			rec.MatchedVia = "tag-auth"
 			logevent.Info(ctx, log, logevent.AuthzTagAuthSuccess, "authorized via role tags")
 		}
 	}
@@ -249,6 +255,8 @@ func (r *RequestProcessor) ProcessRequest(ctx context.Context, requestData *Requ
 	if err != nil {
 		return nil, err
 	}
+	// Re-pin the settled outcome so issuance (policy, tags, account guard, STS) uses the authorizing generation.
+	ctx = config.WithSnapshot(ctx, o.cfg)
 	o.rec.RequestedDurationSeconds = int(requestData.DurationSeconds)
 	if err := checkDuration(requestData.DurationSeconds); err != nil {
 		return nil, r.refuse(ctx, o, "duration", "invalid or excessive duration", "Duration refused", err)

@@ -699,6 +699,10 @@ func TestHotReload_AuthorizationDecisionFollowsRemoteConfig(t *testing.T) {
 	// Operator rewrites the object: RoleA withdrawn, RoleB granted.
 	v2 := mappings(hotReloadRoleB)
 	payload.Store(&v2)
+	// Drive the swap explicitly: the request path's interval throttle is
+	// clock-based and a 1ns interval can be skipped on hosts whose wall clock
+	// ticks coarsely; the requests below still assert the served outcome.
+	require.NoError(t, provider.Refresh(context.Background()))
 
 	err := assume(hotReloadRoleA)
 	require.Error(t, err, "withdrawing RoleA in the remote config must revoke it without a redeploy")
@@ -709,6 +713,7 @@ func TestHotReload_AuthorizationDecisionFollowsRemoteConfig(t *testing.T) {
 	// last-good config keeps being served (reload fails safe).
 	broken := `{"role_mappings":[{"subject":".*","issuer":"` + testIssuer + `","roles":["` + hotReloadRoleA + `"]}]}`
 	payload.Store(&broken) // bare-wildcard subject: rejected by Validate()
+	require.Error(t, provider.Refresh(context.Background()), "the broken object must be rejected at the swap boundary")
 
 	assert.Error(t, assume(hotReloadRoleA),
 		"a config Validate() rejects must not be applied, so RoleA stays withdrawn")

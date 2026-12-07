@@ -242,20 +242,24 @@ func TestFragmentChecksumPinsDottedPath(t *testing.T) {
 	dir := t.TempDir()
 	frag := filepath.Join(dir, "team-platform.yaml")
 	require.NoError(t, os.WriteFile(frag, []byte("role_mappings: []\n"), 0o600))
+	// Forward slashes keep the quoted YAML value portable: a Windows backslash
+	// path inside double quotes is parsed as YAML escapes. os.Open accepts
+	// forward slashes on Windows; ToSlash is a no-op on Unix.
+	uri := filepath.ToSlash(frag)
 
 	cfg := baseConfig(t)
 	src := `
 config_fragments:
-  - "` + frag + `"
+  - "` + uri + `"
 config_fragment_checksums:
-  - uri: "` + frag + `"
+  - uri: "` + uri + `"
     checksum: "sha256:a1b2c3"
 `
 	require.NoError(t, cfg.MergeBytes([]byte(src), "yaml"))
 	require.Len(t, cfg.ConfigFragmentChecksums, 1)
 	// The URI is a value now, so it arrives byte-for-byte as written:
 	// full path, dot intact, case intact.
-	require.Equal(t, frag, cfg.ConfigFragmentChecksums[0].URI)
+	require.Equal(t, uri, cfg.ConfigFragmentChecksums[0].URI)
 	require.Equal(t, "sha256:a1b2c3", cfg.ConfigFragmentChecksums[0].Checksum)
 }
 
@@ -538,8 +542,10 @@ func TestSplitConfigExamplesLoad(t *testing.T) {
 	const dir = "../../docs/examples/split-config/"
 	service, err := os.ReadFile(dir + "service.yaml")
 	require.NoError(t, err)
-	mappings, err := filepath.Abs(dir + "mappings.yaml")
+	mappingsAbs, err := filepath.Abs(dir + "mappings.yaml")
 	require.NoError(t, err)
+	// Slash form so the substituted quoted YAML value survives Windows parsing.
+	mappings := filepath.ToSlash(mappingsAbs)
 
 	t.Run("service.yaml loads as written", func(t *testing.T) {
 		require.NoError(t, (&config.Config{}).MergeBytes(service, "yaml"))
@@ -754,6 +760,9 @@ func TestFragmentsExampleLoads(t *testing.T) {
 	load := func(t *testing.T, fragDir string) (*config.Provider, error) {
 		t.Helper()
 		require.Contains(t, string(service), prefix)
+		// Slash form keeps the substituted path valid inside the quoted YAML
+		// fragment entries on Windows; local reads accept it everywhere.
+		fragDir = filepath.ToSlash(fragDir)
 		local := strings.ReplaceAll(string(service), prefix, fragDir+"/")
 		local = strings.Replace(local, "config_reload_interval: 60s", "config_reload_interval: 0s", 1)
 		cfg := &config.Config{}
