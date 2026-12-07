@@ -37,7 +37,47 @@ func (t *TorrentFile) download(ctx context.Context, path string, progress func(p
 		return err
 	}
 
-	response, err := tracker.Announce(ctx, t.Announce, t.InfoHash, peerID, Port, t.Length)
+	// Open the output without truncating first, so data written by a previous
+	// run survives long enough to be verified against the resume record.
+	writer, cleanup, err := t.openOutput(path, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	verified, terminal, ok := t.loadVerified(path, writer)
+	if !ok {
+		// No trustworthy resume record (missing, corrupt, for another
+		// torrent, or an output that cannot be read): start from zero and
+		// discard anything left on disk.
+		verified = nil
+		if err := resetOutput(writer, t); err != nil {
+			return err
+		}
+	}
+
+	verifiedCount := len(verified)
+	if terminal && verifiedCount == len(t.PieceHashes) {
+		// The torrent was fully completed in a previous run and every byte
+		// still matches its piece hash. Nothing must be downloaded again and
+		// no tracker contact is needed.
+		if progress != nil {
+			progress(p2p.Progress{
+				BytesDone:   t.Length,
+				BytesTotal:  t.Length,
+				PiecesDone:  verifiedCount,
+				PiecesTotal: len(t.PieceHashes),
+			})
+		}
+		return nil
+	}
+
+	// Only announce and contact peers for the bytes that are still missing.
+	left := t.Length
+	for _, i := range verified {
+		left -= pieceLength(int64(i), t.PieceLength, t.Length)
+	}
+	response, err := tracker.Announce(ctx, t.Announce, t.InfoHash, peerID, Port, left)
 	if err != nil {
 		return fmt.Errorf("announce to tracker: %w", err)
 	}
@@ -45,11 +85,7 @@ func (t *TorrentFile) download(ctx context.Context, path string, progress func(p
 		return fmt.Errorf("the tracker did not give us any peers")
 	}
 
-	writer, cleanup, err := t.openOutput(path)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
+	saver := newResumeSaver(path, t.InfoHash, len(t.PieceHashes), bitfieldFromPieces(verified, len(t.PieceHashes)))
 
 	torrent := p2p.Torrent{
 		Peers:       response.Peers,
@@ -59,15 +95,84 @@ func (t *TorrentFile) download(ctx context.Context, path string, progress func(p
 		PieceLength: t.PieceLength,
 		Length:      t.Length,
 		Name:        t.Name,
+		InitialDone: verified,
+		OnPieceDone: func(index int) {
+			// Persisting failures must not kill workers: the piece is safely
+			// on disk and will simply be re-verified on the next start.
+			_ = saver.markPiece(index)
+		},
 	}
-	return torrent.Download(ctx, writer, progress)
+	if err := torrent.Download(ctx, writer, progress); err != nil {
+		return err
+	}
+	return saver.markComplete()
+}
+
+// loadVerified returns the pieces that both the resume record and the bytes
+// on disk agree are good. The boolean is false only when no record can be
+// loaded at all (missing, corrupt or for another torrent), in which case the
+// caller should reset the output and start a fresh download. Individual
+// pieces that fail re-verification are simply absent from the result.
+func (t *TorrentFile) loadVerified(path string, out io.ReaderAt) ([]int, bool, bool) {
+	state, ok := loadResume(path, t.InfoHash, len(t.PieceHashes))
+	if !ok {
+		return nil, false, false
+	}
+	verified, terminal := verifyResume(out, state, t.PieceHashes, t.PieceLength, t.Length)
+	return verified, terminal, true
+}
+
+// resetOutput truncates every output file back to zero and re-extends it to
+// its declared length, wiping data left behind by an unrelated download.
+func resetOutput(out readWriterAt, t *TorrentFile) error {
+	type truncater interface {
+		Truncate(size int64) error
+	}
+
+	if len(t.Files) == 0 {
+		tr, ok := out.(truncater)
+		if !ok {
+			return fmt.Errorf("output does not support truncation")
+		}
+		if err := tr.Truncate(0); err != nil {
+			return err
+		}
+		return tr.Truncate(t.Length)
+	}
+
+	w := out.(*multiFileWriter)
+	for _, part := range w.parts {
+		if err := part.file.Truncate(0); err != nil {
+			return err
+		}
+		if err := part.file.Truncate(part.length); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readWriterAt is the view of the output the download needs: workers write
+// verified pieces at their offsets, resume verification reads them back.
+// Both *os.File and *multiFileWriter implement it.
+type readWriterAt interface {
+	io.ReaderAt
+	io.WriterAt
 }
 
 // openOutput creates the file or files we are going to write to. The
-// returned writer takes the offset of every byte inside the torrent.
-func (t *TorrentFile) openOutput(path string) (io.WriterAt, func(), error) {
+// returned writer takes the offset of every byte inside the torrent and can
+// also be read back for resume verification. When truncate is true any
+// existing content is discarded; otherwise the files are only extended to
+// their full length so previously downloaded pieces stay on disk.
+func (t *TorrentFile) openOutput(path string, truncate bool) (readWriterAt, func(), error) {
+	flags := os.O_CREATE | os.O_RDWR
+	if truncate {
+		flags |= os.O_TRUNC
+	}
+
 	if len(t.Files) == 0 {
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+		file, err := os.OpenFile(path, flags, 0644)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -98,7 +203,7 @@ func (t *TorrentFile) openOutput(path string) (io.WriterAt, func(), error) {
 			return nil, nil, err
 		}
 
-		file, err := os.OpenFile(fullPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+		file, err := os.OpenFile(fullPath, flags, 0644)
 		if err != nil {
 			cleanup()
 			return nil, nil, err
@@ -162,6 +267,33 @@ func (w *multiFileWriter) WriteAt(p []byte, off int64) (int, error) {
 		p = p[n:]
 	}
 	return written, nil
+}
+
+// ReadAt mirrors WriteAt for resume verification, spanning the same file
+// boundaries. A region that runs past the last file reports an error so a
+// truncated download is detected instead of hashed as zeros.
+func (w *multiFileWriter) ReadAt(p []byte, off int64) (int, error) {
+	read := 0
+	for len(p) > 0 {
+		part := w.partAt(off + int64(read))
+		if part == nil {
+			return read, fmt.Errorf("no file for offset %d", off+int64(read))
+		}
+
+		start := off + int64(read)
+		chunk := part.offset + part.length - start
+		if chunk > int64(len(p)) {
+			chunk = int64(len(p))
+		}
+
+		n, err := part.file.ReadAt(p[:chunk], start-part.offset)
+		read += n
+		if err != nil {
+			return read, err
+		}
+		p = p[n:]
+	}
+	return read, nil
 }
 
 func (w *multiFileWriter) partAt(offset int64) *filePart {

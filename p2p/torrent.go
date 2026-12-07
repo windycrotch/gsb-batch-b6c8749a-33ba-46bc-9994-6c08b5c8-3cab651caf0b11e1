@@ -22,6 +22,16 @@ type Torrent struct {
 	PieceLength int64
 	Length      int64
 	Name        string
+
+	// InitialDone lists pieces already verified on disk, from a previous
+	// run's resume record. They are marked done before any worker starts and
+	// are never requested again.
+	InitialDone []int
+
+	// OnPieceDone, if set, is called once per piece when it is first marked
+	// done, so the caller can persist the resume state. It is never called
+	// twice for the same piece.
+	OnPieceDone func(index int)
 }
 
 // Download fetches every piece and writes it to out. The writer must be safe
@@ -30,13 +40,23 @@ type Torrent struct {
 // If progress is not nil it is called about once a second with the state of
 // the download, and once more when everything is done.
 func (t *Torrent) Download(ctx context.Context, out io.WriterAt, progress func(Progress)) error {
-	if len(t.Peers) == 0 {
-		return fmt.Errorf("no peers to download from")
-	}
-
 	pm, err := newPieceManager(t.PieceLength, t.Length, t.PieceHashes)
 	if err != nil {
 		return err
+	}
+	pm.markDone(t.InitialDone)
+
+	// A resume record can prove that every piece is already on disk. In that
+	// case there is nothing to fetch, and no peers are required.
+	if pm.isDone() {
+		if progress != nil {
+			progress(pm.progress(0, len(t.Peers)))
+		}
+		return nil
+	}
+
+	if len(t.Peers) == 0 {
+		return fmt.Errorf("no peers to download from")
 	}
 
 	ctx, cancel := context.WithCancel(ctx)

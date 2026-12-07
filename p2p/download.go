@@ -20,11 +20,40 @@ const (
 	writeTimeout       = 60 * time.Second
 	chokeTimeout       = 30 * time.Second
 	maxPendingRequests = 5
+	retryBackoff       = 200 * time.Millisecond
 )
 
 var errChoked = errors.New("peer choked us")
 
+// downloadFromPeer owns one peer for the whole download. If the peer drops
+// the connection, chokes us for good or times out while pieces remain, the
+// worker requeues the in-flight piece and redials the same peer instead of
+// giving up, so a single disappearing peer can never stall the download.
 func (t *Torrent) downloadFromPeer(ctx context.Context, peer Peer, pm *pieceManager, out io.WriterAt, addConn func(net.Conn) bool, connected *atomic.Int64) error {
+	for {
+		if ctx.Err() != nil || pm.isDone() {
+			return nil
+		}
+
+		err := t.runPeerSession(ctx, peer, pm, out, addConn, connected)
+		if err == nil || ctx.Err() != nil || pm.isDone() {
+			return nil
+		}
+
+		// The session failed while pieces remain: back off and redial. The
+		// in-flight piece was already released back to the queue.
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(retryBackoff):
+		}
+	}
+}
+
+// runPeerSession performs a single connection to one peer: handshake,
+// bitfield exchange and as many piece downloads as the peer allows before
+// the connection ends.
+func (t *Torrent) runPeerSession(ctx context.Context, peer Peer, pm *pieceManager, out io.WriterAt, addConn func(net.Conn) bool, connected *atomic.Int64) error {
 	dialer := net.Dialer{Timeout: dialTimeout}
 	c, err := dialer.DialContext(ctx, "tcp", peer.String())
 	if err != nil {
@@ -42,9 +71,10 @@ func (t *Torrent) downloadFromPeer(ctx context.Context, peer Peer, pm *pieceMana
 	if err := handshake(c, t.InfoHash, t.PeerID); err != nil {
 		return fmt.Errorf("%s: %w", peer, err)
 	}
-	// We have no pieces, but we still send an empty bitfield. Peers treat a
-	// client that never sends one as a spider and refuse to unchoke us.
-	if err := writeMessage(c, msgBitfield, make([]byte, (len(t.PieceHashes)+7)/8)); err != nil {
+	// We advertise the pieces already verified on disk instead of sending
+	// an empty bitfield: many peers treat a client that never sends a
+	// bitfield as a spider and never unchoke it, and we genuinely have data.
+	if err := writeMessage(c, msgBitfield, pm.localBitfield()); err != nil {
 		return fmt.Errorf("%s: send bitfield: %w", peer, err)
 	}
 	if err := writeMessage(c, msgInterested, nil); err != nil {
@@ -69,10 +99,15 @@ func (t *Torrent) downloadFromPeer(ctx context.Context, peer Peer, pm *pieceMana
 					continue
 				}
 				if err != nil {
+					// A dropped connection, timeout or hash mismatch: the
+					// piece goes back to the queue so another peer (or this
+					// worker after redialing) can take it over.
 					pm.release(p)
 					return fmt.Errorf("%s: piece %d: %w", peer, p.index, err)
 				}
-				pm.finish(p)
+				if pm.finish(p) && t.OnPieceDone != nil {
+					t.OnPieceDone(p.index)
+				}
 				continue
 			}
 			if pm.isDone() {

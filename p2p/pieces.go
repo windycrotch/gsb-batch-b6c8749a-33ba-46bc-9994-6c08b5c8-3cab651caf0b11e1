@@ -56,6 +56,39 @@ func newPieceManager(pieceLength, totalLength int64, hashes [][20]byte) (*pieceM
 	}, nil
 }
 
+// markDone marks pieces that were already verified on disk before the
+// download started, so they are skipped and counted in the progress. The
+// indexes are expected to come from a resume record that has just been
+// re-checked against the piece hashes on disk.
+func (pm *pieceManager) markDone(indexes []int) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	for _, i := range indexes {
+		if i < 0 || i >= len(pm.pieces) || pm.status[i] == pieceDone {
+			continue
+		}
+		pm.status[i] = pieceDone
+		pm.done++
+		pm.doneBytes += pm.pieces[i].length
+	}
+}
+
+// localBitfield returns the pieces we already hold, ready to be sent to
+// peers in a bitfield message instead of pretending to have nothing.
+func (pm *pieceManager) localBitfield() bitfield {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	b := newBitfield(len(pm.pieces))
+	for i := range pm.pieces {
+		if pm.status[i] == pieceDone {
+			b.setPiece(i)
+		}
+	}
+	return b
+}
+
 // next claims the first piece this peer has that nobody is downloading yet.
 func (pm *pieceManager) next(has bitfield) (piece, bool) {
 	pm.mu.Lock()
@@ -80,15 +113,20 @@ func (pm *pieceManager) release(p piece) {
 	}
 }
 
-func (pm *pieceManager) finish(p piece) {
+// finish records a piece as downloaded. It returns true only for the worker
+// that is the first to mark it, so two peers can never both count the same
+// piece or trigger the resume callback twice.
+func (pm *pieceManager) finish(p piece) bool {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	if pm.status[p.index] != pieceDone {
-		pm.status[p.index] = pieceDone
-		pm.done++
-		pm.doneBytes += p.length
+	if pm.status[p.index] == pieceDone {
+		return false
 	}
+	pm.status[p.index] = pieceDone
+	pm.done++
+	pm.doneBytes += p.length
+	return true
 }
 
 // progress returns a snapshot of the download for the status line.

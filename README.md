@@ -5,10 +5,12 @@
 
 A BitTorrent client written from scratch in Go. Give it a `.torrent` file and
 it finds peers, downloads every piece from them in parallel, checks each piece
-against its SHA-1 hash and writes the files to disk.
+against its SHA-1 hash and writes the files to disk. A crash, a Ctrl+C or a
+flaky network no longer wastes the work already done: verified pieces are
+persisted and the next run verifies them and resumes from where it stopped.
 
-It is about 2,200 lines of Go, tests included. Apart from a bencode parser it only uses the
-standard library, and it is covered by 29 tests that run without network
+It is about 2,600 lines of Go, tests included. Apart from a bencode parser it only uses the
+standard library, and it is covered by 49 tests that run without network
 access.
 
 ## Why I built it
@@ -101,6 +103,42 @@ sequenceDiagram
 - **Clean cancellation.** Everything runs under one `context`. Ctrl+C, or the
   last piece arriving, cancels it, which closes every open connection and
   stops every worker.
+- **Resumable downloads.** Every piece is flushed to a resume record in the
+  download folder the moment it passes its SHA-1 check. On startup the record
+  is re-verified against the bytes actually on disk, so a tampered or
+  truncated region is simply downloaded again; a missing, corrupt or
+  mismatched record safely degrades to a fresh download. Workers that lose
+  their peer redial and requeue the in-flight piece, so one dropping peer can
+  never stall a download.
+
+## Resuming a download
+
+The client keeps a small resume record next to the output. For a single-file
+download to `downloads/fox.txt` it lives in
+`downloads/fox.txt.resume/<info-hash>.resume`; for a multi-file torrent it
+sits in a `<name>.resume` folder beside the torrent directory. The file name
+contains the torrent's info hash, so two different torrents that share a
+folder never confuse each other's state.
+
+The record is a versioned JSON document holding a bitfield of the pieces that
+have passed their SHA-1 check and a terminal `complete` flag. It is written
+atomically (a temporary file followed by a rename), so a crash can never
+leave a half-written record behind.
+
+On every start the client:
+
+1. opens the output **without truncating** it, so existing bytes survive;
+2. loads the resume record, rejecting any record that is malformed, from an
+   older format, for another info hash or with the wrong piece count — such a
+   record is ignored and the download starts from scratch;
+3. re-hashes every claimed piece against the bytes on disk. Only pieces whose
+   hash still matches are counted as done; a tampered or truncated region is
+   dropped and fetched again;
+4. skips the verified pieces, reports progress starting from their byte count
+   and announces only the bytes still missing;
+5. marks the record terminal when the last piece lands. Restarting a finished
+   torrent then re-verifies the files and exits without contacting the
+   tracker or downloading anything.
 
 ## Install
 
@@ -140,8 +178,8 @@ attempts.
 | Package | Coverage |
 | --- | --- |
 | `tracker` | 81.9% |
-| `p2p` | 78.5% |
-| `torrentfile` | 77.4% |
+| `p2p` | 82.6% |
+| `torrentfile` | 81.9% |
 
 ## Code layout
 
@@ -159,7 +197,7 @@ This is a minimal client, so some things are missing on purpose:
 - UDP trackers (BEP 15) are not supported, only HTTP and HTTPS
 - No DHT and no magnet links
 - It only downloads, it never seeds
-- No resume after a restart and no protocol encryption
+- No protocol encryption
 
 ## What I would add next
 
@@ -171,7 +209,6 @@ This is a minimal client, so some things are missing on purpose:
   one slow peer cannot hold up the end of the download.
 - **Re-announcing.** Use the interval the tracker returns to fetch fresh peers
   during long downloads.
-- **Resume.** Hash the pieces already on disk at startup and skip those.
 - **DHT and magnet links (BEP 5 and BEP 9).**
 
 ## License
