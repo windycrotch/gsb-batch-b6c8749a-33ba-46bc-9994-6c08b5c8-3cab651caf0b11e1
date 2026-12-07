@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"errors"
 	"sync"
 	"time"
 )
+
+// ErrInvalidCleanupInterval is returned when a caller asks the session store to
+// run its background cleanup on a non-positive interval, which would make the
+// sweeper spin instead of waiting between scans.
+var ErrInvalidCleanupInterval = errors.New("cleanup interval must be greater than zero")
 
 // The InMemory* types below are the reference implementations of the interfaces
 // in storage.go. They exist so the examples run, so the test suite has a store
@@ -520,9 +526,28 @@ func (s *InMemoryCredentialStore) UseBackupCode(ctx context.Context, userID, cod
 }
 
 // InMemorySessionStore provides an in-memory implementation of SessionStore.
+//
+// Expired sessions are evicted two ways. Every read, update and refresh that
+// finds a lapsed entry deletes it under the store lock, so an expired entry can
+// never be observed as data. A background cleanup goroutine started with
+// StartCleanup (or NewInMemorySessionStoreWithCleanup) sweeps the whole map on a
+// fixed cadence, so an entry nobody ever reads again -- the residue an
+// unauthenticated flood of abandoned sessions would otherwise leave behind --
+// is reclaimed without waiting for a read. The sweep takes the same write lock
+// as CreateSession, GetSession, UpdateSession, RefreshSession and
+// DeleteSession, so it can never observe a half-applied update or refresh.
 type InMemorySessionStore struct {
 	mu       sync.RWMutex
 	sessions map[string]*sessionEntry
+
+	// cleanupMu guards the goroutine lifecycle below. It is a different lock
+	// from mu on purpose: stopping or restarting the sweep must not block on a
+	// business operation that is mid-call, and a sweep in flight must not hold
+	// cleanupMu while it waits for mu.
+	cleanupMu      sync.Mutex
+	cleanupStop    chan struct{}
+	cleanupDone    chan struct{}
+	cleanupRunning bool
 }
 
 type sessionEntry struct {
@@ -530,11 +555,143 @@ type sessionEntry struct {
 	expiresAt time.Time
 }
 
-// NewInMemorySessionStore creates a new in-memory session store.
+// NewInMemorySessionStore creates a new in-memory session store. No background
+// cleanup runs until StartCleanup is called; expired entries are still evicted
+// opportunistically by the operation that encounters them.
 func NewInMemorySessionStore() *InMemorySessionStore {
 	return &InMemorySessionStore{
 		sessions: make(map[string]*sessionEntry),
 	}
+}
+
+// NewInMemorySessionStoreWithCleanup creates a new in-memory session store and
+// immediately starts its background cleanup goroutine, which scans every
+// interval and deletes expired sessions.
+//
+// A zero or negative interval is rejected with ErrInvalidCleanupInterval rather
+// than starting a goroutine that never yields. The returned store is otherwise
+// identical to one built with NewInMemorySessionStore followed by
+// StartCleanup; pair it with StopCleanup to release the goroutine.
+func NewInMemorySessionStoreWithCleanup(interval time.Duration) (*InMemorySessionStore, error) {
+	if interval <= 0 {
+		return nil, ErrInvalidCleanupInterval
+	}
+
+	store := NewInMemorySessionStore()
+	if err := store.StartCleanup(interval); err != nil {
+		// Unreachable: the guard above is the only failure StartCleanup has, but
+		// returning it keeps the constructor honest if that ever changes.
+		return nil, err
+	}
+
+	return store, nil
+}
+
+// StartCleanup starts a background goroutine that scans the store every
+// interval and deletes every expired session. Each scan runs under the same
+// write lock as the session operations, so a read, update or refresh can never
+// see a half-updated entry and the sweep can never delete an entry a
+// still-valid operation is writing.
+//
+// It is idempotent and reconfigurable: calling it while a sweep is already
+// running stops the existing goroutine and starts a new one with interval, so
+// the latest interval wins. A zero or negative interval returns
+// ErrInvalidCleanupInterval and leaves any running sweep untouched.
+func (s *InMemorySessionStore) StartCleanup(interval time.Duration) error {
+	if interval <= 0 {
+		return ErrInvalidCleanupInterval
+	}
+
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+
+	// Replace rather than duplicate: a second StartCleanup must not leave two
+	// goroutines scanning the same map.
+	if s.cleanupRunning {
+		s.stopCleanupLocked()
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	s.cleanupStop = stop
+	s.cleanupDone = done
+	s.cleanupRunning = true
+
+	go s.cleanupLoop(interval, stop, done)
+
+	return nil
+}
+
+// StopCleanup stops the background cleanup goroutine and waits for an in-flight
+// scan to finish. It is safe to call when no cleanup is running and safe to call
+// repeatedly: a stopped store simply has no goroutine to stop. After it returns,
+// no background scan remains and session reads and writes are unaffected;
+// StartCleanup may be called again to restart the sweep.
+//
+// The stop handshake is coordinated through cleanupMu, never through the lock
+// the session operations take: calling StopCleanup cannot block on, or block, a
+// concurrent CreateSession, GetSession, UpdateSession, RefreshSession or
+// DeleteSession.
+func (s *InMemorySessionStore) StopCleanup() {
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+
+	s.stopCleanupLocked()
+}
+
+// stopCleanupLocked tears down the running sweep. The caller must hold
+// cleanupMu.
+func (s *InMemorySessionStore) stopCleanupLocked() {
+	if !s.cleanupRunning {
+		return
+	}
+
+	close(s.cleanupStop)
+	<-s.cleanupDone
+
+	s.cleanupRunning = false
+	s.cleanupStop = nil
+	s.cleanupDone = nil
+}
+
+// cleanupLoop is the background sweep. It owns neither lock: each tick hands
+// the work to CleanupExpired, which takes the session lock like any other
+// mutation, and exits when stop is closed.
+func (s *InMemorySessionStore) cleanupLoop(interval time.Duration, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			s.CleanupExpired(context.Background())
+		}
+	}
+}
+
+// CleanupExpired deletes every session whose expiry has passed and returns how
+// many entries were removed. It takes the same write lock as the session
+// operations, so it is safe to call directly -- including while the background
+// sweep is stopped -- and never observes a half-applied mutation. Only lapsed
+// entries are touched; a session still inside its TTL is left exactly as it was.
+func (s *InMemorySessionStore) CleanupExpired(ctx context.Context) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	removed := 0
+	for sessionID, entry := range s.sessions {
+		if now.After(entry.expiresAt) {
+			delete(s.sessions, sessionID)
+			removed++
+		}
+	}
+
+	return removed
 }
 
 // CreateSession stores a new session under sessionID.
@@ -549,8 +706,14 @@ func (s *InMemorySessionStore) CreateSession(ctx context.Context, sessionID stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if existing, exists := s.sessions[sessionID]; exists && time.Now().Before(existing.expiresAt) {
-		return ErrAlreadyExists
+	if existing, exists := s.sessions[sessionID]; exists {
+		if time.Now().Before(existing.expiresAt) {
+			return ErrAlreadyExists
+		}
+		// An expired entry is residue waiting for the sweep, not a live session.
+		// Drop it explicitly so the new entry never shares a map slot with a
+		// stale one a later read, update or refresh could still trip over.
+		delete(s.sessions, sessionID)
 	}
 
 	now := time.Now()
@@ -588,6 +751,14 @@ func (s *InMemorySessionStore) GetSession(ctx context.Context, sessionID string)
 }
 
 // UpdateSession replaces a live session's data and resets its TTL.
+//
+// The whole read-modify-write happens under one lock hold. A concurrent
+// RefreshSession is therefore serialized against this call rather than
+// interleaved with it: whichever operation goes first, the entry the other one
+// reads is the current one, so a refresh can never write an expiry that this
+// update then rolls back, and an update can never overwrite data a refresh is
+// preserving with a stale copy. The final entry always carries the updated
+// profile data and a deadline derived from the operation that committed last.
 func (s *InMemorySessionStore) UpdateSession(ctx context.Context, sessionID string, data *SessionData, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -621,6 +792,15 @@ func (s *InMemorySessionStore) UpdateSession(ctx context.Context, sessionID stri
 }
 
 // DeleteSession removes a session. Deleting an absent session is not an error.
+//
+// The delete commits under the same lock as every other session operation, so a
+// RefreshSession racing a logout is serialized with it. If the delete commits
+// first, the refresh finds no entry and returns ErrNotFound -- it cannot
+// recreate what the delete removed, because refresh only ever mutates an entry
+// it can still see. If the refresh commits first, the delete removes the
+// refreshed entry wholesale. Either ordering leaves a final state the caller
+// can reason about: once DeleteSession has returned, the session is gone and no
+// later operation can bring it back.
 func (s *InMemorySessionStore) DeleteSession(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -631,6 +811,12 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, sessionID stri
 
 // RefreshSession extends a live session's TTL, or returns ErrExpired for a
 // lapsed one, which it also evicts.
+//
+// The existence check, the expiry check and the deadline write are one locked
+// operation, so a refresh cannot interleave with an UpdateSession or a
+// DeleteSession: it either extends the entry as it exists at that instant or it
+// fails, and it never writes an entry back that a concurrent delete had already
+// removed.
 func (s *InMemorySessionStore) RefreshSession(ctx context.Context, sessionID string, ttl time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
