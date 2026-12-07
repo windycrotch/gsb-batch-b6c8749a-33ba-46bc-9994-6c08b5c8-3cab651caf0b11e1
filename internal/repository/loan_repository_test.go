@@ -147,3 +147,114 @@ func TestLoanRepository_MarkReturned_NotFound(t *testing.T) {
 		t.Errorf("expected ErrNotFound, got %v", err)
 	}
 }
+
+func TestLoanRepository_CountUnreturnedAndOverdue(t *testing.T) {
+	store := newTestDB(t)
+	ctx := context.Background()
+	author := seedAuthor(t, store, "Author")
+	book := &models.Book{Title: "Book", AuthorID: author.ID, TotalCopies: 4}
+	if err := store.Books.Create(ctx, book); err != nil {
+		t.Fatalf("create book: %v", err)
+	}
+	borrower := seedBorrower(t, store, "borrower@example.com")
+	other := seedBorrower(t, store, "other@example.com")
+
+	now := time.Now().UTC()
+	overdue := &models.Loan{BookID: book.ID, BorrowerID: borrower.ID, BorrowedAt: now.Add(-48 * time.Hour), DueAt: now.Add(-24 * time.Hour)}
+	active := &models.Loan{BookID: book.ID, BorrowerID: borrower.ID, BorrowedAt: now, DueAt: now.Add(24 * time.Hour)}
+	foreign := &models.Loan{BookID: book.ID, BorrowerID: other.ID, BorrowedAt: now, DueAt: now.Add(24 * time.Hour)}
+	for _, l := range []*models.Loan{overdue, active, foreign} {
+		if err := store.Loans.Create(ctx, l); err != nil {
+			t.Fatalf("create loan: %v", err)
+		}
+	}
+
+	n, err := store.Loans.CountUnreturned(ctx, borrower.ID)
+	if err != nil {
+		t.Fatalf("count unreturned: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("expected 2 unreturned loans for the borrower, got %d", n)
+	}
+
+	overdueN, err := store.Loans.CountOverdue(ctx, borrower.ID, now)
+	if err != nil {
+		t.Fatalf("count overdue: %v", err)
+	}
+	if overdueN != 1 {
+		t.Errorf("expected 1 overdue loan for the borrower, got %d", overdueN)
+	}
+
+	// Returning the overdue loan decrements both counts.
+	if err := store.Loans.MarkReturned(ctx, overdue.ID, now); err != nil {
+		t.Fatalf("mark returned: %v", err)
+	}
+	if n, _ := store.Loans.CountUnreturned(ctx, borrower.ID); n != 1 {
+		t.Errorf("expected 1 unreturned loan after return, got %d", n)
+	}
+	if n, _ := store.Loans.CountOverdue(ctx, borrower.ID, now); n != 0 {
+		t.Errorf("expected no overdue loans after return, got %d", n)
+	}
+}
+
+func TestLoanRepository_MarkReminded(t *testing.T) {
+	store := newTestDB(t)
+	ctx := context.Background()
+	author := seedAuthor(t, store, "Author")
+	book := &models.Book{Title: "Book", AuthorID: author.ID, TotalCopies: 3}
+	if err := store.Books.Create(ctx, book); err != nil {
+		t.Fatalf("create book: %v", err)
+	}
+	borrower := seedBorrower(t, store, "borrower@example.com")
+
+	now := time.Now().UTC()
+	overdue := &models.Loan{BookID: book.ID, BorrowerID: borrower.ID, BorrowedAt: now.Add(-48 * time.Hour), DueAt: now.Add(-24 * time.Hour)}
+	active := &models.Loan{BookID: book.ID, BorrowerID: borrower.ID, BorrowedAt: now, DueAt: now.Add(24 * time.Hour)}
+	for _, l := range []*models.Loan{overdue, active} {
+		if err := store.Loans.Create(ctx, l); err != nil {
+			t.Fatalf("create loan: %v", err)
+		}
+	}
+
+	changed, err := store.Loans.MarkReminded(ctx, overdue.ID, now, now)
+	if err != nil {
+		t.Fatalf("mark reminded: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected the overdue loan to be marked reminded")
+	}
+
+	got, err := store.Loans.GetByID(ctx, overdue.ID)
+	if err != nil {
+		t.Fatalf("get loan: %v", err)
+	}
+	if got.RemindedAt == nil {
+		t.Fatal("expected remindedAt to be persisted")
+	}
+	if got.ReturnedAt != nil {
+		t.Error("marking reminded must not set returnedAt")
+	}
+
+	// A second reminder is a no-op: it must not rewrite the timestamp.
+	later := now.Add(time.Minute)
+	changed, err = store.Loans.MarkReminded(ctx, overdue.ID, later, later)
+	if err != nil {
+		t.Fatalf("repeat mark reminded: %v", err)
+	}
+	if changed {
+		t.Error("expected the repeat reminder to leave the row unchanged")
+	}
+	got, _ = store.Loans.GetByID(ctx, overdue.ID)
+	if !got.RemindedAt.Equal(now) {
+		t.Errorf("repeat reminder rewrote remindedAt to %v, expected it unchanged at %v", *got.RemindedAt, now)
+	}
+
+	// A not-yet-overdue loan is never touched.
+	changed, err = store.Loans.MarkReminded(ctx, active.ID, now, now)
+	if err != nil {
+		t.Fatalf("mark active reminded: %v", err)
+	}
+	if changed {
+		t.Error("expected a not-yet-overdue loan not to be marked reminded")
+	}
+}

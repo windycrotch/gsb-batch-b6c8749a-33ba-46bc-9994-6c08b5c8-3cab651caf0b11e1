@@ -16,7 +16,7 @@ type LoanRepository struct{ db Querier }
 func NewLoanRepository(db Querier) *LoanRepository { return &LoanRepository{db: db} }
 
 const loanSelectJoined = `
-	SELECT l.id, l.book_id, b.title, l.borrower_id, br.name, l.borrowed_at, l.due_at, l.returned_at, l.created_at
+	SELECT l.id, l.book_id, b.title, l.borrower_id, br.name, l.borrowed_at, l.due_at, l.returned_at, l.reminded_at, l.created_at
 	FROM loans l
 	JOIN books b ON b.id = l.book_id
 	JOIN borrowers br ON br.id = l.borrower_id`
@@ -24,7 +24,7 @@ const loanSelectJoined = `
 func scanLoan(row interface{ Scan(...any) error }) (models.Loan, error) {
 	var l models.Loan
 	err := row.Scan(&l.ID, &l.BookID, &l.BookTitle, &l.BorrowerID, &l.BorrowerName,
-		&l.BorrowedAt, &l.DueAt, &l.ReturnedAt, &l.CreatedAt)
+		&l.BorrowedAt, &l.DueAt, &l.ReturnedAt, &l.RemindedAt, &l.CreatedAt)
 	return l, err
 }
 
@@ -147,3 +147,55 @@ func (r *LoanRepository) MarkReturned(ctx context.Context, loanID int64, returne
 }
 
 var ErrAlreadyReturned = errors.New("loan has already been returned")
+
+// CountUnreturned returns how many loans the borrower currently has
+// outstanding (returned_at IS NULL), regardless of whether they are
+// overdue. The borrow service calls this inside the same transaction as
+// the copy decrement so the quota decision can't race another borrow.
+func (r *LoanRepository) CountUnreturned(ctx context.Context, borrowerID int64) (int, error) {
+	var n int
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM loans WHERE borrower_id = ? AND returned_at IS NULL`,
+		borrowerID,
+	).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count outstanding loans for borrower %d: %w", borrowerID, err)
+	}
+	return n, nil
+}
+
+// CountOverdue returns how many of the borrower's unreturned loans are
+// past due. Non-zero means the borrower has an overdue item outstanding
+// and is blocked from borrowing until it is returned.
+func (r *LoanRepository) CountOverdue(ctx context.Context, borrowerID int64, now time.Time) (int, error) {
+	var n int
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM loans WHERE borrower_id = ? AND returned_at IS NULL AND due_at < ?`,
+		borrowerID, now,
+	).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count overdue loans for borrower %d: %w", borrowerID, err)
+	}
+	return n, nil
+}
+
+// MarkReminded records that a reminder was sent for an overdue,
+// unreturned loan. The WHERE clause encodes every precondition in one
+// statement: a returned loan, a not-yet-overdue loan, or a loan already
+// reminded all leave the row untouched (0 rows affected), so an idempotent
+// repeat reminder never rewrites reminded_at, and it can never touch
+// returned_at. Callers inspect the loan afterwards to decide whether the
+// no-op was benign (already reminded) or a conflict.
+func (r *LoanRepository) MarkReminded(ctx context.Context, loanID int64, now, remindedAt time.Time) (bool, error) {
+	res, err := r.db.ExecContext(ctx,
+		`UPDATE loans SET reminded_at = ?
+		 WHERE id = ? AND returned_at IS NULL AND due_at < ? AND reminded_at IS NULL`,
+		remindedAt, loanID, now,
+	)
+	if err != nil {
+		return false, fmt.Errorf("mark loan %d reminded: %w", loanID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("read rows affected: %w", err)
+	}
+	return n > 0, nil
+}

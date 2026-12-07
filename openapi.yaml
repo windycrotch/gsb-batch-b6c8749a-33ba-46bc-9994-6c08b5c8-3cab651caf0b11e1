@@ -115,6 +115,16 @@ components:
         borrowedAt: { type: string, format: date-time }
         dueAt: { type: string, format: date-time }
         returnedAt: { type: string, format: date-time, nullable: true }
+        remindedAt:
+          type: string
+          format: date-time
+          nullable: true
+          readOnly: true
+          description: "When an admin last sent an overdue reminder; null if never reminded. Does not affect status."
+        reminded:
+          type: boolean
+          readOnly: true
+          description: "True when remindedAt is set — a convenience flag for clients."
         status: { type: string, enum: [active, overdue, returned], readOnly: true }
         createdAt: { type: string, format: date-time }
 
@@ -562,7 +572,10 @@ paths:
         "401": { $ref: '#/components/responses/Unauthorized' }
         "404": { $ref: '#/components/responses/NotFound' }
         "409":
-          description: No copies of the book are currently available
+          description: |
+            Borrowing was rejected. Reasons: no copies currently available;
+            the borrower has overdue unreturned loans; or the borrower has
+            reached the maximum number of unreturned loans.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -602,6 +615,37 @@ paths:
         "404": { $ref: '#/components/responses/NotFound' }
         "409":
           description: Loan has already been returned
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  /api/v1/loans/{id}/remind:
+    parameters:
+      - $ref: '#/components/parameters/idParam'
+    post:
+      tags: [Loans]
+      summary: Send an overdue reminder for a loan
+      description: |
+        Records that an admin reminded the borrower about this loan. Only
+        loans that are overdue and not yet returned can be reminded:
+        a returned or not-yet-due loan is a `409`. Repeating the request
+        for the same loan is idempotent — it returns the same loan, keeps
+        the original reminder timestamp, and never rewrites `returnedAt`.
+        The reminder is stored separately from the timestamps that derive
+        `status`, so it does not change active/overdue/returned.
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: Reminder recorded (or already recorded)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { data: { $ref: '#/components/schemas/Loan' } }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "404": { $ref: '#/components/responses/NotFound' }
+        "409":
+          description: Loan is already returned, or is not overdue
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }

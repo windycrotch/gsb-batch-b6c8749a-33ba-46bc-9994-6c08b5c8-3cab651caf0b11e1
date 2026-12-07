@@ -41,6 +41,22 @@ func (h *Handler) Return(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, requestID(r), loan)
 }
 
+// Remind records an admin reminder against an overdue loan.
+// POST /api/v1/loans/{id}/remind
+func (h *Handler) Remind(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		response.Error(w, requestID(r), err)
+		return
+	}
+	loan, err := h.services.Loans.Remind(r.Context(), id)
+	if err != nil {
+		response.Error(w, requestID(r), err)
+		return
+	}
+	response.JSON(w, requestID(r), loan)
+}
+
 func (h *Handler) GetLoan(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r, "id")
 	if err != nil {

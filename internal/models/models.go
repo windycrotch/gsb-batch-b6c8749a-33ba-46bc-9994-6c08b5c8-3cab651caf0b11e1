@@ -65,7 +65,12 @@ type Loan struct {
 	BorrowedAt   time.Time  `json:"borrowedAt"`
 	DueAt        time.Time  `json:"dueAt"`
 	ReturnedAt   *time.Time `json:"returnedAt,omitempty"`
-	CreatedAt    time.Time  `json:"createdAt"`
+	// RemindedAt records when an admin last sent an overdue reminder. It
+	// is deliberately a separate column rather than a "status" value:
+	// reminders never change the derived active/overdue/returned status,
+	// they just annotate a loan that was already overdue.
+	RemindedAt *time.Time `json:"remindedAt,omitempty"`
+	CreatedAt  time.Time  `json:"createdAt"`
 }
 
 // Status derives the loan's current status. Doing this as a method rather
@@ -91,5 +96,9 @@ func (l Loan) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		alias
 		Status LoanStatus `json:"status"`
-	}{alias: alias(l), Status: l.Status(time.Now().UTC())})
+		// Reminded is a convenience boolean for clients that only care
+		// "has this been chased?" — derived from RemindedAt, never used to
+		// compute Status.
+		Reminded bool `json:"reminded"`
+	}{alias: alias(l), Status: l.Status(time.Now().UTC()), Reminded: l.RemindedAt != nil})
 }

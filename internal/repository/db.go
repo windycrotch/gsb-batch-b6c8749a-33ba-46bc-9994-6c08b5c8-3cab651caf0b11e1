@@ -49,10 +49,66 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 
+	// SQLite has no "ADD COLUMN IF NOT EXISTS", so an already-migrated
+	// database created before loans.reminded_at existed needs the column
+	// added explicitly. A fresh database already has it from initSchema,
+	// making this a no-op.
+	if err := ensureColumn(ctx, db, "loans", "reminded_at", "DATETIME"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ensure loans.reminded_at: %w", err)
+	}
+
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite database: %w", err)
 	}
 
 	return db, nil
+}
+
+// ensureColumn adds column to table if it isn't already present. Used for
+// additive migrations that SQLite's CREATE TABLE IF NOT EXISTS can't
+// retro-apply to databases created by an earlier schema version.
+func ensureColumn(ctx context.Context, db *sql.DB, table, column, typ string) error {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return fmt.Errorf("inspect table %s: %w", table, err)
+	}
+
+	found := false
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan table %s columns: %w", table, err)
+		}
+		if name == column {
+			found = true
+			break
+		}
+	}
+	scanErr := rows.Err()
+	// Close before altering: the pool holds a single connection
+	// (SetMaxOpenConns(1) in Open), so an Execute while these rows are
+	// still open would wait forever for a free connection.
+	if closeErr := rows.Close(); closeErr != nil {
+		return fmt.Errorf("close table %s inspection: %w", table, closeErr)
+	}
+	if scanErr != nil {
+		return fmt.Errorf("inspect table %s: %w", table, scanErr)
+	}
+	if found {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+column+" "+typ); err != nil {
+		return fmt.Errorf("add column %s.%s: %w", table, column, err)
+	}
+	return nil
 }

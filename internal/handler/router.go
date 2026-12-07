@@ -45,11 +45,12 @@ func NewRouter(h *Handler, cfg *config.Config) http.Handler {
 	mux.Handle("PUT /api/v1/borrowers/{id}", protect(h.UpdateBorrower))
 	mux.Handle("DELETE /api/v1/borrowers/{id}", protect(h.DeleteBorrower))
 
-	// Loans (borrow/return)
+	// Loans (borrow/return/remind)
 	mux.HandleFunc("GET /api/v1/loans", h.ListLoans)
 	mux.HandleFunc("GET /api/v1/loans/{id}", h.GetLoan)
 	mux.Handle("POST /api/v1/loans", protect(h.Borrow))
 	mux.Handle("POST /api/v1/loans/{id}/return", protect(h.Return))
+	mux.Handle("POST /api/v1/loans/{id}/remind", protect(h.Remind))
 
 	rateLimiter := middleware.NewRateLimiter(cfg.Security.RateLimitRequests, cfg.Security.RateLimitWindow)
 

@@ -68,6 +68,9 @@ func TestLoan_MarshalJSON_IncludesDerivedStatus(t *testing.T) {
 	if _, ok := decoded["id"]; !ok {
 		t.Error("expected the embedded Loan fields (id) to still be present alongside status")
 	}
+	if decoded["reminded"] != false {
+		t.Errorf("expected reminded=false for a never-reminded loan, got %+v", decoded["reminded"])
+	}
 
 	returnedAt := time.Now()
 	l.ReturnedAt = &returnedAt
@@ -81,5 +84,29 @@ func TestLoan_MarshalJSON_IncludesDerivedStatus(t *testing.T) {
 	}
 	if decoded["status"] != "returned" {
 		t.Errorf("expected marshaled status=returned once ReturnedAt is set, got %+v", decoded["status"])
+	}
+}
+
+func TestLoan_MarshalJSON_RemindedDoesNotAffectStatus(t *testing.T) {
+	now := time.Now()
+	overdue := Loan{DueAt: now.Add(-time.Hour), RemindedAt: &now}
+
+	data, err := json.Marshal(overdue)
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("output isn't valid JSON: %v", err)
+	}
+	// A reminder is metadata only: the derived status stays "overdue".
+	if decoded["status"] != "overdue" {
+		t.Errorf("expected status to remain overdue after reminding, got %+v", decoded["status"])
+	}
+	if decoded["reminded"] != true {
+		t.Errorf("expected reminded=true when RemindedAt is set, got %+v", decoded["reminded"])
+	}
+	if _, ok := decoded["remindedAt"]; !ok {
+		t.Error("expected remindedAt to be serialized when set")
 	}
 }

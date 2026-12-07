@@ -437,6 +437,18 @@
               "pm.test('status 200', () => pm.response.to.have.status(200));"
             ] } }
           ]
+        },
+        {
+          "name": "Remind a returned loan (expect 409)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/loans/{{loanId}}/remind"
+          },
+          "event": [
+            { "listen": "test", "script": { "exec": [
+              "pm.test('status 409 — a returned loan cannot be reminded', () => pm.response.to.have.status(409));"
+            ] } }
+          ]
         }
       ]
     },

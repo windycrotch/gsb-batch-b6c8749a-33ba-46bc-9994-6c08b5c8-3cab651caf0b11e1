@@ -72,6 +72,21 @@ func (c *Client) Return(id string) (*Loan, error) {
 	return &out.Data, nil
 }
 
+func (c *Client) Remind(id string) (*Loan, error) {
+	resp, err := c.do(http.MethodPost, "/api/v1/loans/"+id+"/remind", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.status != http.StatusOK {
+		return nil, resp.err()
+	}
+	var out dataEnvelope[Loan]
+	if err := resp.decode(&out); err != nil {
+		return nil, err
+	}
+	return &out.Data, nil
+}
+
 func printLoansTable(loans []Loan) {
 	// Formatted separately from renderTable (rather than reusing it) so
 	// the trailing STATUS column can also be colorized by value — same
@@ -80,9 +95,13 @@ func printLoansTable(loans []Loan) {
 	// formatting would break alignment.
 	var buf bytes.Buffer
 	w := tabwriter.NewWriter(&buf, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "ID\tBOOK\tBORROWER\tDUE\tSTATUS")
+	_, _ = fmt.Fprintln(w, "ID\tBOOK\tBORROWER\tDUE\tSTATUS\tREMINDED")
 	for _, l := range loans {
-		_, _ = fmt.Fprintf(w, "%d\t%d\t%d\t%s\t%s\n", l.ID, l.BookID, l.BorrowerID, l.DueAt, l.Status)
+		reminded := "no"
+		if l.Reminded {
+			reminded = "yes"
+		}
+		_, _ = fmt.Fprintf(w, "%d\t%d\t%d\t%s\t%s\t%s\n", l.ID, l.BookID, l.BorrowerID, l.DueAt, l.Status, reminded)
 	}
 	_ = w.Flush()
 
@@ -114,9 +133,9 @@ func colorizeLoanRow(line string) string {
 func newLoansCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "loans",
-		Short: "Manage loans (list, get, borrow, return)",
+		Short: "Manage loans (list, get, borrow, return, remind)",
 	}
-	cmd.AddCommand(newLoansListCmd(), newLoansGetCmd(), newLoansBorrowCmd(), newLoansReturnCmd())
+	cmd.AddCommand(newLoansListCmd(), newLoansGetCmd(), newLoansBorrowCmd(), newLoansReturnCmd(), newLoansRemindCmd())
 	return cmd
 }
 
@@ -190,6 +209,22 @@ func newLoansReturnCmd() *cobra.Command {
 				return err
 			}
 			fmt.Println(ok(fmt.Sprintf("Returned loan %s", cyan("#"+args[0]))))
+			return printJSON(loan)
+		},
+	}
+}
+
+func newLoansRemindCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "remind <id>",
+		Short: "Send an overdue reminder for a loan",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			loan, err := clientFromFlags().Remind(args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Println(ok(fmt.Sprintf("Reminder recorded for loan %s", cyan("#"+args[0]))))
 			return printJSON(loan)
 		},
 	}

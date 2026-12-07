@@ -19,7 +19,7 @@ flowchart TB
         AuthorSvc["AuthorService"]
         BookSvc["BookService"]
         BorrowerSvc["BorrowerService"]
-        LoanSvc["LoanService<br/>(Borrow / Return — transactional)"]
+        LoanSvc["LoanService<br/>(Borrow / Return / Remind —<br/>transactional, quota + overdue gate)"]
     end
 
     subgraph Data["internal/repository"]
@@ -88,11 +88,14 @@ erDiagram
         datetime borrowed_at
         datetime due_at
         datetime returned_at "nullable"
+        datetime reminded_at "nullable"
         datetime created_at
     }
 ```
 
 `LOAN` deliberately has no `status` column. Status (`active` / `overdue` / `returned`) is *derived* — `models.Loan.Status(now)` computes it from `returned_at` and `due_at` every time, and `MarshalJSON` includes it in every API response. A stored status column would be redundant data that could drift from the timestamps that are the real source of truth; deriving it makes that class of bug structurally impossible.
+
+`reminded_at` is also not a status: it records an admin's reminder for an already-overdue loan and is surfaced as `remindedAt` / `reminded` alongside the derived `status`. Because it lives in its own column rather than overriding `due_at`/`returned_at`, a reminder can never change which of active/overdue/returned a loan reports.
 
 `AUTHOR.id` and `BOOK.id`/`BORROWER.id` are referenced with `ON DELETE RESTRICT` — you cannot delete an author who still has books, or a book/borrower with loan history. The API surfaces this as a `409 Conflict`, not a `500`.
 

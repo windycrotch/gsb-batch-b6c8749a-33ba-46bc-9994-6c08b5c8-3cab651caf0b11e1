@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS loans (
     borrowed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     due_at      DATETIME NOT NULL,
     returned_at DATETIME,
+    -- Set by the admin "remind" action. Kept separate from returned_at/
+    -- due_at so it can never alter the derived active/overdue/returned status.
+    reminded_at DATETIME,
     created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

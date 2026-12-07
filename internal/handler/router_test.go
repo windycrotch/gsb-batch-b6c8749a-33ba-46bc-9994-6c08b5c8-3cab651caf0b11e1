@@ -22,6 +22,16 @@ import (
 // whole stack end to end, the way a real HTTP client would see it.
 func newTestRouter(t *testing.T) http.Handler {
 	t.Helper()
+	r, _ := newTestRouterWithStore(t)
+	return r
+}
+
+// newTestRouterWithStore is newTestRouter plus the underlying Store, so
+// tests that need to seed states the public API deliberately can't
+// produce (e.g. an already-overdue loan) can reach the repositories
+// directly while still asserting over real HTTP.
+func newTestRouterWithStore(t *testing.T) (http.Handler, *repository.Store) {
+	t.Helper()
 	db, err := repository.Open(context.Background(), ":memory:")
 	if err != nil {
 		t.Fatalf("open db: %v", err)
@@ -50,7 +60,7 @@ func newTestRouter(t *testing.T) http.Handler {
 	store := repository.NewStore(db)
 	services := service.New(store)
 	h := handler.New(services, authenticator, db, cfg.Auth.JWTSecret, cfg.Auth.TokenTTL)
-	return handler.NewRouter(h, cfg)
+	return handler.NewRouter(h, cfg), store
 }
 
 func doRequest(t *testing.T, r http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {

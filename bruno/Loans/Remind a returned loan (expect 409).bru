@@ -1,0 +1,24 @@
+meta {
+  name: Remind a returned loan (expect 409)
+  type: http
+  seq: 11
+}
+
+post {
+  url: {{baseUrl}}/api/v1/loans/{{loanId}}/remind
+  body: none
+  auth: inherit
+}
+
+docs {
+  The main loan is returned by the earlier steps, so reminding it is a
+  conflict. (Reminding an already-overdue loan requires a past-due loan,
+  which the API can't create on demand — see internal/handler/
+  loan_handler_test.go for automated coverage of the success path.)
+}
+
+tests {
+  test("status 409", function() {
+    expect(res.getStatus()).to.equal(409);
+  });
+}

@@ -103,13 +103,14 @@ Full detail in [`openapi.yaml`](./openapi.yaml). Every response is wrapped in a 
 | `POST` | `/api/v1/authors`, `/api/v1/books`, `/api/v1/borrowers` | **Bearer JWT** | Create |
 | `PUT` | `.../{id}` | **Bearer JWT** | Update |
 | `DELETE` | `.../{id}` | **Bearer JWT** | Delete (fails with `409` if referenced by other rows, e.g. an author with books) |
-| `POST` | `/api/v1/loans` | **Bearer JWT** | Borrow: `{bookId, borrowerId, loanPeriodDays?}` — `409` if no copies are available |
+| `POST` | `/api/v1/loans` | **Bearer JWT** | Borrow: `{bookId, borrowerId, loanPeriodDays?}` — `409` if no copies are available, the borrower has overdue loans, or they've hit the unreturned-loan quota |
 | `POST` | `/api/v1/loans/{id}/return` | **Bearer JWT** | Return — `409` if already returned |
+| `POST` | `/api/v1/loans/{id}/remind` | **Bearer JWT** | Remind: record an overdue reminder — `409` if the loan is returned or not yet overdue; repeating is idempotent |
 
 ### Testing the API with Postman or Bruno
 
-- **Postman collection**: `postman/Library-Management-Backend.postman_collection.json` + `postman/Library-Management-Backend.postman_environment.json` — 33 requests covering the full lifecycle (author → book → borrower → borrow → return), every documented error path (wrong credentials, missing token, 404s, the `409`s the schema's foreign keys produce), and cleanup. All 49 assertions pass end to end against a real local server.
-- **Bruno collection**: `bruno/` — the same 33 requests as plain-text `.bru` files, for [Bruno](https://www.usebruno.com/) (an open-source, offline Postman alternative).
+- **Postman collection**: `postman/Library-Management-Backend.postman_collection.json` + `postman/Library-Management-Backend.postman_environment.json` — 34 requests covering the full lifecycle (author → book → borrower → borrow → return → remind), every documented error path (wrong credentials, missing token, 404s, the `409`s the schema's foreign keys produce), and cleanup. All 50 assertions pass end to end against a real local server.
+- **Bruno collection**: `bruno/` — the same 34 requests as plain-text `.bru` files, for [Bruno](https://www.usebruno.com/) (an open-source, offline Postman alternative).
 
 See **[POSTMAN_BRUNO.md](./POSTMAN_BRUNO.md)** for how to use either one, with example requests.
 
@@ -125,6 +126,7 @@ go run ./cmd/api books create --title "Dune" --author-id 1 --copies 3
 go run ./cmd/api books list
 go run ./cmd/api loans borrow --book-id 1 --borrower-id 1 --days 14
 go run ./cmd/api loans return 1
+go run ./cmd/api loans remind 1
 
 # Interactive REPL: one session, no relaunching per command
 go run ./cmd/api repl
