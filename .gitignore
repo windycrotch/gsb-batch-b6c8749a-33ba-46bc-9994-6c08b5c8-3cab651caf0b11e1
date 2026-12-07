@@ -1,0 +1,15 @@
+.cache
+.gocache
+.gotmp
+.idea
+*.log
+__pycache__
+.old/**
+*.bak
+terraform.tfvars
+**/bin/
+.env
+persys-automation/DESIGN_SPEC.md
+persys-intelligence/DESIGN_SPEC.md
+.zip
+.tar.gz
