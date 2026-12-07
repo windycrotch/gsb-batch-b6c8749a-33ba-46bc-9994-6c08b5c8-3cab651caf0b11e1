@@ -9,13 +9,25 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 type Direction string
 
 const (
 	DirectionMaxToTelegram Direction = "max_to_telegram"
 	DirectionTelegramToMax Direction = "telegram_to_max"
+)
+
+// Delivery states of a message record.
+const (
+	// MessageStatePending is written before the first send attempt (write-ahead):
+	// the message may or may not have reached Telegram yet.
+	MessageStatePending = "pending"
+	// MessageStateConfirmed means all Telegram message IDs are persisted.
+	MessageStateConfirmed = "confirmed"
+	// MessageStateRecovery means the retries were exhausted (or delivery was
+	// interrupted) and the message waits to be recovered on the next start.
+	MessageStateRecovery = "recovery"
 )
 
 type StoredMessage struct {
@@ -27,6 +39,9 @@ type StoredMessage struct {
 	Direction          Direction
 	TelegramChatID     int64
 	TelegramMessageIDs []int64
+	Status             string
+	Payload            string
+	ReplyTo            int
 	SentAt             int64
 	EditedAt           int64
 	DeletedAt          int64
@@ -79,6 +94,9 @@ var schema = []string{
 		max_sender_id INTEGER NOT NULL,
 		direction TEXT NOT NULL,
 		telegram_chat_id INTEGER NOT NULL,
+		status TEXT NOT NULL DEFAULT 'confirmed',
+		payload TEXT NOT NULL DEFAULT '',
+		reply_to INTEGER NOT NULL DEFAULT 0,
 		sent_at INTEGER NOT NULL,
 		edited_at INTEGER NOT NULL DEFAULT 0,
 		deleted_at INTEGER NOT NULL DEFAULT 0,
@@ -124,6 +142,9 @@ func prepareSchema(db *sql.DB) error {
 	if version > SchemaVersion {
 		return fmt.Errorf("database schema version %d is newer than supported version %d, update %s", version, SchemaVersion, AppName)
 	}
+	if version == 2 {
+		return migrate2to3(db)
+	}
 
 	var tables int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tables); err != nil {
@@ -146,6 +167,28 @@ func prepareSchema(db *sql.DB) error {
 	}
 	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion)); err != nil {
 		return err
+	}
+	return tx.Commit()
+}
+
+// migrate2to3 adds the delivery-state columns to the messages table.
+func migrate2to3(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	statements := []string{
+		`ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'confirmed'`,
+		`ALTER TABLE messages ADD COLUMN payload TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE messages ADD COLUMN reply_to INTEGER NOT NULL DEFAULT 0`,
+		fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion),
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return fmt.Errorf("failed to migrate database schema to version %d: %w", SchemaVersion, err)
+		}
 	}
 	return tx.Commit()
 }
@@ -249,6 +292,11 @@ func (d *Database) ChatRoutes(accountID int64) ([]ChatRoute, error) {
 }
 
 func (d *Database) SaveMessage(message *StoredMessage) error {
+	status := message.Status
+	if status == "" {
+		status = MessageStateConfirmed
+	}
+
 	tx, err := d.db.Begin()
 	if err != nil {
 		return err
@@ -256,14 +304,15 @@ func (d *Database) SaveMessage(message *StoredMessage) error {
 	defer tx.Rollback()
 
 	err = tx.QueryRow(
-		`INSERT INTO messages (account_id, max_chat_id, max_message_id, max_sender_id, direction, telegram_chat_id, sent_at, edited_at, deleted_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO messages (account_id, max_chat_id, max_message_id, max_sender_id, direction, telegram_chat_id, status, payload, reply_to, sent_at, edited_at, deleted_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (account_id, max_message_id) DO UPDATE SET
 			max_chat_id = excluded.max_chat_id, max_sender_id = excluded.max_sender_id, direction = excluded.direction,
-			telegram_chat_id = excluded.telegram_chat_id, sent_at = excluded.sent_at, edited_at = excluded.edited_at, deleted_at = excluded.deleted_at
+			telegram_chat_id = excluded.telegram_chat_id, status = excluded.status, payload = excluded.payload, reply_to = excluded.reply_to,
+			sent_at = excluded.sent_at, edited_at = excluded.edited_at, deleted_at = excluded.deleted_at
 		RETURNING id`,
 		message.AccountID, message.MaxChatID, message.MaxMessageID, message.MaxSenderID, string(message.Direction),
-		message.TelegramChatID, message.SentAt, message.EditedAt, message.DeletedAt,
+		message.TelegramChatID, status, message.Payload, message.ReplyTo, message.SentAt, message.EditedAt, message.DeletedAt,
 	).Scan(&message.ID)
 	if err != nil {
 		return err
@@ -284,14 +333,15 @@ func (d *Database) SaveMessage(message *StoredMessage) error {
 	return tx.Commit()
 }
 
-const messageColumns = `m.id, m.account_id, m.max_chat_id, m.max_message_id, m.max_sender_id, m.direction, m.telegram_chat_id, m.sent_at, m.edited_at, m.deleted_at`
+const messageColumns = `m.id, m.account_id, m.max_chat_id, m.max_message_id, m.max_sender_id, m.direction, m.telegram_chat_id, m.status, m.payload, m.reply_to, m.sent_at, m.edited_at, m.deleted_at`
 
 func (d *Database) loadMessage(row *sql.Row) (*StoredMessage, error) {
 	message := &StoredMessage{}
 	var direction string
 	err := row.Scan(
 		&message.ID, &message.AccountID, &message.MaxChatID, &message.MaxMessageID, &message.MaxSenderID, &direction,
-		&message.TelegramChatID, &message.SentAt, &message.EditedAt, &message.DeletedAt,
+		&message.TelegramChatID, &message.Status, &message.Payload, &message.ReplyTo,
+		&message.SentAt, &message.EditedAt, &message.DeletedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -334,6 +384,102 @@ func (d *Database) MessageByTelegramID(accountID int64, telegramChatID int64, te
 func (d *Database) MarkMessageEdited(id int64, editedAt int64) error {
 	_, err := d.db.Exec(`UPDATE messages SET edited_at = ? WHERE id = ?`, editedAt, id)
 	return err
+}
+
+// ConfirmMessage marks a message as fully delivered and persists the complete
+// set of Telegram message IDs (one per sent segment) atomically.
+func (d *Database) ConfirmMessage(id int64, telegramChatID int64, telegramMessageIDs []int64) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(
+		`UPDATE messages SET status = ?, telegram_chat_id = ? WHERE id = ?`,
+		MessageStateConfirmed, telegramChatID, id,
+	); err != nil {
+		return err
+	}
+	if err := replaceMessageParts(tx, id, telegramMessageIDs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateMessageParts replaces the recorded Telegram message IDs without
+// changing the delivery state, so partially delivered messages keep the IDs
+// of the segments that are known to be sent.
+func (d *Database) UpdateMessageParts(id int64, telegramMessageIDs []int64) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := replaceMessageParts(tx, id, telegramMessageIDs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceMessageParts(tx *sql.Tx, messageID int64, telegramMessageIDs []int64) error {
+	if _, err := tx.Exec(`DELETE FROM message_parts WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
+	for position, telegramMessageID := range telegramMessageIDs {
+		if _, err := tx.Exec(
+			`INSERT INTO message_parts (message_id, position, telegram_message_id) VALUES (?, ?, ?)`,
+			messageID, position, telegramMessageID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// MarkMessageRecovery marks a message as waiting for recovery: its delivery
+// will be retried (idempotently) on the next start.
+func (d *Database) MarkMessageRecovery(id int64) error {
+	_, err := d.db.Exec(`UPDATE messages SET status = ? WHERE id = ?`, MessageStateRecovery, id)
+	return err
+}
+
+// UndeliveredMessages returns messages whose delivery was not confirmed:
+// pending (interrupted before completion) and recovery (retries exhausted).
+func (d *Database) UndeliveredMessages(accountID int64) ([]*StoredMessage, error) {
+	rows, err := d.db.Query(
+		`SELECT max_message_id FROM messages WHERE account_id = ? AND status != ? ORDER BY sent_at, id`,
+		accountID, MessageStateConfirmed,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var maxMessageIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		maxMessageIDs = append(maxMessageIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	messages := make([]*StoredMessage, 0, len(maxMessageIDs))
+	for _, maxMessageID := range maxMessageIDs {
+		message, err := d.MessageByMaxID(accountID, maxMessageID)
+		if err != nil {
+			return nil, err
+		}
+		if message != nil {
+			messages = append(messages, message)
+		}
+	}
+	return messages, nil
 }
 
 func (d *Database) MarkMessageDeleted(id int64, deletedAt int64) error {

@@ -2,6 +2,7 @@ package src
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -159,6 +160,9 @@ type TelegramPoller struct {
 	bridges    []*Bridge
 	groups     map[string]*TelegramJob
 	groupsMu   sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopOnce   sync.Once
 	log        *Logger
 }
 
@@ -170,16 +174,27 @@ func NewTelegramPoller(bot *BotConfig) *TelegramPoller {
 		log.Warnf("Failed to configure Telegram proxy, using direct connection: %v", err)
 		httpClient = &http.Client{Timeout: timeout}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &TelegramPoller{
 		bot:        bot,
 		httpClient: httpClient,
 		groups:     map[string]*TelegramJob{},
+		ctx:        ctx,
+		cancel:     cancel,
 		log:        log,
 	}
 }
 
 func (p *TelegramPoller) Add(bridge *Bridge) {
 	p.bridges = append(p.bridges, bridge)
+}
+
+// Stop asks the poller to stop receiving new updates; an in-progress long
+// poll is aborted.
+func (p *TelegramPoller) Stop() {
+	p.stopOnce.Do(func() {
+		p.cancel()
+	})
 }
 
 func (p *TelegramPoller) Run() {
@@ -193,10 +208,22 @@ func (p *TelegramPoller) Run() {
 
 	offset := 0
 	for {
+		if p.ctx.Err() != nil {
+			p.log.Infof("Telegram polling stopped")
+			return
+		}
 		updates, err := p.getUpdates(offset)
 		if err != nil {
+			if p.ctx.Err() != nil {
+				p.log.Infof("Telegram polling stopped")
+				return
+			}
 			p.log.Warnf("Failed to get updates from Telegram: %v, retrying in %v", err, telegramPollRetryDelay)
-			time.Sleep(telegramPollRetryDelay)
+			select {
+			case <-p.ctx.Done():
+				continue
+			case <-time.After(telegramPollRetryDelay):
+			}
 			continue
 		}
 		for _, update := range updates {
@@ -219,7 +246,13 @@ func (p *TelegramPoller) getUpdates(offset int) ([]TelegramUpdate, error) {
 		return nil, err
 	}
 
-	resp, err := p.httpClient.Post(fmt.Sprintf("%s/bot%s/getUpdates", p.bot.APIURL, p.bot.Token), "application/json", bytes.NewReader(jsonData))
+	req, err := http.NewRequestWithContext(p.ctx, http.MethodPost, fmt.Sprintf("%s/bot%s/getUpdates", p.bot.APIURL, p.bot.Token), bytes.NewReader(jsonData))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := p.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

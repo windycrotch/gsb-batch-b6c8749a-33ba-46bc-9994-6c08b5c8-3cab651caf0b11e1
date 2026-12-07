@@ -49,24 +49,18 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
-	go func() {
-		<-stop
-		appLog.Infof("Stopped!")
-		os.Exit(0)
-	}()
-
 	db, err := src.NewDatabase(cfg.DBPath)
 	if err != nil {
 		appLog.Errorf("Failed to initialize database: %v", err)
 		return
 	}
-	defer db.Close()
 
 	src.StartDownloadCleanup(cfg)
 
 	appLog.Infof("Starting %d account(s)", len(app.Accounts))
 
 	pollers := map[string]*src.TelegramPoller{}
+	bridges := []*src.Bridge{}
 	for _, account := range app.Accounts {
 		accountID, err := db.Account(account.Name)
 		if err != nil {
@@ -75,6 +69,7 @@ func main() {
 		}
 
 		bridge := src.NewBridge(account, db, accountID)
+		bridges = append(bridges, bridge)
 		if account.TelegramToMax.Enabled {
 			if pollers[account.Bot] == nil {
 				pollers[account.Bot] = src.NewTelegramPoller(app.Bot(account.Bot))
@@ -94,5 +89,25 @@ func main() {
 		go poller.Run()
 	}
 
-	select {}
+	<-stop
+	appLog.Infof("Stopping...")
+
+	// 1. Stop receiving new forwarding tasks.
+	for _, poller := range pollers {
+		poller.Stop()
+	}
+
+	// 2. Wait for in-flight messages to finish or to be recorded as pending.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutdownCancel()
+	for _, bridge := range bridges {
+		bridge.Shutdown(shutdownCtx)
+	}
+
+	// 3. Close the database and exit.
+	if err := db.Close(); err != nil {
+		appLog.Warnf("Failed to close database: %v", err)
+	}
+
+	appLog.Infof("Stopped!")
 }

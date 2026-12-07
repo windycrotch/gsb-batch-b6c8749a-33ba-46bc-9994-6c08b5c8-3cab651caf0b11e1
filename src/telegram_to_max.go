@@ -51,9 +51,20 @@ func typingDuration(text string) time.Duration {
 }
 
 func (b *Bridge) EnqueueTelegram(job *TelegramJob) {
+	// The send happens while holding stateMu: Shutdown closes the queue
+	// under the same lock, so a send on a closed channel is impossible.
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if !b.accepting {
+		b.log.Debugf("Bridge is shutting down, Telegram message %d skipped", job.Messages[0].MessageID)
+		return
+	}
+	b.inflight.Add(1)
+
 	select {
 	case b.telegramQueue <- job:
 	default:
+		b.inflight.Done()
 		b.log.Warnf("Queue of Telegram messages is full, message %d skipped", job.Messages[0].MessageID)
 	}
 }
@@ -61,6 +72,7 @@ func (b *Bridge) EnqueueTelegram(job *TelegramJob) {
 func (b *Bridge) runTelegramQueue() {
 	for job := range b.telegramQueue {
 		b.handleTelegramJob(job)
+		b.inflight.Done()
 	}
 }
 

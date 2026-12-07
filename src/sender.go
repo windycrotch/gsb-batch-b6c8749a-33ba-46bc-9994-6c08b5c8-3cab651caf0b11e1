@@ -14,6 +14,14 @@ import (
 	"time"
 )
 
+// IdempotencyKeyHeader carries a client-generated key that makes send
+// requests re-entrant: a Telegram Bot API server (or a local proxy in front
+// of it) that understands the header returns the recorded response of the
+// first attempt instead of creating a duplicate message when a retry of a
+// request that already succeeded server-side arrives. Servers that do not
+// understand the header (including the public Bot API) ignore it.
+const IdempotencyKeyHeader = "X-Max2tg-Idempotency-Key"
+
 type TelegramSender struct {
 	botToken       string
 	routes         []ChatRoute
@@ -24,6 +32,7 @@ type TelegramSender struct {
 	uploadClient   *http.Client
 	routesMu       sync.RWMutex
 	autoRouteMu    sync.Mutex
+	sleepFunc      func(time.Duration)
 	log            *Logger
 }
 
@@ -92,6 +101,74 @@ func (s *TelegramSender) apiURL(method string) string {
 	return fmt.Sprintf("%s/bot%s/%s", s.config.TelegramAPIURL, s.botToken, method)
 }
 
+func (s *TelegramSender) sleep(d time.Duration) {
+	if s.sleepFunc != nil {
+		s.sleepFunc(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+// postJSON sends a JSON request to the Bot API with retries and returns the
+// response body of a successful (HTTP 200) response. Rate limiting (HTTP 429)
+// and transient errors are retried with backoff. When key is not empty, every
+// attempt carries the same idempotency key, so a retry of a request that was
+// already processed server-side does not create a duplicate.
+func (s *TelegramSender) postJSON(method string, payload map[string]interface{}, key string) ([]byte, error) {
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	var lastErr error
+
+	for attempt := 0; attempt < s.maxRetries; attempt++ {
+		if attempt > 0 {
+			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
+			s.log.Warnf("Retrying %s (attempt %d/%d) after %v: %v", method, attempt+1, s.maxRetries, retryDelay, lastErr)
+			s.sleep(retryDelay)
+		}
+
+		req, err := http.NewRequest(http.MethodPost, s.apiURL(method), bytes.NewReader(jsonData))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set(IdempotencyKeyHeader, key)
+		}
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
+				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
+				s.sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
+				lastErr = rateLimitErr
+				continue
+			}
+			lastErr = fmt.Errorf("telegram API error: %s", string(body))
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("telegram API error: %s", string(body))
+			continue
+		}
+
+		return body, nil
+	}
+
+	return nil, fmt.Errorf("telegram request %s failed after %d attempts: %w", method, s.maxRetries, lastErr)
+}
+
 func (s *TelegramSender) FindRoute(maxChatID int) *ChatRoute {
 	s.routesMu.RLock()
 	defer s.routesMu.RUnlock()
@@ -152,7 +229,7 @@ func (s *TelegramSender) CreateAutoRoute(maxChatID int, title string) (*ChatRout
 		topicName = s.config.Formatter.TopicTitle(title, maxChatID)
 	}
 
-	topicID, err := s.CreateForumTopic(s.config.AutoTopicsChatID, topicName)
+	topicID, err := s.CreateForumTopic(s.config.AutoTopicsChatID, topicName, fmt.Sprintf("m2tg-topic-%d-%d", s.config.AutoTopicsChatID, maxChatID))
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +247,7 @@ func (s *TelegramSender) CreateAutoRoute(maxChatID int, title string) (*ChatRout
 	return &route, nil
 }
 
-func (s *TelegramSender) CreateForumTopic(chatID int64, name string) (int, error) {
+func (s *TelegramSender) CreateForumTopic(chatID int64, name string, key string) (int, error) {
 	name = strings.Join(strings.Fields(name), " ")
 	if runes := []rune(name); len(runes) > 128 {
 		name = string(runes[:128])
@@ -184,70 +261,26 @@ func (s *TelegramSender) CreateForumTopic(chatID int64, name string) (int, error
 		"name":    name,
 	}
 
-	jsonData, err := json.Marshal(payload)
+	body, err := s.postJSON("createForumTopic", payload, key)
 	if err != nil {
 		return 0, err
 	}
 
-	var lastErr error
-
-	for attempt := 0; attempt < s.maxRetries; attempt++ {
-		if attempt > 0 {
-			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
-			s.log.Warnf("Retrying CreateForumTopic (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
-		}
-
-		resp, err := s.httpClient.Post(s.apiURL("createForumTopic"), "application/json", bytes.NewReader(jsonData))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		defer resp.Body.Close()
-
-		body, _ := io.ReadAll(resp.Body)
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
-				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
-				lastErr = rateLimitErr
-				continue
-			}
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden {
-			return 0, fmt.Errorf("telegram API error: %s", string(body))
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		var result struct {
-			OK     bool `json:"ok"`
-			Result struct {
-				MessageThreadID int `json:"message_thread_id"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			lastErr = err
-			continue
-		}
-
-		if !result.OK || result.Result.MessageThreadID == 0 {
-			lastErr = fmt.Errorf("telegram API returned not OK")
-			continue
-		}
-
-		s.log.Infof("Created forum topic '%s' with ID %d in chat %d", name, result.Result.MessageThreadID, chatID)
-		return result.Result.MessageThreadID, nil
+	var result struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			MessageThreadID int `json:"message_thread_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return 0, err
+	}
+	if !result.OK || result.Result.MessageThreadID == 0 {
+		return 0, fmt.Errorf("telegram API returned not OK")
 	}
 
-	return 0, fmt.Errorf("failed to create forum topic after %d attempts: %w", s.maxRetries, lastErr)
+	s.log.Infof("Created forum topic '%s' with ID %d in chat %d", name, result.Result.MessageThreadID, chatID)
+	return result.Result.MessageThreadID, nil
 }
 
 func (s *TelegramSender) CheckAutoTopicsChat() {
@@ -291,96 +324,113 @@ func (s *TelegramSender) CheckAutoTopicsChat() {
 	s.log.Infof("Auto topics enabled in chat %d (%s)", chatID, result.Result.Title)
 }
 
-func (s *TelegramSender) SendMessage(text string, maxChatID int, replyToMessageID *int) (int, error) {
-	route := s.FindRoute(maxChatID)
-	if route == nil {
-		return 0, fmt.Errorf("no route found for MAX chat ID %d", maxChatID)
+// textParts prepares the list of message texts to send for the given output.
+// Messages that fit the Telegram limit are sent as-is. Longer messages are
+// truncated when truncate_long_messages is enabled, and split into several
+// messages otherwise, so no content is silently dropped.
+func (s *TelegramSender) textParts(text string) ([]string, error) {
+	if CountVisibleCharacters(text) <= TelegramMessageLimit {
+		return []string{text}, nil
 	}
-
-	processedText, shouldSend := s.checkLength(text, false)
-	if !shouldSend {
-		return 0, fmt.Errorf("message too long and truncation disabled")
+	if s.config.TruncateLongMessages {
+		truncated, _ := TruncateMessage(text, false)
+		s.log.Warnf("Message was truncated to fit Telegram limits")
+		return []string{truncated}, nil
 	}
-	text = processedText
-
-	var lastErr error
-
-	for attempt := 0; attempt < s.maxRetries; attempt++ {
-		if attempt > 0 {
-			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
-			s.log.Warnf("Retrying SendMessage (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
-		}
-
-		startTime := time.Now()
-
-		url := s.apiURL("sendMessage")
-		payload := map[string]interface{}{
-			"chat_id":    route.TelegramChatID,
-			"text":       text,
-			"parse_mode": "HTML",
-		}
-		if route.TelegramTopicID > 0 {
-			payload["message_thread_id"] = route.TelegramTopicID
-		}
-		if replyToMessageID != nil {
-			payload["reply_parameters"] = replyParameters(*replyToMessageID)
-		}
-
-		jsonData, err := json.Marshal(payload)
-		if err != nil {
-			return 0, err
-		}
-
-		resp, err := s.httpClient.Post(url, "application/json", bytes.NewReader(jsonData))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		defer resp.Body.Close()
-
-		body, _ := io.ReadAll(resp.Body)
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
-				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
-				lastErr = rateLimitErr
-				continue
-			}
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		var result struct {
-			OK     bool `json:"ok"`
-			Result struct {
-				MessageID int `json:"message_id"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			lastErr = err
-			continue
-		}
-
-		if !result.OK {
-			lastErr = fmt.Errorf("telegram API returned not OK")
-			continue
-		}
-
-		s.log.Debugf("Message sent in %v", time.Since(startTime))
-		return result.Result.MessageID, nil
-	}
-
-	return 0, fmt.Errorf("failed to send message after %d retries: %w", s.maxRetries, lastErr)
+	parts := SplitHTMLMessage(text, TelegramMessageLimit)
+	s.log.Warnf("Message is too long, splitting it into %d messages", len(parts))
+	return parts, nil
 }
 
-func (s *TelegramSender) SendMediaGroup(files []*MediaFile, caption string, maxChatID int, replyToMessageID *int) ([]int, error) {
+// sendTextPart sends a single text message that already fits the Telegram
+// limit and returns its message ID.
+func (s *TelegramSender) sendTextPart(route *ChatRoute, text string, replyToMessageID *int, key string) (int, error) {
+	payload := map[string]interface{}{
+		"chat_id":    route.TelegramChatID,
+		"text":       text,
+		"parse_mode": "HTML",
+	}
+	if route.TelegramTopicID > 0 {
+		payload["message_thread_id"] = route.TelegramTopicID
+	}
+	if replyToMessageID != nil {
+		payload["reply_parameters"] = replyParameters(*replyToMessageID)
+	}
+
+	startTime := time.Now()
+	body, err := s.postJSON("sendMessage", payload, key)
+	if err != nil {
+		return 0, err
+	}
+
+	var result struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			MessageID int `json:"message_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return 0, err
+	}
+	if !result.OK {
+		return 0, fmt.Errorf("telegram API returned not OK")
+	}
+
+	s.log.Debugf("Message sent in %v", time.Since(startTime))
+	return result.Result.MessageID, nil
+}
+
+// SendText sends a text message to the routed Telegram chat, splitting it
+// into several messages when it exceeds the Telegram limit (and truncation is
+// disabled). It returns the IDs of all sent messages in order. When an error
+// occurs after some parts were already sent, the IDs of the sent parts are
+// returned together with the error. Every part is sent with an idempotency
+// key derived from key, so retries and recovery re-sends do not duplicate
+// messages that already reached Telegram.
+func (s *TelegramSender) SendText(text string, maxChatID int, replyToMessageID *int, key string) ([]int, error) {
+	route := s.FindRoute(maxChatID)
+	if route == nil {
+		return nil, fmt.Errorf("no route found for MAX chat ID %d", maxChatID)
+	}
+
+	parts, err := s.textParts(text)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]int, 0, len(parts))
+	for i, part := range parts {
+		partKey := key
+		if key != "" && len(parts) > 1 {
+			partKey = fmt.Sprintf("%s/t%d", key, i)
+		}
+		var reply *int
+		if i == 0 {
+			reply = replyToMessageID
+		}
+		id, err := s.sendTextPart(route, part, reply, partKey)
+		if id != 0 {
+			ids = append(ids, id)
+		}
+		if err != nil {
+			return ids, err
+		}
+	}
+	return ids, nil
+}
+
+// SendMessage sends a single text message and returns its ID. It is a
+// convenience wrapper around SendText for messages that are known to be short
+// (debug and error notifications).
+func (s *TelegramSender) SendMessage(text string, maxChatID int, replyToMessageID *int) (int, error) {
+	ids, err := s.SendText(text, maxChatID, replyToMessageID, "")
+	if len(ids) > 0 {
+		return ids[0], err
+	}
+	return 0, err
+}
+
+func (s *TelegramSender) SendMediaGroup(files []*MediaFile, caption string, maxChatID int, replyToMessageID *int, key string) ([]int, error) {
 	route := s.FindRoute(maxChatID)
 	if route == nil {
 		return nil, fmt.Errorf("no route found for MAX chat ID %d", maxChatID)
@@ -400,13 +450,13 @@ func (s *TelegramSender) SendMediaGroup(files []*MediaFile, caption string, maxC
 		if attempt > 0 {
 			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
 			s.log.Warnf("Retrying SendMediaGroup (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
+			s.sleep(retryDelay)
 		}
 
 		startTime := time.Now()
 
 		url := s.apiURL("sendMediaGroup")
-		resp, err := s.postMultipart(url, func(writer *multipart.Writer) error {
+		resp, err := s.postMultipart(url, key, func(writer *multipart.Writer) error {
 			writer.WriteField("chat_id", fmt.Sprintf("%d", route.TelegramChatID))
 			if route.TelegramTopicID > 0 {
 				writer.WriteField("message_thread_id", fmt.Sprintf("%d", route.TelegramTopicID))
@@ -453,7 +503,7 @@ func (s *TelegramSender) SendMediaGroup(files []*MediaFile, caption string, maxC
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
 				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
+				s.sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
 				lastErr = rateLimitErr
 				continue
 			}
@@ -494,7 +544,7 @@ func (s *TelegramSender) SendMediaGroup(files []*MediaFile, caption string, maxC
 	return nil, fmt.Errorf("failed to send media group after %d attempts: %w", s.maxRetries, lastErr)
 }
 
-func (s *TelegramSender) SendAudio(file *MediaFile, caption string, maxChatID int, replyToMessageID *int) (int, error) {
+func (s *TelegramSender) SendAudio(file *MediaFile, caption string, maxChatID int, replyToMessageID *int, key string) (int, error) {
 	route := s.FindRoute(maxChatID)
 	if route == nil {
 		return 0, fmt.Errorf("no route found for MAX chat ID %d", maxChatID)
@@ -514,7 +564,7 @@ func (s *TelegramSender) SendAudio(file *MediaFile, caption string, maxChatID in
 		if attempt > 0 {
 			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
 			s.log.Warnf("Retrying SendAudio (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
+			s.sleep(retryDelay)
 		}
 
 		startTime := time.Now()
@@ -523,7 +573,7 @@ func (s *TelegramSender) SendAudio(file *MediaFile, caption string, maxChatID in
 		fieldName := "audio"
 
 		url := s.apiURL(endpoint)
-		resp, err := s.postMultipart(url, func(writer *multipart.Writer) error {
+		resp, err := s.postMultipart(url, key, func(writer *multipart.Writer) error {
 			writer.WriteField("chat_id", fmt.Sprintf("%d", route.TelegramChatID))
 			if route.TelegramTopicID > 0 {
 				writer.WriteField("message_thread_id", fmt.Sprintf("%d", route.TelegramTopicID))
@@ -549,7 +599,7 @@ func (s *TelegramSender) SendAudio(file *MediaFile, caption string, maxChatID in
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
 				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
+				s.sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
 				lastErr = rateLimitErr
 				continue
 			}
@@ -585,7 +635,7 @@ func (s *TelegramSender) SendAudio(file *MediaFile, caption string, maxChatID in
 	return 0, fmt.Errorf("failed to send audio after %d retries: %w", s.maxRetries, lastErr)
 }
 
-func (s *TelegramSender) SendVoice(file *MediaFile, maxChatID int, replyToMessageID *int, duration int) (int, error) {
+func (s *TelegramSender) SendVoice(file *MediaFile, maxChatID int, replyToMessageID *int, duration int, key string) (int, error) {
 	route := s.FindRoute(maxChatID)
 	if route == nil {
 		return 0, fmt.Errorf("no route found for MAX chat ID %d", maxChatID)
@@ -597,13 +647,13 @@ func (s *TelegramSender) SendVoice(file *MediaFile, maxChatID int, replyToMessag
 		if attempt > 0 {
 			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
 			s.log.Warnf("Retrying SendVoice (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
+			s.sleep(retryDelay)
 		}
 
 		startTime := time.Now()
 
 		url := s.apiURL("sendVoice")
-		resp, err := s.postMultipart(url, func(writer *multipart.Writer) error {
+		resp, err := s.postMultipart(url, key, func(writer *multipart.Writer) error {
 			writer.WriteField("chat_id", fmt.Sprintf("%d", route.TelegramChatID))
 			if route.TelegramTopicID > 0 {
 				writer.WriteField("message_thread_id", fmt.Sprintf("%d", route.TelegramTopicID))
@@ -628,7 +678,7 @@ func (s *TelegramSender) SendVoice(file *MediaFile, maxChatID int, replyToMessag
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
 				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
+				s.sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
 				lastErr = rateLimitErr
 				continue
 			}
@@ -664,7 +714,7 @@ func (s *TelegramSender) SendVoice(file *MediaFile, maxChatID int, replyToMessag
 	return 0, fmt.Errorf("failed to send voice after %d retries: %w", s.maxRetries, lastErr)
 }
 
-func (s *TelegramSender) postMultipart(url string, build func(writer *multipart.Writer) error) (*http.Response, error) {
+func (s *TelegramSender) postMultipart(url, key string, build func(writer *multipart.Writer) error) (*http.Response, error) {
 	reader, pipeWriter := io.Pipe()
 	writer := multipart.NewWriter(pipeWriter)
 	contentType := writer.FormDataContentType()
@@ -677,7 +727,17 @@ func (s *TelegramSender) postMultipart(url string, build func(writer *multipart.
 		pipeWriter.CloseWithError(err)
 	}()
 
-	resp, err := s.uploadClient.Post(url, contentType, reader)
+	req, err := http.NewRequest(http.MethodPost, url, reader)
+	if err != nil {
+		reader.Close()
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	if key != "" {
+		req.Header.Set(IdempotencyKeyHeader, key)
+	}
+
+	resp, err := s.uploadClient.Do(req)
 	reader.Close()
 	return resp, err
 }
@@ -730,73 +790,27 @@ func (s *TelegramSender) EditMessageText(chatID int64, messageID int, text strin
 	if !shouldSend {
 		return fmt.Errorf("message too long and truncation disabled")
 	}
-	text = processedText
 
-	var lastErr error
-
-	for attempt := 0; attempt < s.maxRetries; attempt++ {
-		if attempt > 0 {
-			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
-			s.log.Warnf("Retrying EditMessageText (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
-		}
-
-		url := s.apiURL("editMessageText")
-
-		payload := map[string]interface{}{
-			"chat_id":    chatID,
-			"message_id": messageID,
-			"text":       text,
-			"parse_mode": "HTML",
-		}
-
-		jsonData, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-
-		resp, err := s.httpClient.Post(url, "application/json", bytes.NewReader(jsonData))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		defer resp.Body.Close()
-
-		body, _ := io.ReadAll(resp.Body)
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
-				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
-				lastErr = rateLimitErr
-				continue
-			}
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		var result struct {
-			OK bool `json:"ok"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			lastErr = err
-			continue
-		}
-
-		if !result.OK {
-			lastErr = fmt.Errorf("telegram API returned not OK")
-			continue
-		}
-
-		return nil
+	body, err := s.postJSON("editMessageText", map[string]interface{}{
+		"chat_id":    chatID,
+		"message_id": messageID,
+		"text":       processedText,
+		"parse_mode": "HTML",
+	}, "")
+	if err != nil {
+		return err
 	}
 
-	return fmt.Errorf("failed to edit message after %d attempts: %w", s.maxRetries, lastErr)
+	var result struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return err
+	}
+	if !result.OK {
+		return fmt.Errorf("telegram API returned not OK")
+	}
+	return nil
 }
 
 func (s *TelegramSender) EditMessageCaption(chatID int64, messageID int, caption string) error {
@@ -808,137 +822,47 @@ func (s *TelegramSender) EditMessageCaption(chatID int64, messageID int, caption
 		caption = processedCaption
 	}
 
-	var lastErr error
-
-	for attempt := 0; attempt < s.maxRetries; attempt++ {
-		if attempt > 0 {
-			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
-			s.log.Warnf("Retrying EditMessageCaption (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
-		}
-
-		url := s.apiURL("editMessageCaption")
-
-		payload := map[string]interface{}{
-			"chat_id":    chatID,
-			"message_id": messageID,
-			"caption":    caption,
-			"parse_mode": "HTML",
-		}
-
-		jsonData, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-
-		resp, err := s.httpClient.Post(url, "application/json", bytes.NewReader(jsonData))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		defer resp.Body.Close()
-
-		body, _ := io.ReadAll(resp.Body)
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
-				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
-				lastErr = rateLimitErr
-				continue
-			}
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		var result struct {
-			OK bool `json:"ok"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			lastErr = err
-			continue
-		}
-
-		if !result.OK {
-			lastErr = fmt.Errorf("telegram API returned not OK")
-			continue
-		}
-
-		return nil
+	body, err := s.postJSON("editMessageCaption", map[string]interface{}{
+		"chat_id":    chatID,
+		"message_id": messageID,
+		"caption":    caption,
+		"parse_mode": "HTML",
+	}, "")
+	if err != nil {
+		return err
 	}
 
-	return fmt.Errorf("failed to edit message caption after %d attempts: %w", s.maxRetries, lastErr)
+	var result struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return err
+	}
+	if !result.OK {
+		return fmt.Errorf("telegram API returned not OK")
+	}
+	return nil
 }
 
 func (s *TelegramSender) DeleteMessage(chatID int64, messageID int) error {
-	var lastErr error
-
-	for attempt := 0; attempt < s.maxRetries; attempt++ {
-		if attempt > 0 {
-			retryDelay := s.baseRetryDelay * time.Duration(1<<uint(attempt-1))
-			s.log.Warnf("Retrying DeleteMessage (attempt %d/%d) after %v: %v", attempt+1, s.maxRetries, retryDelay, lastErr)
-			time.Sleep(retryDelay)
-		}
-
-		url := s.apiURL("deleteMessage")
-
-		payload := map[string]interface{}{
-			"chat_id":    chatID,
-			"message_id": messageID,
-		}
-
-		jsonData, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-
-		resp, err := s.httpClient.Post(url, "application/json", bytes.NewReader(jsonData))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		defer resp.Body.Close()
-
-		body, _ := io.ReadAll(resp.Body)
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			if rateLimitErr, ok := isRateLimitError(string(body)); ok {
-				s.log.Warnf("Rate limited by Telegram, waiting %d seconds", rateLimitErr.RetryAfter)
-				time.Sleep(time.Duration(rateLimitErr.RetryAfter) * time.Second)
-				lastErr = rateLimitErr
-				continue
-			}
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("telegram API error: %s", string(body))
-			continue
-		}
-
-		var result struct {
-			OK bool `json:"ok"`
-		}
-		if err := json.Unmarshal(body, &result); err != nil {
-			lastErr = err
-			continue
-		}
-
-		if !result.OK {
-			lastErr = fmt.Errorf("telegram API returned not OK")
-			continue
-		}
-
-		return nil
+	body, err := s.postJSON("deleteMessage", map[string]interface{}{
+		"chat_id":    chatID,
+		"message_id": messageID,
+	}, "")
+	if err != nil {
+		return err
 	}
 
-	return fmt.Errorf("failed to delete message after %d attempts: %w", s.maxRetries, lastErr)
+	var result struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return err
+	}
+	if !result.OK {
+		return fmt.Errorf("telegram API returned not OK")
+	}
+	return nil
 }
 
 func (s *TelegramSender) OpenFile(fileID string) (io.ReadCloser, int64, error) {

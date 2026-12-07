@@ -1,6 +1,7 @@
 package src
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -22,6 +23,15 @@ type Bridge struct {
 
 	telegramQueue chan *TelegramJob
 
+	// Delivery lifecycle: while accepting is true, new forwarding tasks are
+	// tracked in inflight. Shutdown flips accepting to false (new tasks are
+	// recorded as pending for recovery instead of being sent) and waits for
+	// inflight to drain before the database is closed.
+	stateMu      sync.Mutex
+	accepting    bool
+	inflight     sync.WaitGroup
+	shutdownOnce sync.Once
+
 	log *Logger
 }
 
@@ -35,6 +45,7 @@ func NewBridge(cfg *Config, db *Database, accountID int64) *Bridge {
 		userNames:     NewSafeMap(),
 		channelNames:  NewSafeIntMap(),
 		chatTitles:    NewSafeIntMap(),
+		accepting:     true,
 		telegramQueue: make(chan *TelegramJob, telegramQueueSize),
 		log:           cfg.Logger("bridge"),
 	}
@@ -109,7 +120,43 @@ func (b *Bridge) Start() error {
 		b.syncChatHistory(route.MaxChatID)
 	}
 
+	b.RecoverPendingMessages()
+
 	return nil
+}
+
+// Shutdown stops accepting new forwarding tasks, stops the MAX client, and
+// waits for in-flight deliveries to finish (or for ctx to expire). Messages
+// that arrive after Shutdown has started are recorded as pending so that the
+// next start recovers them instead of losing them.
+func (b *Bridge) Shutdown(ctx context.Context) {
+	b.shutdownOnce.Do(func() {
+		b.log.Infof("Shutting down...")
+
+		b.stateMu.Lock()
+		b.accepting = false
+		if b.config.TelegramToMax.Enabled {
+			close(b.telegramQueue)
+		}
+		b.stateMu.Unlock()
+
+		if err := b.client.Stop(); err != nil {
+			b.log.Warnf("Failed to stop MAX client: %v", err)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			b.inflight.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+			b.log.Infof("All in-flight messages finished")
+		case <-ctx.Done():
+			b.log.Warnf("Shutdown timed out, some messages may remain undelivered until the next start")
+		}
+	})
 }
 
 func (b *Bridge) saveProfile() {
@@ -447,30 +494,186 @@ func (b *Bridge) replyTarget(message Message, route *ChatRoute) *int {
 	return &tgID
 }
 
-func (b *Bridge) saveMessage(message Message, route *ChatRoute, primary int, parts []int) {
-	ids := []int64{}
-	if primary != 0 {
-		ids = append(ids, int64(primary))
+// deliveryKey returns the idempotency key for the primary delivery of a MAX
+// message. It is deterministic, so a recovery re-send after a restart uses
+// the same key and does not create a duplicate in Telegram.
+func (b *Bridge) deliveryKey(maxMessageID int64) string {
+	return fmt.Sprintf("m2t-%d-%d", b.accountID, maxMessageID)
+}
+
+// savePending writes the write-ahead delivery record before anything is sent
+// to Telegram. If the process dies after the send but before the confirm, the
+// pending record lets the next start reconcile the delivery instead of
+// forwarding the message again blindly.
+func (b *Bridge) savePending(message Message, route *ChatRoute, payload string, replyTo *int) (int64, error) {
+	stored := &StoredMessage{
+		AccountID:      b.accountID,
+		MaxChatID:      int64(message.ChatID),
+		MaxMessageID:   int64(message.ID),
+		MaxSenderID:    int64(message.SenderID),
+		Direction:      DirectionMaxToTelegram,
+		TelegramChatID: route.TelegramChatID,
+		Status:         MessageStatePending,
+		Payload:        payload,
+		SentAt:         GetMessageTime(message),
 	}
-	for _, id := range parts {
-		if id != 0 && id != primary {
-			ids = append(ids, int64(id))
+	if replyTo != nil {
+		stored.ReplyTo = *replyTo
+	}
+	if err := b.db.SaveMessage(stored); err != nil {
+		return 0, err
+	}
+	return stored.ID, nil
+}
+
+// finishDelivery records the outcome of a delivery: on success the full set
+// of Telegram message IDs is confirmed atomically; on failure the IDs of the
+// segments that were sent are kept and the message is marked for recovery
+// instead of being silently dropped.
+func (b *Bridge) finishDelivery(pendingID int64, maxMessageID int, route *ChatRoute, ids []int, sendErr error) {
+	id64s := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id != 0 {
+			id64s = append(id64s, int64(id))
 		}
 	}
 
+	if sendErr != nil {
+		if err := b.db.UpdateMessageParts(pendingID, id64s); err != nil {
+			b.log.Errorf("Failed to save partial delivery of message %d: %v", maxMessageID, err)
+		}
+		if err := b.db.MarkMessageRecovery(pendingID); err != nil {
+			b.log.Errorf("Failed to mark message %d for recovery: %v", maxMessageID, err)
+		}
+		b.log.Errorf("Message %d was not fully delivered to Telegram, it is marked for recovery: %v", maxMessageID, sendErr)
+		return
+	}
+
+	if err := b.db.ConfirmMessage(pendingID, route.TelegramChatID, id64s); err != nil {
+		// The message reached Telegram but the confirm failed: the record
+		// stays pending and the next start reconciles it idempotently.
+		b.log.Errorf("Failed to confirm delivery of message %d in the database: %v (will be reconciled on restart)", maxMessageID, err)
+		return
+	}
+	b.log.Infof("Message %d delivered to Telegram (%d message(s))", maxMessageID, len(id64s))
+}
+
+// RecoverPendingMessages resumes deliveries that were not confirmed: messages
+// whose retries were exhausted and messages interrupted by a shutdown or
+// crash. Re-sends use the same deterministic idempotency keys, so messages
+// that already reached Telegram are not delivered twice.
+func (b *Bridge) RecoverPendingMessages() {
+	records, err := b.db.UndeliveredMessages(b.accountID)
+	if err != nil {
+		b.log.Errorf("Failed to load undelivered messages: %v", err)
+		return
+	}
+	if len(records) == 0 {
+		return
+	}
+	b.log.Infof("Recovering %d undelivered message(s)...", len(records))
+	for _, stored := range records {
+		b.recoverMessage(stored)
+	}
+}
+
+func (b *Bridge) recoverMessage(stored *StoredMessage) {
+	if stored.Direction != DirectionMaxToTelegram {
+		return
+	}
+	route := b.sender.FindRoute(int(stored.MaxChatID))
+	if route == nil {
+		b.log.Warnf("Cannot recover message %d: no route for MAX chat %d", stored.MaxMessageID, stored.MaxChatID)
+		return
+	}
+
+	// Prefer the current content of the message in MAX: it also restores
+	// media attachments, which are not stored in the delivery record.
+	if msg, err := b.client.FindMessage(route.MaxChatID, stored.MaxMessageID, stored.SentAt); err == nil {
+		if msg == nil || msg.Status == MessageStatusREMOVED {
+			b.log.Infof("Message %d no longer exists in MAX, dropping its delivery record", stored.MaxMessageID)
+			b.db.DeleteMessage(stored.ID)
+			return
+		}
+		b.db.DeleteMessage(stored.ID)
+		b.processMessage(*msg)
+		return
+	}
+
+	// The MAX message cannot be re-fetched: resend the stored payload with
+	// the same idempotency key.
+	if stored.Payload != "" {
+		var replyTo *int
+		if stored.ReplyTo != 0 {
+			reply := stored.ReplyTo
+			replyTo = &reply
+		}
+		telegramChatID := stored.TelegramChatID
+		if telegramChatID == 0 {
+			telegramChatID = route.TelegramChatID
+		}
+		ids, err := b.sender.SendText(stored.Payload, int(stored.MaxChatID), replyTo, b.deliveryKey(stored.MaxMessageID))
+		if err != nil {
+			id64s := make([]int64, 0, len(ids))
+			for _, id := range ids {
+				if id != 0 {
+					id64s = append(id64s, int64(id))
+				}
+			}
+			b.db.UpdateMessageParts(stored.ID, id64s)
+			b.db.MarkMessageRecovery(stored.ID)
+			b.log.Errorf("Recovery of message %d failed, it remains marked for recovery: %v", stored.MaxMessageID, err)
+			return
+		}
+		id64s := make([]int64, 0, len(ids))
+		for _, id := range ids {
+			if id != 0 {
+				id64s = append(id64s, int64(id))
+			}
+		}
+		if err := b.db.ConfirmMessage(stored.ID, telegramChatID, id64s); err != nil {
+			b.log.Errorf("Failed to confirm recovery of message %d: %v", stored.MaxMessageID, err)
+			return
+		}
+		b.log.Infof("Message %d recovered and delivered to Telegram", stored.MaxMessageID)
+		return
+	}
+
+	b.log.Warnf("Cannot recover message %d: the message is not available in MAX and no payload was stored", stored.MaxMessageID)
+}
+
+// savePendingShutdown records a message that arrived while the bridge is
+// shutting down, so the next start recovers it instead of losing it.
+func (b *Bridge) savePendingShutdown(message Message) {
+	if message.CID != nil {
+		if _, own := b.pendingCIDs.Load(int64(*message.CID)); own {
+			return
+		}
+	}
+	route := b.sender.FindRoute(message.ChatID)
+	if route == nil && b.config.AutoTopicsChatID == 0 {
+		return
+	}
+	if existing, _ := b.db.MessageByMaxID(b.accountID, int64(message.ID)); existing != nil {
+		return
+	}
 	stored := &StoredMessage{
-		AccountID:          b.accountID,
-		MaxChatID:          int64(message.ChatID),
-		MaxMessageID:       int64(message.ID),
-		MaxSenderID:        int64(message.SenderID),
-		Direction:          DirectionMaxToTelegram,
-		TelegramChatID:     route.TelegramChatID,
-		TelegramMessageIDs: ids,
-		SentAt:             GetMessageTime(message),
+		AccountID:    b.accountID,
+		MaxChatID:    int64(message.ChatID),
+		MaxMessageID: int64(message.ID),
+		MaxSenderID:  int64(message.SenderID),
+		Direction:    DirectionMaxToTelegram,
+		Status:       MessageStatePending,
+		SentAt:       GetMessageTime(message),
+	}
+	if route != nil {
+		stored.TelegramChatID = route.TelegramChatID
 	}
 	if err := b.db.SaveMessage(stored); err != nil {
-		b.log.Errorf("Failed to save message %d to database: %v", message.ID, err)
+		b.log.Errorf("Failed to record message %d as pending during shutdown: %v", message.ID, err)
+		return
 	}
+	b.log.Infof("Message %d recorded as pending, it will be delivered on the next start", message.ID)
 }
 
 func (b *Bridge) processMessage(message Message) {
@@ -479,6 +682,16 @@ func (b *Bridge) processMessage(message Message) {
 			b.log.Errorf("PANIC in ProcessMessage (msgID=%d, chatID=%d): %v", message.ID, message.ChatID, r)
 		}
 	}()
+
+	b.stateMu.Lock()
+	if !b.accepting {
+		b.savePendingShutdown(message)
+		b.stateMu.Unlock()
+		return
+	}
+	b.inflight.Add(1)
+	b.stateMu.Unlock()
+	defer b.inflight.Done()
 
 	route := b.sender.FindRoute(message.ChatID)
 	if route == nil {
@@ -517,7 +730,17 @@ func (b *Bridge) processMessage(message Message) {
 
 	existing, _ := b.db.MessageByMaxID(b.accountID, int64(message.ID))
 	if existing != nil {
-		return
+		if existing.Status == MessageStateConfirmed {
+			return
+		}
+		// A pending or recovery record from an interrupted attempt: take over
+		// the delivery. The deterministic idempotency keys keep this safe even
+		// if the previous attempt already reached Telegram.
+		b.log.Debugf("Message %d has an unfinished delivery record, taking over", message.ID)
+		if err := b.db.DeleteMessage(existing.ID); err != nil {
+			b.log.Errorf("Failed to replace unfinished delivery record of message %d: %v", message.ID, err)
+			return
+		}
 	}
 
 	b.log.Debugf("Resolving sender contact for message %d", message.ID)
@@ -582,13 +805,13 @@ func (b *Bridge) processMessage(message Message) {
 	chatTitle := b.chatTitleResolver(message)
 
 	if controlOutput := b.handleControlMessage(message, chatTitle); controlOutput != "" {
-		tgMsgID, err := b.sender.SendMessage(controlOutput, message.ChatID, nil)
+		pendingID, err := b.savePending(message, route, controlOutput, nil)
 		if err != nil {
-			b.log.Errorf("Failed to send control message to Telegram: %v", err)
+			b.log.Errorf("Failed to save pending record for control message %d: %v", message.ID, err)
 			return
 		}
-		b.saveMessage(message, route, tgMsgID, nil)
-		b.log.Infof("Control message %d saved with TG ID %d", message.ID, tgMsgID)
+		ids, sendErr := b.sender.SendText(controlOutput, message.ChatID, nil, b.deliveryKey(int64(message.ID)))
+		b.finishDelivery(pendingID, message.ID, route, ids, sendErr)
 		b.client.MarkAsRead(message)
 		return
 	}
@@ -606,22 +829,24 @@ func (b *Bridge) processMessage(message Message) {
 
 	replyToMsgID := b.replyTarget(message, route)
 
-	var tgMsgID int
-	var parts []int
-
 	hasMediaFiles := len(images) > 0 || len(videos) > 0 || len(files) > 0
 	hasAudio := len(audios) > 0
 	hasAudioFiles := len(audioFiles) > 0
 
 	b.log.Debugf("Sending message %d to Telegram (hasMedia=%v, audioCount=%d, audioFileCount=%d)", message.ID, hasMediaFiles, len(audios), len(audioFiles))
 
+	pendingID, err := b.savePending(message, route, output, replyToMsgID)
+	if err != nil {
+		b.log.Errorf("Failed to save pending record for message %d: %v", message.ID, err)
+		return
+	}
+
+	key := b.deliveryKey(int64(message.ID))
+	var ids []int
+	var sendErr error
+
 	if !hasMediaFiles && !hasAudio && !hasAudioFiles {
-		var err error
-		tgMsgID, err = b.sender.SendMessage(output, message.ChatID, replyToMsgID)
-		if err != nil {
-			b.log.Errorf("Failed to send message to Telegram: %v", err)
-			return
-		}
+		ids, sendErr = b.sender.SendText(output, message.ChatID, replyToMsgID, key)
 	} else {
 		if hasMediaFiles {
 			allFiles := append(append([]*MediaFile{}, images...), append(videos, files...)...)
@@ -629,32 +854,29 @@ func (b *Bridge) processMessage(message Message) {
 			if hasAudio || hasAudioFiles {
 				caption = ""
 			}
-			mediaGroupIDs, err := b.sender.SendMediaGroup(allFiles, caption, message.ChatID, replyToMsgID)
+			mediaGroupIDs, err := b.sender.SendMediaGroup(allFiles, caption, message.ChatID, replyToMsgID, key+"/mg")
+			ids = append(ids, mediaGroupIDs...)
 			if err != nil {
 				b.log.Errorf("Failed to send media group to Telegram: %v", err)
-				return
+				sendErr = err
 			}
-			if len(mediaGroupIDs) > 0 {
-				tgMsgID = mediaGroupIDs[0]
-			}
-			parts = append(parts, mediaGroupIDs...)
 		}
 
 		if hasAudioFiles {
-			for _, audioFile := range audioFiles {
+			for i, audioFile := range audioFiles {
 				caption := ""
 				if !hasMediaFiles && !hasAudio {
 					caption = output
 				}
-				audioMsgID, err := b.sender.SendAudio(audioFile, caption, message.ChatID, replyToMsgID)
+				audioMsgID, err := b.sender.SendAudio(audioFile, caption, message.ChatID, replyToMsgID, fmt.Sprintf("%s/au%d", key, i))
 				if err != nil {
 					b.log.Errorf("Failed to send audio file to Telegram: %v", err)
+					if sendErr == nil {
+						sendErr = err
+					}
 					continue
 				}
-				if tgMsgID == 0 {
-					tgMsgID = audioMsgID
-				}
-				parts = append(parts, audioMsgID)
+				ids = append(ids, audioMsgID)
 			}
 		}
 
@@ -664,30 +886,31 @@ func (b *Bridge) processMessage(message Message) {
 				if i < len(audioDurations) {
 					dur = audioDurations[i]
 				}
-				voiceMsgID, err := b.sender.SendVoice(audio, message.ChatID, replyToMsgID, dur)
+				voiceMsgID, err := b.sender.SendVoice(audio, message.ChatID, replyToMsgID, dur, fmt.Sprintf("%s/vo%d", key, i))
 				if err != nil {
 					b.log.Errorf("Failed to send voice to Telegram: %v", err)
+					if sendErr == nil {
+						sendErr = err
+					}
 					continue
 				}
-				parts = append(parts, voiceMsgID)
+				ids = append(ids, voiceMsgID)
 			}
 		}
 
 		if hasAudio || (hasAudioFiles && hasMediaFiles) {
-			textMsgID, err := b.sender.SendMessage(output, message.ChatID, nil)
+			textIDs, err := b.sender.SendText(output, message.ChatID, nil, key+"/cap")
+			ids = append(ids, textIDs...)
 			if err != nil {
 				b.log.Errorf("Failed to send audio caption message to Telegram: %v", err)
-			} else {
-				if tgMsgID == 0 {
-					tgMsgID = textMsgID
+				if sendErr == nil {
+					sendErr = err
 				}
-				parts = append(parts, textMsgID)
 			}
 		}
 	}
 
-	b.saveMessage(message, route, tgMsgID, parts)
-	b.log.Infof("Message %d sent to Telegram with TG ID %d", message.ID, tgMsgID)
+	b.finishDelivery(pendingID, message.ID, route, ids, sendErr)
 	b.client.MarkAsRead(message)
 }
 
@@ -707,7 +930,82 @@ func (b *Bridge) editOutput(chatID int64, tgMsgID int, output string, message Me
 	return b.sender.EditMessageText(chatID, tgMsgID, output)
 }
 
+// beginTask registers an in-flight background task. It returns false when
+// the bridge is shutting down and the task must not be started.
+func (b *Bridge) beginTask() bool {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if !b.accepting {
+		return false
+	}
+	b.inflight.Add(1)
+	return true
+}
+
+// editSegments synchronizes an edited text message with all of its Telegram
+// segments: existing segments are edited, extra segments are deleted, and
+// missing segments are sent. The stored segment list is updated accordingly.
+func (b *Bridge) editSegments(chatID int64, stored *StoredMessage, parts []string, message Message) error {
+	ids := stored.TelegramMessageIDs
+	editTime := GetMessageTime(message)
+	if message.UpdateTime != nil {
+		editTime = *message.UpdateTime
+	}
+
+	var firstErr error
+	shared := min(len(parts), len(ids))
+	for i := 0; i < shared; i++ {
+		if err := b.sender.EditMessageText(chatID, int(ids[i]), parts[i]); err != nil {
+			b.log.Errorf("Failed to edit segment %d (TG ID %d) of message %d: %v", i, ids[i], message.ID, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+
+	newIDs := append([]int64{}, ids[:shared]...)
+
+	if len(parts) > len(ids) {
+		for i := len(ids); i < len(parts); i++ {
+			segmentKey := fmt.Sprintf("%s/e%d/%d", b.deliveryKey(stored.MaxMessageID), editTime, i)
+			sent, err := b.sender.SendText(parts[i], message.ChatID, nil, segmentKey)
+			if err != nil {
+				b.log.Errorf("Failed to send new segment %d of edited message %d: %v", i, message.ID, err)
+				if firstErr == nil {
+					firstErr = err
+				}
+				break
+			}
+			for _, id := range sent {
+				if id != 0 {
+					newIDs = append(newIDs, int64(id))
+				}
+			}
+		}
+	} else if len(parts) < len(ids) {
+		for i := len(parts); i < len(ids); i++ {
+			if err := b.sender.DeleteMessage(chatID, int(ids[i])); err != nil {
+				b.log.Errorf("Failed to delete extra segment %d (TG ID %d) of edited message %d: %v", i, ids[i], message.ID, err)
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+		}
+	}
+
+	if err := b.db.UpdateMessageParts(stored.ID, newIDs); err != nil {
+		b.log.Errorf("Failed to update segments of message %d in the database: %v", message.ID, err)
+	}
+	return firstErr
+}
+
 func (b *Bridge) handleEditedMessage(message Message) {
+	if !b.beginTask() {
+		return
+	}
+	defer b.inflight.Done()
+
 	if b.sender.FindRoute(message.ChatID) == nil {
 		return
 	}
@@ -738,8 +1036,21 @@ func (b *Bridge) handleEditedMessage(message Message) {
 	senderName := b.userNames.GetOrDefault(strconv.Itoa(message.SenderID), strconv.Itoa(message.SenderID))
 	output := b.buildOutput(message, senderName, nil, nil, b.chatTitleResolver(message))
 
-	if err := b.editOutput(chatID, tgMsgID, output, message); err != nil {
-		b.log.Errorf("Failed to edit message %d in Telegram: %v", message.ID, err)
+	var editErr error
+	if !hasAttachments(message) {
+		// A long message is (or was) split into several Telegram messages:
+		// the edit must be applied to every segment.
+		parts, partsErr := b.sender.textParts(output)
+		if partsErr == nil && (len(parts) > 1 || len(stored.TelegramMessageIDs) > 1) {
+			editErr = b.editSegments(chatID, stored, parts, message)
+		} else {
+			editErr = b.editOutput(chatID, tgMsgID, output, message)
+		}
+	} else {
+		editErr = b.editOutput(chatID, tgMsgID, output, message)
+	}
+	if editErr != nil {
+		b.log.Errorf("Failed to edit message %d in Telegram: %v", message.ID, editErr)
 		return
 	}
 
@@ -763,6 +1074,11 @@ func (b *Bridge) deleteTelegramMessages(chatID int64, stored *StoredMessage) {
 }
 
 func (b *Bridge) handleDeletedMessage(message Message) {
+	if !b.beginTask() {
+		return
+	}
+	defer b.inflight.Done()
+
 	if b.sender.FindRoute(message.ChatID) == nil {
 		return
 	}
@@ -837,6 +1153,19 @@ func (b *Bridge) syncChatHistory(chatID int) {
 		stored, _ := b.db.MessageByMaxID(b.accountID, int64(msg.ID))
 		if stored == nil {
 			b.log.Infof("Found historical message %d, sending to Telegram", msg.ID)
+			b.processMessage(msg)
+			continue
+		}
+
+		if stored.Status != MessageStateConfirmed {
+			// The delivery of this message was never confirmed: finish it.
+			// Idempotency keys make the re-send safe if the first attempt
+			// already reached Telegram.
+			b.log.Infof("Message %d has an unfinished delivery, completing it", msg.ID)
+			if err := b.db.DeleteMessage(stored.ID); err != nil {
+				b.log.Errorf("Failed to replace unfinished delivery record of message %d: %v", msg.ID, err)
+				continue
+			}
 			b.processMessage(msg)
 			continue
 		}

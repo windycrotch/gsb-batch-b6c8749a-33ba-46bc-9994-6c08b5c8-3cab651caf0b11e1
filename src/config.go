@@ -896,8 +896,8 @@ sync_history_depth: %d
 # RU: будут ли удаленные сообщения из MAX сохранены в Telegram с особым маркером?
 save_deleted: %t
 
-# EN: truncate long messages instead of skipping them (caption limit: 1024 chars, message limit: 4096 chars)
-# RU: обрезать длинные сообщения вместо их пропуска (предел заголовка: 1024 символа, предел сообщения: 4096 символов)
+# EN: truncate long messages instead of splitting them into several messages (caption limit: 1024 chars, message limit: 4096 chars)
+# RU: обрезать длинные сообщения вместо разбиения их на несколько сообщений (предел заголовка: 1024 символа, предел сообщения: 4096 символов)
 truncate_long_messages: %t
 
 # EN: format of messages sent to Telegram (Go text/template syntax, HTML markup of Telegram is supported)
