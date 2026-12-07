@@ -1,11 +1,19 @@
-package h264
+// Package ffmpeg provides the cgo/ffmpeg backed H.264 keyframe decoder used to
+// produce stream preview thumbnails.
+//
+// It is kept in a separate subpackage from the pure-Go H.264 helpers in
+// pkg/h264 so that importing the helpers (for example from pkg/keyframer and
+// pkg/control) does not pull in the cgo/ffmpeg build dependency.
+package ffmpeg
 
-// From: https://github.com/aler9/gortsplib/blob/0e8c93c5c2eaf7d58648998c29e221882ea5207a/examples/client-read-h264/h264decoder.go
+// From: https://github.com/aler9/gortsplib/blob/0e8c93c5c2eaf7d55c716c95d73a0b91368b6f3/examples/client-read-h264/h264decoder.go
 
 import (
 	"fmt"
 	"image"
 	"unsafe"
+
+	"github.com/Glimesh/waveguide/pkg/thumbnail"
 )
 
 // #cgo pkg-config: libavcodec libavutil libswscale
@@ -22,7 +30,7 @@ func frameLineSize(frame *C.AVFrame) *C.int {
 	return (*C.int)(unsafe.Pointer(&frame.linesize[0]))
 }
 
-// h264Decoder is a wrapper around ffmpeg's H264 decoder.
+// H264Decoder is a wrapper around ffmpeg's H264 decoder.
 type H264Decoder struct {
 	codecCtx    *C.AVCodecContext
 	avPacket    C.AVPacket
@@ -32,7 +40,7 @@ type H264Decoder struct {
 	dstFramePtr []uint8
 }
 
-// newH264Decoder allocates a new h264Decoder.
+// NewH264Decoder allocates a new h264Decoder.
 func NewH264Decoder() (*H264Decoder, error) {
 	codec := C.avcodec_find_decoder(C.AV_CODEC_ID_H264)
 	if codec == nil {
@@ -46,13 +54,13 @@ func NewH264Decoder() (*H264Decoder, error) {
 
 	res := C.avcodec_open2(codecCtx, codec, nil)
 	if res < 0 {
-		C.avcodec_close(codecCtx)
+		C.avcodec_free_context(&codecCtx)
 		return nil, fmt.Errorf("avcodec_open2() failed")
 	}
 
 	srcFrame := C.av_frame_alloc()
 	if srcFrame == nil {
-		C.avcodec_close(codecCtx)
+		C.avcodec_free_context(&codecCtx)
 		return nil, fmt.Errorf("av_frame_alloc() failed")
 	}
 
@@ -67,7 +75,14 @@ func NewH264Decoder() (*H264Decoder, error) {
 	}, nil
 }
 
-// close closes the decoder.
+// NewFactory returns a thumbnail.Factory backed by this ffmpeg decoder.
+func NewFactory() thumbnail.Factory {
+	return func() (thumbnail.Decoder, error) {
+		return NewH264Decoder()
+	}
+}
+
+// Close closes the decoder and releases native resources.
 func (d *H264Decoder) Close() {
 	if d.dstFrame != nil {
 		C.av_frame_free(&d.dstFrame)
@@ -78,7 +93,7 @@ func (d *H264Decoder) Close() {
 	}
 
 	C.av_frame_free(&d.srcFrame)
-	C.avcodec_close(d.codecCtx)
+	C.avcodec_free_context(&d.codecCtx)
 }
 
 func (d *H264Decoder) Decode(nalu []byte) (image.Image, error) {

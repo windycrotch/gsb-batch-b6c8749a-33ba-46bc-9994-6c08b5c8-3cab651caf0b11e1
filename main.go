@@ -12,6 +12,7 @@ import (
 	inputs "github.com/Glimesh/waveguide/internal/inputs"
 	outputs "github.com/Glimesh/waveguide/internal/outputs"
 	control "github.com/Glimesh/waveguide/pkg/control"
+	ffmpegthumb "github.com/Glimesh/waveguide/pkg/h264/ffmpeg"
 
 	"github.com/sirupsen/logrus"
 )
@@ -47,7 +48,9 @@ func main() {
 		os.Interrupt, syscall.SIGTERM, syscall.SIGINT,
 	)
 
-	ctrl, err := control.New(ctx, cfg, hostname, log)
+	ctrl, err := control.NewWithOptions(ctx, cfg, hostname, log,
+		control.WithThumbnailDecoderFactory(ffmpegthumb.NewFactory()),
+	)
 	if err != nil {
 		log.Fatalf("failed to create control: %v", err)
 	}

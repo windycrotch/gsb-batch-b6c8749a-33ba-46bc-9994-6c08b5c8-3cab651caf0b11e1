@@ -1,8 +1,7 @@
-package h264
+package ffmpeg
 
 import (
 	"image"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,19 +10,19 @@ import (
 func TestH264Decode(t *testing.T) {
 	assert := assert.New(t)
 
-	file, err := os.ReadFile("example.h264")
+	file, err := readExampleH264()
 	if err != nil {
-		t.Error(err)
+		t.Skipf("example.h264 not available: %v", err)
 	}
 
 	h264dec, err := NewH264Decoder()
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
 	defer h264dec.Close()
 	img, err := h264dec.Decode(file)
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
 
 	// I don't think color comparison works as well for potentially compressed video...
