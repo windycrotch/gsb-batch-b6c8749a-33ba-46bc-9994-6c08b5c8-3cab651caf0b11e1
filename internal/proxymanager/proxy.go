@@ -108,6 +108,22 @@ type (
 		httpPort            uint16
 		paused              bool
 		metricsReady        bool
+
+		// statusClosed is guarded by mtx. It is set when the terminal
+		// ProxyStatusStopped transition is applied. setStatus drops every
+		// later update so a destroyed proxy can neither broadcast further
+		// dashboard events nor re-create Prometheus series after teardown.
+		statusClosed bool
+
+		// Manager-level full-teardown idempotency (see
+		// ProxyManager.teardownProxy). teardownOnce runs the ordered phase
+		// sequence exactly once per Proxy pointer; teardownDone is closed
+		// when that run finishes so concurrent/repeated callers converge
+		// on the same completion. teardownDone is lazily initialized under
+		// teardownMu because many tests construct Proxy literals.
+		teardownOnce sync.Once
+		teardownMu   sync.Mutex
+		teardownDone chan struct{}
 	}
 )
 
@@ -597,6 +613,16 @@ func (proxy *Proxy) close() {
 func (proxy *Proxy) setStatus(status model.ProxyStatus) {
 	proxy.mtx.Lock()
 
+	// A destroyed proxy is terminal: background goroutines unwinding after
+	// Close() (port Serve loops, provider event watchers) must not append
+	// transitions, write metrics, or broadcast events for a proxy that no
+	// longer exists in the manager. The terminal Stopped transition itself
+	// is allowed through and flips statusClosed below.
+	if proxy.statusClosed {
+		proxy.mtx.Unlock()
+		return
+	}
+
 	if proxy.status == status {
 		proxy.mtx.Unlock()
 		return
@@ -611,6 +637,9 @@ func (proxy *Proxy) setStatus(status model.ProxyStatus) {
 
 	oldStatus := proxy.status
 	proxy.status = status
+	if status == model.ProxyStatusStopped {
+		proxy.statusClosed = true
+	}
 
 	proxy.statusHistory = append(proxy.statusHistory, StatusTransition{
 		Status:    status,

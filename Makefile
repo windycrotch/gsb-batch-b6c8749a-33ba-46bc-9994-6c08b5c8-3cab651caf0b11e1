@@ -54,6 +54,11 @@ test/cover:
 test/e2e:
 	cd e2e && gotestsum -f testname -- -v -tags=e2e -timeout=0 -count=1 ./...
 
+## test/lifecycle: run proxy lifecycle hardening acceptance sample with -race
+.PHONY: test/lifecycle
+test/lifecycle:
+	bash scripts/repro-lifecycle.sh
+
 ## build: build the application
 .PHONY: build
 build:

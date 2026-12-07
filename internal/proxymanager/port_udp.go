@@ -345,6 +345,14 @@ func (p *udpPort) relayBackendToClient(entry *clientEntry, pc net.PacketConn, cl
 }
 
 func (p *udpPort) close() error {
+	// Cancel first: this (a) wakes the context-watcher that closes the
+	// packet conn, and (b) makes getOrCreateBackendConn's phase-3 install
+	// reject a client entry whose dial finished during shutdown — otherwise
+	// its relay goroutine could be started after closeAllClients and outlive
+	// close(), leaking the backend conn and writing the client metric after
+	// the manager deleted the series.
+	p.cancel()
+
 	p.mtx.Lock()
 	var errs error
 	if p.conn != nil {
@@ -359,9 +367,10 @@ func (p *udpPort) close() error {
 	}
 	p.updateClientMetric(0)
 
-	p.cancel()
-
 	if p.started.Load() {
+		// Waits for relayPackets, the conn watcher, and every per-client
+		// relay (all tracked by p.wg), so all metric decrements and conn
+		// closes complete before the manager removes the proxy's metrics.
 		p.wg.Wait()
 	}
 

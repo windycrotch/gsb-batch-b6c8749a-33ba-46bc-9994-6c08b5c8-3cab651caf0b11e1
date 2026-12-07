@@ -163,8 +163,12 @@ func TestHealthChecker_CheckTCP_Healthy(t *testing.T) {
 	if result.Status != HealthHealthy {
 		t.Fatalf("expected healthy, got %s (err: %s)", result.Status, result.Error)
 	}
-	if result.Latency <= 0 {
-		t.Error("expected positive latency")
+	// Latency is informational for TCP health checks. On Windows the
+	// monotonic clock can resolve an extremely fast loopback dial as a
+	// zero Duration (sub-tick measurement), so only a negative value
+	// indicates a broken measurement.
+	if result.Latency < 0 {
+		t.Errorf("expected non-negative latency, got %v", result.Latency)
 	}
 }
 

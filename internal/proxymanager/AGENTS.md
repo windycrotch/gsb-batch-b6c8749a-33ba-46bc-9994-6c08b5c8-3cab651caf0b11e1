@@ -6,7 +6,7 @@ Central orchestrator. Wires target, proxy, DNS, and TLS providers per container 
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `proxymanager.go` | 477 | `ProxyManager` struct. Three-lock split (RF-2). Primitives: `withCurrentProxy`, `removeAndTeardown`, `teardownProxy`, `closeProxyIfStillCurrent`. `registerProxy` does `setupWg.Add(1)` before map insert (Add/Wait race prevention). Provider registration, `StopAllProxies` two-tier shutdown. |
+| `proxymanager.go` | ~560 | `ProxyManager` struct. Three-lock split (RF-2). Primitives: `withCurrentProxy`, `removeAndTeardown`, `teardownProxy` (ordered + `teardownOnce` idempotent), `closeProxyIfStillCurrent`, `releaseFailedCreate`. `registerProxy` does `setupWg.Add(1)` before map insert (Add/Wait race prevention). `lifecycleWg` tracks direct create/restart/teardown ops for shutdown convergence. Provider registration, `StopAllProxies` four-tier shutdown. |
 | `proxy.go` | 638 | `Proxy` struct per container. Two-lock hierarchy (`opMu` then `mtx`). Two-phase `Start`, `closeOnce`-guarded `Close`, `Pause`/`Resume`. `setStatus` ring buffer capped at last 5 transitions. |
 | `events.go` | 218 | `WatchEvents` with exponential backoff (`maxWatchBackoff` 5m, `backoffMultiplier` 2). `dispatchProxyEvent` spawns `eventHandlerWg`-tracked goroutine. `HandleProxyEvent` does per-ID serialized entry via `targetLocks`. |
 | `providers.go` | 288 | `addProxyProviders`/`addTargetProviders`/`addDNSProviders`/`addTLSProviders` registration. `resolveAndSetProviders` cascade. Per-proxy ACME is intentional design, not a bug. |
@@ -78,9 +78,19 @@ Tailscale TLS provider is NOT globally registered. Created inline per proxy.
 
 `Start()` is two-phase. Phase 1 under `opMu`: `startProvider` (tsnet server + watch-status goroutine), `startHealthChecker`, event watcher goroutine, then `opMu` released. Phase 2: `startListeners` may block on interactive Tailscale login (tsnet `Up`). Releasing `opMu` between phases lets `Close()` proceed while login is pending.
 
-`Close()` is `closeOnce`-guarded. It does NOT clean DNS/TLS or stop the cert tracker. That is `teardownProxy`'s job. All production removal paths go through `teardownProxy` or `removeAndTeardown`.
+`Close()` is `closeOnce`-guarded and emits the terminal `Stopped` transition, which flips `Proxy.statusClosed` under `mtx`; `setStatus` drops every later update (late port/provider goroutine unwinds cannot broadcast events or resurrect metrics for a destroyed proxy). It does NOT clean DNS/TLS or stop the cert tracker. That is `teardownProxy`'s job. All production removal paths go through `teardownProxy` or `removeAndTeardown`.
 
-`teardownProxy` sequence (order matters): `cancelCtx` then `setupWg.Wait` then `stopCertTracker` then `cleanupDomainForProxy` then `p.Close` then `closeTLSProvider` then `cleanupProxyMetrics`. Each step gates the next: setupWg.Wait guarantees the cert-tracker channels are initialized before stopCertTracker reads them; stopCertTracker gates cleanupDomainForProxy so no concurrent `GetCertificate` races TLS teardown.
+`teardownProxy` is itself idempotent per `*Proxy` (`teardownOnce` + lazily-initialized `teardownDone`): repeated/concurrent callers (duplicate event stops, shutdown racing replacement, direct calls) run the phases once and wait for completion. Every invocation is tracked by `lifecycleWg`. The phase order is a hard contract, verified by `TestAcceptanceLifecycle_TeardownPhaseOrder` (run via `scripts/repro-lifecycle.sh` / `make test/lifecycle`):
+
+```
+phase 0  cancelCtx + setupWg.Wait + stopCertTracker   # quiesce setup/refresh goroutines
+phase 1  p.Close()                                    # stop listeners (Shutdown/drain) + provider
+phase 2  closeTLSProvider(p)                          # stop TLS cert cache (certmagic Cache.Stop)
+phase 3  cleanupDomainForProxy(p)                     # TLS domain state then DNS record deletion
+phase 4  cleanupProxyMetrics(hostname)               # delete series + SetProxyCount(map size)
+```
+
+The listener→cache→domain→metrics ordering ensures requests arriving mid-destruction are rejected/drained before any cache is stopped, and no metric write can outlive series deletion (port close paths converge their goroutines; UDP close cancels before map drain and waits `p.wg`). A create that built provider resources but fails `registerProxy` (shutdown raced it) is released via `releaseFailedCreate` → the same `teardownProxy`, not a bare `p.Close()`.
 
 `Pause()` stops port listeners and health checker, keeps the provider proxy (tsnet) alive, sets status Paused. `Resume()` rebuilds port handlers and restarts listeners. If all listeners error on resume, the proxy re-pauses to avoid a zombie state (paused false + no listeners + no health).
 
@@ -91,7 +101,7 @@ Tailscale TLS provider is NOT globally registered. Created inline per proxy.
 - `setupWg` Add/Wait race prevention: `registerProxy` calls `setupWg.Add(1)` BEFORE inserting into the map, so `teardownProxy`'s `setupWg.Wait()` cannot return before `configureProxyDomain`'s paired `Done()`.
 - `portStartLock`: ctx-check then field-assign then `wg.Add` then `started.Store`, all under `mtx`. Shared by TCP and UDP start paths.
 - Cert tracker: `certTrackerStop` is closed BEFORE TLS cleanup in `teardownProxy`, preventing concurrent `GetCertificate` calls during teardown. `setupWg.Wait()` precedes it so the channels are guaranteed initialized.
-- `eventsWg` + `eventHandlerWg` two-tier shutdown: `StopAllProxies` waits on `eventsWg` (WatchEvents goroutines) then `eventHandlerWg` (per-event handlers).
+- `eventsWg` + `eventHandlerWg` + `lifecycleWg` shutdown convergence: `StopAllProxies` sets `stopping`/cancels, then waits `eventsWg` (WatchEvents goroutines) and `eventHandlerWg` (per-event handlers covering event-driven create→Start→teardown). Direct `restartProxyLocked` calls (dashboard `RestartProxy`, replacements, tests) enter via `admitLifecycleCreate`, which checks `stopping` and does `lifecycleWg.Add` under `createAdmitMu`; `StopAllProxies` takes that mutex as a barrier and then does a SINGLE `lifecycleWg.Wait()` — this keeps the WaitGroup's counted set stable (late creates are rejected at admission without Add) and avoids the Go 1.27 "WaitGroup reused before previous Wait returned" panic under concurrent replacement stress. `teardownProxy` also tracks itself on `lifecycleWg` (nested under admitted restarts; wave teardowns are joined by the local wave WG). Finally the snapshot is removed in parallel and joined by a local WaitGroup. Creates arriving after `stopping` fail at admission / the `newProxy` and `registerProxy` stopping checks.
 - `stopping` `atomic.Bool`: belt-and-suspenders guard checked in `dispatchProxyEvent`, `newProxy`, and `registerProxy`.
 - Non-blocking broadcast: `broadcastStatusEvents` uses `select` with `default`, dropping events when a subscriber channel is full (slow consumer).
 - `urlReady` channel + `urlOnce`: `waitForProxyURL` polls or waits for the single-shot signal that the proxy URL is populated.

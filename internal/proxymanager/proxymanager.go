@@ -79,6 +79,20 @@ type (
 		proxyAuthToken    string
 		eventsWg          sync.WaitGroup
 		eventHandlerWg    sync.WaitGroup
+		// lifecycleWg tracks in-flight create operations admitted via
+		// admitLifecycleCreate (restartProxyLocked / dashboard RestartProxy)
+		// and teardown operations (teardownProxy) that are not already
+		// covered by eventHandlerWg. StopAllProxies waits on it ONCE after
+		// the create-admission barrier, so the set of counted operations is
+		// stable and the WaitGroup reuse contract is never violated by
+		// late Adds.
+		lifecycleWg sync.WaitGroup
+		// createAdmitMu serializes the stopping check with lifecycleWg.Add
+		// for create operations. StopAllProxies takes it as a barrier after
+		// flipping stopping: once released, every create that passed the
+		// gate has already Done its Add, and every later create is rejected
+		// without touching lifecycleWg.
+		createAdmitMu     sync.Mutex
 		certExpiryRefresh time.Duration
 		proxyMu           sync.RWMutex
 		providerMu        sync.RWMutex
@@ -161,6 +175,24 @@ func (pm *ProxyManager) Start() error {
 }
 
 // StopAllProxies method shuts down all proxies.
+//
+// Shutdown convergence order:
+//  1. Flip stopping and cancel the manager context — every create path and
+//     context-aware setup unblocks and new creates fail fast at admission.
+//  2. Wait for target event watchers (eventsWg) and dispatched event handlers
+//     (eventHandlerWg), which cover the event-driven create→Start→teardown
+//     chain.
+//  3. Take createAdmitMu as an admission barrier, then wait lifecycleWg.
+//     The barrier guarantees every create that passed the stopping gate has
+//     already called lifecycleWg.Add; creates arriving afterwards are
+//     rejected at admission and never Add. Thus the Wait sees a stable set
+//     of in-flight direct create/restart operations (including their
+//     synchronous teardowns) and converges them before the map snapshot.
+//  4. Snapshot the remaining proxies and tear them down in parallel, waiting
+//     for all teardown goroutines via the local WaitGroup.
+//
+// The method returns only after every create/destroy goroutine it observed
+// has converged and the map is empty.
 func (pm *ProxyManager) StopAllProxies() {
 	pm.log.Info().Msg("Shutdown all proxies")
 
@@ -168,6 +200,12 @@ func (pm *ProxyManager) StopAllProxies() {
 	pm.cancel()
 	pm.eventsWg.Wait()
 	pm.eventHandlerWg.Wait()
+
+	// Admission barrier: wait for any create admission currently in its
+	// check-and-Add critical section, then wait for all admitted operations.
+	pm.createAdmitMu.Lock()
+	pm.createAdmitMu.Unlock()
+	pm.lifecycleWg.Wait()
 
 	pm.proxyMu.RLock()
 	ids := make([]string, 0, len(pm.Proxies))
@@ -189,6 +227,25 @@ func (pm *ProxyManager) StopAllProxies() {
 	if pm.webhookSender != nil {
 		pm.webhookSender.Close()
 	}
+}
+
+// admitLifecycleCreate gates a direct create/restart operation against
+// shutdown and accounts it in lifecycleWg. It returns a release function the
+// caller must invoke when the whole create+start+cleanup chain finishes,
+// or ok=false when shutdown has already begun (the caller must fail fast
+// without building resources).
+//
+// The stopping check and the WaitGroup Add happen under createAdmitMu so
+// StopAllProxies' admission barrier can never observe an uncounted create.
+func (pm *ProxyManager) admitLifecycleCreate() (release func(), ok bool) {
+	pm.createAdmitMu.Lock()
+	defer pm.createAdmitMu.Unlock()
+
+	if pm.stopping.Load() {
+		return nil, false
+	}
+	pm.lifecycleWg.Add(1)
+	return sync.OnceFunc(func() { pm.lifecycleWg.Done() }), true
 }
 
 func (pm *ProxyManager) GetProxies() ProxyList {
@@ -262,18 +319,82 @@ func (pm *ProxyManager) MetricsHandler() http.Handler {
 	return pm.metrics.Handler()
 }
 
-// teardownProxy performs the full teardown sequence for a proxy:
-// cancel context → wait for setup goroutines → stop cert tracker →
-// cleanup DNS/TLS domains → close the proxy → close TLS provider resources →
-// cleanup metrics.
+// teardownProxy performs the full teardown sequence for a proxy.
+//
+// The phase order is a lifecycle contract enforced and verified by
+// TestAcceptanceLifecycle_TeardownPhaseOrder:
+//
+//	phase 0 — cancel the proxy context and wait for the asynchronous domain
+//	          setup goroutine and the cert-expiry tracker, so no provider
+//	          call can race the teardown.
+//	phase 1 — p.Close(): stop port listeners (HTTP Server.Shutdown drains
+//	          in-flight requests and closes the listener; TCP/UDP handlers
+//	          converge their connection goroutines) and close the proxy
+//	          provider. From this point no new connection is accepted.
+//	phase 2 — closeTLSProvider(): stop the TLS certificate cache /
+//	          background resources (e.g. certmagic Cache.Stop) only AFTER
+//	          listeners are gone, so a handshake can never reach a stopped
+//	          cache.
+//	phase 3 — cleanupDomainForProxy(): delete TLS domain state and DNS
+//	          records with a detached context.
+//	phase 4 — cleanupProxyMetrics(): delete the proxy's metric series and
+//	          reconcile the proxy-count gauge to the current map size.
+//
+// The sequence runs at most once per Proxy pointer: teardownOnce guards the
+// phases and teardownDone lets concurrent/repeated callers (duplicate event
+// stops, shutdown racing replacement, direct test calls) wait for the same
+// completion instead of re-deleting records or double-closing resources.
+// Every invocation is tracked by lifecycleWg so StopAllProxies can converge
+// in-flight destructions.
 func (pm *ProxyManager) teardownProxy(p *Proxy) {
+	pm.lifecycleWg.Add(1)
+	defer pm.lifecycleWg.Done()
+
+	p.teardownMu.Lock()
+	if p.teardownDone == nil {
+		p.teardownDone = make(chan struct{})
+	}
+	done := p.teardownDone
+	p.teardownMu.Unlock()
+
+	p.teardownOnce.Do(func() {
+		defer close(done)
+		pm.runTeardownPhases(p)
+	})
+	<-done
+}
+
+// runTeardownPhases executes the ordered teardown phases exactly once.
+func (pm *ProxyManager) runTeardownPhases(p *Proxy) {
+	// Phase 0: stop background setup/refresh work before touching resources.
 	p.cancelCtx()
 	p.setupWg.Wait()
 	pm.stopCertTracker(p)
-	pm.cleanupDomainForProxy(p)
+
+	// Phase 1: stop accepting new connections; drain or reject in-flight.
 	p.Close()
+
+	// Phase 2: stop the TLS certificate cache and its background resources.
 	pm.closeTLSProvider(p)
+
+	// Phase 3: clean up DNS records and per-domain TLS state.
+	pm.cleanupDomainForProxy(p)
+
+	// Phase 4: remove metrics and reconcile the proxy count.
 	pm.cleanupProxyMetrics(p.Config.Hostname)
+}
+
+// releaseFailedCreate releases a Proxy whose creation failed before it became
+// the current registered proxy (e.g. registerProxy found the manager
+// stopping). It runs the same ordered, idempotent teardown as a normal
+// removal so every resource built during creation — provider listener/
+// tsnet server, port handlers, any TLS/DNS providers resolved later — is
+// released rather than merely dropped from the map.
+func (pm *ProxyManager) releaseFailedCreate(p *Proxy) {
+	if p == nil {
+		return
+	}
+	pm.teardownProxy(p)
 }
 
 // removeAndTeardown is the shared primitive for all proxy removal paths.
@@ -356,7 +477,17 @@ func (pm *ProxyManager) removeProxy(hostname string) {
 // restartProxyLocked creates a new proxy and starts it synchronously.
 // Used only by RestartProxy (dashboard action) where holding the target lock
 // during Start is acceptable. Callers must already hold the target lock.
+//
+// The whole create+start+failure-cleanup chain is admitted into lifecycleWg
+// so StopAllProxies can wait for a replacement that is mid-flight; a call
+// that arrives after shutdown begins is rejected before any resource is built.
 func (pm *ProxyManager) restartProxyLocked(name string, proxyConfig *model.Config) error {
+	release, admitted := pm.admitLifecycleCreate()
+	if !admitted {
+		return errors.New("proxy manager is shutting down")
+	}
+	defer release()
+
 	p, err := pm.newProxy(name, proxyConfig)
 	if err != nil {
 		return err
@@ -373,6 +504,12 @@ func (pm *ProxyManager) restartProxyLocked(name string, proxyConfig *model.Confi
 // newProxy creates a proxy, resolves providers, sets up domain resources,
 // and inserts it into the map — but does NOT call Start. The caller must
 // call Start() after releasing the target lock.
+//
+// Callers on the event path are tracked by eventHandlerWg (HandleProxyEvent);
+// direct restart callers are tracked by restartProxyLocked's lifecycle
+// admission. On registration failure (e.g. shutdown raced the build), all
+// resources built so far are released through the ordered teardown path —
+// they must not be left alive merely because the proxy never entered the map.
 func (pm *ProxyManager) newProxy(name string, proxyConfig *model.Config) (*Proxy, error) {
 	if pm.stopping.Load() {
 		return nil, errors.New("proxy manager is shutting down")
@@ -399,7 +536,11 @@ func (pm *ProxyManager) newProxy(name string, proxyConfig *model.Config) (*Proxy
 	}
 
 	if err := pm.registerProxy(p, proxyConfig); err != nil {
-		p.Close()
+		// The proxy was built (provider resource exists) but registration
+		// was rejected — typically because shutdown started mid-create.
+		// Release every built resource through the full ordered teardown;
+		// p.Close() alone would skip DNS/TLS/metrics phase cleanup.
+		pm.releaseFailedCreate(p)
 		return nil, err
 	}
 
