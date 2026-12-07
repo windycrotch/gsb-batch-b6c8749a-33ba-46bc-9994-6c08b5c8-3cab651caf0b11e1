@@ -22,7 +22,7 @@ import "time"
 // These method should only be used by tests
 
 func StartCleanConnectionsTask(p *ConnectionPool, connectionMaxIdleTime time.Duration) {
-	go (*p).(*connectionPool).checkAndCleanIdleConnections(connectionMaxIdleTime)
+	(*p).(*connectionPool).startCleanupTask(connectionMaxIdleTime)
 }
 
 func GetConnectionsCount(p *ConnectionPool) int {

@@ -186,6 +186,12 @@ type connection struct {
 
 	lastActive  time.Time
 	description string
+
+	// establishErr holds the first error that stopped this connection from
+	// becoming ready (TLS configuration, TCP dial or handshake). The pool
+	// consumes it when reporting an exhausted multi-host attempt. Guarded by
+	// mu.
+	establishErr error
 }
 
 // connectionOptions defines configurations for creating connection.
@@ -256,6 +262,13 @@ func (c *connection) start() {
 	go func() {
 		defer c.recoverPanic()
 
+		// The connection may already have been closed while queued behind the
+		// pool's dial bookkeeping (e.g. pool.Close racing a new host attempt).
+		// Do not dial or handshake in that case.
+		if c.closed() {
+			return
+		}
+
 		if c.connect() {
 			if c.doHandshake() {
 				c.metrics.ConnectionsOpened.Inc()
@@ -280,34 +293,58 @@ func (c *connection) connect() bool {
 		tlsConfig *tls.Config
 	)
 
+	// A connection closed while the dial or TLS handshake is in flight must
+	// abort the attempt promptly rather than hold the caller (and the pool's
+	// connection window) until the connection timeout expires. Cancelling the
+	// dial context on close achieves that for both plain TCP and TLS.
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	defer cancelDial()
+	go func() {
+		select {
+		case <-dialCtx.Done():
+		case <-c.closeCh:
+			cancelDial()
+		}
+	}()
+
+	d := &net.Dialer{Timeout: c.connectionTimeout}
+
 	if c.tlsOptions == nil {
 		// Clear text connection
-		if c.connectionTimeout.Nanoseconds() > 0 {
-			cnx, err = net.DialTimeout("tcp", c.physicalAddr.Host, c.connectionTimeout)
-		} else {
-			cnx, err = net.Dial("tcp", c.physicalAddr.Host)
-		}
+		cnx, err = d.DialContext(dialCtx, "tcp", c.physicalAddr.Host)
 	} else {
 		// TLS connection
 		tlsConfig, err = c.getTLSConfig()
 		if err != nil {
 			c.log.WithError(err).Warn("Failed to configure TLS ")
+			c.setEstablishError(fmt.Errorf("TLS configuration failed: %w", err))
 			return false
 		}
 
 		// time.Duration is initialized to 0 by default, net.Dialer's default timeout is no timeout
 		// therefore if c.connectionTimeout is 0, it means no timeout
-		d := &net.Dialer{Timeout: c.connectionTimeout}
-		cnx, err = tls.DialWithDialer(d, "tcp", c.physicalAddr.Host, tlsConfig)
+		tlsDialer := &tls.Dialer{NetDialer: d, Config: tlsConfig}
+		cnx, err = tlsDialer.DialContext(dialCtx, "tcp", c.physicalAddr.Host)
 	}
 
 	if err != nil {
 		c.log.WithError(err).Warn("Failed to connect to broker.")
+		c.setEstablishError(fmt.Errorf("dial %s failed: %w", c.physicalAddr.Host, err))
 		c.Close()
 		return false
 	}
 
 	c.mu.Lock()
+	// Close may have run while the blocking dial was in flight (multi-host
+	// switching widens that window). If the connection was closed in the
+	// meantime, do not publish the freshly established socket: close it
+	// immediately so no reader/handshake goroutine or socket is left behind.
+	if c.closed() {
+		c.mu.Unlock()
+		_ = cnx.Close()
+		c.setEstablishError(errConnectionClosed)
+		return false
+	}
 	c.cnx = cnx
 	c.log = c.log.SubLogger(log.Fields{"local_addr": c.cnx.LocalAddr()})
 	c.log.Info("TCP connection established")
@@ -321,11 +358,12 @@ func (c *connection) doHandshake() bool {
 	authData, err := c.auth.GetData()
 	if err != nil {
 		c.log.WithError(err).Warn("Failed to load auth credentials")
+		c.setEstablishError(fmt.Errorf("load auth credentials failed: %w", err))
 		return false
 	}
 
 	// During the initial handshake, the internal keep alive is not
-	// active yet, so we need to timeout write and read requests
+	// active yet, so we need to timeout write and read requests.
 	c.cnx.SetDeadline(time.Now().Add(c.keepAliveInterval))
 	cmdConnect := &pb.CommandConnect{
 		ProtocolVersion: proto.Int32(PulsarProtocolVersion),
@@ -345,6 +383,7 @@ func (c *connection) doHandshake() bool {
 	cmd, _, err := c.reader.readSingleCommand()
 	if err != nil {
 		c.log.WithError(err).Warn("Failed to perform initial handshake")
+		c.setEstablishError(fmt.Errorf("handshake read failed: %w", err))
 		return false
 	}
 
@@ -354,6 +393,7 @@ func (c *connection) doHandshake() bool {
 	if cmd.Connected == nil {
 		c.log.Warnf("Failed to establish connection with broker: '%s'",
 			cmd.Error.GetMessage())
+		c.setEstablishError(fmt.Errorf("broker rejected handshake: %s", cmd.Error.GetMessage()))
 		return false
 	}
 	if cmd.Connected.MaxMessageSize != nil && *cmd.Connected.MaxMessageSize > 0 {
@@ -1108,6 +1148,28 @@ func (c *connection) ResetLastActive() {
 	defer c.mu.Unlock()
 
 	c.lastActive = time.Now()
+}
+
+// setEstablishError records the first reason the connection could not reach
+// the ready state. Only the first failure is kept so a later, secondary close
+// path cannot overwrite the root cause.
+func (c *connection) setEstablishError(err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.establishErr == nil {
+		c.establishErr = err
+	}
+}
+
+// EstablishError returns the error that stopped the connection from reaching
+// the ready state, or nil when none was recorded.
+func (c *connection) EstablishError() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.establishErr
 }
 
 func (c *connection) isIdle() bool {
