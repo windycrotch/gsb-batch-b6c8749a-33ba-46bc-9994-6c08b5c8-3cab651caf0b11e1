@@ -107,7 +107,7 @@ To use a fixed subdomain instead of a random one:
 expose tunnel --server=tunnel.mysite.com:7890 --subdomain=my-app -p 3000
 ```
 
-Subdomains must be lowercase alphanumeric with hyphens, 1–63 characters. If a subdomain is already taken, the server rejects the request.
+Subdomains must be lowercase alphanumeric with hyphens, 1–63 characters. Each registration is tracked as its own session generation, so a client that reconnects and reclaims a subdomain takes it over immediately: the previous session's control connection and pooled data connections are closed, and its late cleanup can never evict the reconnected session or leak stale sockets into it.
 
 ---
 

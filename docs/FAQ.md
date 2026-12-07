@@ -92,8 +92,8 @@ Your tunnel will be accessible at `http://my-feature.tunnel.mysite.com:8080`.
 
 If you do not specify `--subdomain`, Expose automatically assigns a memorable, human-friendly subdomain (e.g., `swift-falcon-4821.tunnel.mysite.com`) generated from a curated dictionary of adjectives and nouns, rather than unreadable random hex hashes.
 
-!!! note "RFC 1123 Validation & Collision Protection"
-    Subdomains must comply with RFC 1123 DNS standards (1–63 lowercase alphanumeric characters and hyphens). If a requested subdomain is already in use by an active tunnel, the server safely rejects the request to prevent traffic hijacking.
+!!! note "RFC 1123 Validation & Session Takeover"
+    Subdomains must comply with RFC 1123 DNS standards (1–63 lowercase alphanumeric characters and hyphens). Each registration is tracked as its own session generation: if a client reconnects and requests a subdomain still held by its previous session, the new session takes the subdomain over immediately (the old session's control and data connections are closed), so a stale session that has not timed out yet never blocks a reconnect or hijacks the route. Data sockets are bound to their session secret, so a superseded session's sockets are never dispatched to visitors.
 
 ---
 

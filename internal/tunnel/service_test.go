@@ -19,6 +19,7 @@ type MockProvider struct {
 func (m *MockProvider) Connect(ctx context.Context, localPort int) (string, error) {
 	m.connectedCalled = true
 	m.connectPort = localPort
+	m.closeCalled = false
 	return "https://abc123.example.com", nil
 }
 
@@ -195,6 +196,51 @@ func TestService_Providername(t *testing.T) {
 
 	if got := svc.ProviderName(); got != "MockProvider" {
 		t.Errorf("ProviderName() = %s, want MockProvider", got)
+	}
+}
+
+func TestService_RestartAfterClose(t *testing.T) {
+	mock := &MockProvider{}
+	svc := NewService(mock)
+	ctx := context.Background()
+
+	if err := svc.Start(ctx, 3000); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// After Close the service must be usable again, not permanently closed.
+	if err := svc.Start(ctx, 3001); err != nil {
+		t.Fatalf("Start() after Close error = %v, want nil", err)
+	}
+	if !svc.IsConnected() {
+		t.Error("expected IsConnected true after restart")
+	}
+
+	// Ready must reflect the new session.
+	select {
+	case <-svc.Ready():
+	default:
+		t.Error("ready channel should be closed after restart")
+	}
+
+	if err := svc.Close(); err != nil {
+		t.Fatalf("second Close() error = %v", err)
+	}
+}
+
+func TestService_WaitReadyAfterClose(t *testing.T) {
+	mock := &MockProvider{}
+	svc := NewService(mock)
+
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	err := svc.WaitReady(50 * time.Millisecond)
+	if err == nil {
+		t.Error("expected error from WaitReady after Close")
 	}
 }
 

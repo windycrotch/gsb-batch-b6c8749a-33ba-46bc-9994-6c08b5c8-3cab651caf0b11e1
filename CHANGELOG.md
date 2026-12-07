@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Give subdomain ownership a session generation on the self-hosted relay: a reconnecting client takes the subdomain over immediately, and the old session's late cleanup can no longer evict the new session from the routing table or leak stale data sockets into it. A superseded session's queued and in-flight data connections are closed instead of dispatched.
+- Stop the self-hosted client from heart-beating and re-dialing data connections after its control connection drops, and retire the whole data pool on Close/reconnect so a stale pool can never feed a new session. The reconnected pool size matches the server-advertised limit.
+- Close registered sessions and every queued data connection on server shutdown, and refuse new public requests once shutdown starts. A `Close`d client can `Connect` again instead of staying permanently closed.
+
 ## [0.6.6] - 2026-11-29
 
 ### Security

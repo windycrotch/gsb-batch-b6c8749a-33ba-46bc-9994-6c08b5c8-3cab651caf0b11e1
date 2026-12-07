@@ -26,6 +26,8 @@ func NewService(p Provider) *Service {
 }
 
 // Start initializes the tunnel provider and signals when ready.
+// After Close the service can be started again: it begins a new session with
+// a fresh readiness channel instead of staying permanently closed.
 func (s *Service) Start(ctx context.Context, localPort int) error {
 	s.mu.Lock()
 	if s.started {
@@ -34,10 +36,12 @@ func (s *Service) Start(ctx context.Context, localPort int) error {
 	}
 
 	if s.closed {
-		s.mu.Unlock()
-		return fmt.Errorf("service is closed")
+		// Re-open after Close: previous waiters already returned or errored.
+		s.closed = false
+		s.ready = make(chan struct{})
 	}
 	s.started = true
+	ready := s.ready
 	s.mu.Unlock()
 
 	_, err := s.provider.Connect(ctx, localPort)
@@ -50,7 +54,7 @@ func (s *Service) Start(ctx context.Context, localPort int) error {
 	}
 
 	// signal that tunnel is ready to use
-	close(s.ready)
+	close(ready)
 	return nil
 
 }
@@ -58,6 +62,8 @@ func (s *Service) Start(ctx context.Context, localPort int) error {
 // Ready returns a channel that closes when the tunnel is ready.
 // Useful for waiting in CLI: <-service.Ready()
 func (s *Service) Ready() <-chan struct{} {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.ready
 }
 
@@ -85,6 +91,7 @@ func (s *Service) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.started = false
 	s.mu.Unlock()
 
 	return s.provider.Close()
@@ -100,8 +107,16 @@ func (s *Service) WaitReady(timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	s.mu.RLock()
+	closed, started, ready := s.closed, s.started, s.ready
+	s.mu.RUnlock()
+
+	if closed && !started {
+		return fmt.Errorf("service is closed")
+	}
+
 	select {
-	case <-s.ready:
+	case <-ready:
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("tunnel readiness timeout: %w", ctx.Err())

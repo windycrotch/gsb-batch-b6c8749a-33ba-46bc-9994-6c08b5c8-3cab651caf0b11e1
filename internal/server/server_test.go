@@ -362,7 +362,7 @@ func TestServer_IsClosed(t *testing.T) {
 	}
 }
 
-func TestSever_HandleControl_SubdomainAlreadyTaken(t *testing.T) {
+func TestSever_HandleControl_SubdomainTakeover(t *testing.T) {
 	srv := NewServer("tunnel.example.com", 7890, 8080)
 
 	// Client 1 claims "my-testapp"
@@ -382,8 +382,12 @@ func TestSever_HandleControl_SubdomainAlreadyTaken(t *testing.T) {
 	if err := json.NewDecoder(c1).Decode(&resp1); err != nil {
 		t.Fatalf("c1 decode error: %v", err)
 	}
+	if resp1.Error != "" {
+		t.Fatalf("unexpected error for client 1: %s", resp1.Error)
+	}
 
-	// Client 2 claims the same subdomain and expects an error
+	// Client 2 re-registers the same subdomain. This is a reconnect/takeover and
+	// must succeed so a reconnecting client is not blocked by a stale session.
 	c2, s2 := net.Pipe()
 	defer c2.Close()
 
@@ -398,12 +402,122 @@ func TestSever_HandleControl_SubdomainAlreadyTaken(t *testing.T) {
 		t.Fatalf("c2 decode error: %v", err)
 	}
 
-	if resp2.Error == "" {
-		t.Fatalf("expected collision error for client 2, got empty error")
+	if resp2.Error != "" {
+		t.Fatalf("expected takeover to succeed, got error: %s", resp2.Error)
+	}
+	if resp2.PublicURL == "" {
+		t.Fatalf("expected public URL for the new session, got empty")
+	}
+	if resp2.SessionSecret == resp1.SessionSecret {
+		t.Fatalf("expected a fresh session secret for the new generation")
 	}
 
-	if resp2.PublicURL != "" {
-		t.Fatalf("expected no public URL for client 2 collision, got %q", resp2.PublicURL)
+	// The old control socket must have been closed by the takeover.
+	buf := make([]byte, 1)
+	if _, err := c1.Read(buf); err == nil {
+		t.Fatalf("expected old control connection to be closed after takeover")
+	}
+
+	// The routing table must point at the new generation.
+	val, ok := srv.tunnels.Load("my-testapp")
+	if !ok {
+		t.Fatalf("expected subdomain to remain registered after takeover")
+	}
+	cur := val.(ClientConnection)
+	if cur.sessionSecret != resp2.SessionSecret {
+		t.Fatalf("expected routing table to hold the new session secret")
+	}
+}
+
+// TestServer_Takeover_StaleCleanupDoesNotEvictNewSession verifies that the old
+// session's late cleanup cannot remove the new session from the routing table.
+func TestServer_Takeover_StaleCleanupDoesNotEvictNewSession(t *testing.T) {
+	srv := NewServer("tunnel.example.com", 7890, 8080)
+
+	oldA, oldB := net.Pipe()
+	sub1, secret1, err := srv.registerSubdomain(oldA, "my-testapp")
+	if err != nil {
+		t.Fatalf("failed to register old session: %v", err)
+	}
+	val, _ := srv.tunnels.Load(sub1)
+	old := val.(ClientConnection)
+
+	// New session takes over the same subdomain.
+	newA, _ := net.Pipe()
+	defer newA.Close()
+	sub2, secret2, err := srv.registerSubdomain(newA, "my-testapp")
+	if err != nil {
+		t.Fatalf("takeover registration failed: %v", err)
+	}
+	if sub1 != sub2 || secret1 == secret2 {
+		t.Fatalf("expected same subdomain with a new secret")
+	}
+
+	// Old session's cleanup runs now and must not affect the new session.
+	srv.cleanupSession("my-testapp", old.generation)
+
+	val, ok := srv.tunnels.Load("my-testapp")
+	if !ok {
+		t.Fatalf("stale cleanup evicted the new session from the routing table")
+	}
+	if cur := val.(ClientConnection); cur.sessionSecret != secret2 {
+		t.Fatalf("routing table was replaced by a stale generation")
+	}
+
+	// Old session's data connections must have been closed by the takeover.
+	select {
+	case conn, ok := <-old.dataConns:
+		if ok && conn != nil {
+			t.Fatalf("expected old session data connections to be drained, got one")
+		}
+	default:
+	}
+	_ = oldB.Close()
+}
+
+// TestServer_Takeover_StaleSecretRejected verifies a data socket stamped with
+// the old session secret cannot be parked for the new generation.
+func TestServer_Takeover_StaleSecretRejected(t *testing.T) {
+	srv := NewServer("tunnel.example.com", 7890, 8080)
+
+	oldA, _ := net.Pipe()
+	defer oldA.Close()
+	_, oldSecret, err := srv.registerSubdomain(oldA, "my-testapp")
+	if err != nil {
+		t.Fatalf("failed to register old session: %v", err)
+	}
+
+	newA, _ := net.Pipe()
+	defer newA.Close()
+	_, _, err = srv.registerSubdomain(newA, "my-testapp")
+	if err != nil {
+		t.Fatalf("takeover registration failed: %v", err)
+	}
+
+	// A data socket arrives carrying the retired session's secret.
+	dataClient, dataServer := net.Pipe()
+	defer dataClient.Close()
+	go srv.handleControlConnection(dataServer)
+
+	req := protocol.TunnelRequest{
+		Type:          protocol.TypeData,
+		Subdomain:     "my-testapp",
+		SessionSecret: oldSecret,
+	}
+	_ = json.NewEncoder(dataClient).Encode(req)
+
+	// The server must close it rather than park it for the new session.
+	buf := make([]byte, 1)
+	if _, err := dataClient.Read(buf); err == nil {
+		t.Fatalf("expected stale data connection to be closed")
+	}
+
+	val, _ := srv.tunnels.Load("my-testapp")
+	cur := val.(ClientConnection)
+	select {
+	case <-cur.dataConns:
+		t.Fatalf("stale data connection was parked for the new session")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 

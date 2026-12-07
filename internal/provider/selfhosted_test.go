@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kernelshard/expose/internal/server"
 	"github.com/kernelshard/expose/internal/server/protocol"
@@ -99,13 +100,15 @@ func TestSelfHosted_Connect_ServerError(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		var req protocol.TunnelRequest
+		_ = json.NewDecoder(conn).Decode(&req)
 
 		resp := protocol.TunnelResponse{
 			Error: "subdomain already taken",
 		}
 
 		_ = json.NewEncoder(conn).Encode(resp)
+		_ = conn.Close()
 	}()
 
 	// 3. connect to the fake server
@@ -135,9 +138,10 @@ func TestSelfHosted_ProxyRequest(t *testing.T) {
 	defer tunnelClient.Close()
 
 	p := NewSelfHosted("localhost:0", "example")
+	sess := newTestSession(t, p)
 
 	// 3. start proxying in the bg
-	go p.proxyRequest(t.Context(), tunnelServer, localPort)
+	go p.proxyRequest(sess, tunnelServer, localPort)
 
 	//4.  Send and http Get request to the tunnel
 	req := "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -161,9 +165,10 @@ func TestSelfHosted_ProxyRequest_LocalOffline(t *testing.T) {
 	defer tunnelClient.Close()
 
 	p := NewSelfHosted("localhost:0", "example")
+	sess := newTestSession(t, p)
 
 	// Proxy to an unused port where no server is listening
-	go p.proxyRequest(t.Context(), tunnelServer, 59999)
+	go p.proxyRequest(sess, tunnelServer, 59999)
 
 	// Since proxyRequest defers dialing localhost until visitor traffic arrives,
 	// we simulate an incoming visitor request to trigger the dial and verify it returns 502.
@@ -188,7 +193,8 @@ func TestSelfHosted_ConcurrentCloseAndGetters(t *testing.T) {
 	defer c2.Close()
 
 	p := NewSelfHosted("localhost:7890", "example")
-	p.conn = c1
+	sess := newTestSession(t, p)
+	sess.control = c1
 	p.connected = true
 	p.publicURL = "http://test.example.com"
 
@@ -236,11 +242,26 @@ func TestSelfHosted_Connect_CustomSubdomain(t *testing.T) {
 		t.Errorf("expected URL to contain 'alpha', got %s", url1)
 	}
 
-	// 3. Client 2 requests the SAME subdomain "alpha" (must fail!)
+	// 3. Client 2 requests the SAME subdomain "alpha". It is a takeover: the
+	// reconnecting client must not be rejected because of a stale session.
 	client2 := NewSelfHosted(controlAddr, "alpha")
-	_, err = client2.Connect(ctx, 3001)
-	if err == nil {
-		t.Errorf("expected duplicate subdomain to fail, got nil error")
+	url2, err := client2.Connect(ctx, 3001)
+	if err != nil {
+		t.Fatalf("expected takeover of duplicate subdomain to succeed, got: %v", err)
+	}
+	defer client2.Close()
+
+	if !strings.Contains(url2, "alpha") {
+		t.Errorf("expected takeover URL to contain 'alpha', got %s", url2)
+	}
+
+	// The first session's control connection must have been retired by the server.
+	deadline := time.Now().Add(2 * time.Second)
+	for client1.IsConnected() {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected old session to be disconnected after takeover")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// 4. Client 3 requests random subdomain ("") (must succeed!)
@@ -258,8 +279,9 @@ func TestSelfHosted_Connect_CustomSubdomain(t *testing.T) {
 
 func TestSelfHosted_DialDataConn_Unreachable(t *testing.T) {
 	p := NewSelfHosted("localhost:0", "example")
+	sess := newTestSession(t, p)
 
-	_, err := p.dialDataConn(t.Context())
+	_, err := p.dialDataConn(sess)
 
 	if err == nil {
 		t.Fatal("expected error connecting to unreachable server, got nil")
@@ -285,8 +307,14 @@ func TestSelfHosted_DialDataConn_Success(t *testing.T) {
 	}
 	defer client.Close()
 
-	// call dialDataConn directly
-	conn, err := client.dialDataConn(ctx)
+	// call dialDataConn directly with the live session
+	client.mu.RLock()
+	sess := client.session
+	client.mu.RUnlock()
+	if sess == nil {
+		t.Fatal("expected an active session after Connect")
+	}
+	conn, err := client.dialDataConn(sess)
 	if err != nil {
 		t.Fatalf("dialDataConn failed: %v", err)
 	}
@@ -357,9 +385,10 @@ func TestSelfHosted_MaxConnections_Negotiation(t *testing.T) {
 
 func TestSelfHosted_StartHeartBeat_Cancelled(t *testing.T) {
 	p := NewSelfHosted("localhost:7890", "test")
-	ctx, cancel := context.WithCancel(t.Context())
+	sctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	p.startHeartBeat(ctx)
+	sess := newClientSession(sctx, cancel, nil, "test", "secret")
+	p.startHeartBeat(sess)
 }
 
 func TestSelfHosted_Connect_TokenAuth_Success(t *testing.T) {
@@ -406,4 +435,24 @@ func TestSelfHosted_Connect_TokenAuth_Rejected(t *testing.T) {
 	if !strings.Contains(err.Error(), protocol.ErrUnauthorized) {
 		t.Errorf("expected '%s' error, got: %v", protocol.ErrUnauthorized, err)
 	}
+}
+
+// newTestSession creates a clientSession bound to p for unit tests that call
+// internal session-aware helpers directly.
+func newTestSession(t *testing.T, p *SelfHosted) *clientSession {
+	t.Helper()
+	sctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	sess := newClientSession(sctx, cancel, nil, "test", "secret")
+	p.mu.Lock()
+	p.session = sess
+	p.mu.Unlock()
+	t.Cleanup(func() {
+		p.mu.Lock()
+		if p.session == sess {
+			p.session = nil
+		}
+		p.mu.Unlock()
+	})
+	return sess
 }

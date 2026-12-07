@@ -24,6 +24,13 @@ func (s *Server) startPublicServer() error {
 // ServeHTTP enables the http package to serve the tunnels. It is called by the http.Serve
 // and is responsible for forwarding the request to the client connection.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Reject anything that reaches us after shutdown started: the public
+	// listener is closed, but an already accepted request must not be served.
+	if s.stopping.Load() {
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
+	}
+
 	// Grab the first available data connection
 	subdomain := extractSubdomain(r.Host, s.domain)
 	if err := ValidateSubdomain(subdomain); err != nil {
@@ -31,23 +38,46 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	val, ok := s.tunnels.Load(subdomain)
+	client, ok := s.acquireSession(subdomain)
 	if !ok {
 		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
 		return
 	}
-	client := val.(ClientConnection)
 	var dataConn net.Conn
 
+	// The session may be retired (takeover or shutdown) while we wait for a
+	// parked data socket. Selecting on its closed channel makes the wait end
+	// immediately instead of serving a socket from a dead generation.
 	select {
 	case dataConn = <-client.dataConns:
 		// got one
+	case <-client.state.closed:
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
 	case <-time.After(5 * time.Second):
 		http.Error(w, "504 Gateway Timeout", http.StatusGatewayTimeout)
 		return
 	case <-r.Context().Done():
 		return
 	}
+
+	// Double-check ownership: the socket we just took may belong to a generation
+	// that has been superseded between the channel read and this point. Closing
+	// it here guarantees stale data sockets are never dispatched to visitors.
+	if !s.sessionOwns(client) {
+		_ = dataConn.Close()
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
+	}
+
+	// Register the socket as in-flight for this generation: takeover or shutdown
+	// will close it even while the visitor request is still streaming through.
+	if !client.trackActiveData(dataConn) {
+		_ = dataConn.Close()
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
+	}
+	defer client.untrackActiveData(dataConn)
 
 	defer dataConn.Close()
 
