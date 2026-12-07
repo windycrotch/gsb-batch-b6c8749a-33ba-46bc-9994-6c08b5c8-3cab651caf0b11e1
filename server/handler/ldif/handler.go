@@ -7,7 +7,6 @@ package ldif
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -17,10 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
 	"github.com/go-ldap/ldif"
-	"github.com/longsleep/rndm"
-	cmap "github.com/orcaman/concurrent-map"
 	"github.com/sirupsen/logrus"
 
 	"github.com/libregraph/idm/pkg/ldapdn"
@@ -41,7 +39,7 @@ type ldifHandler struct {
 
 	current atomic.Value
 
-	activeSearchPagings cmap.ConcurrentMap
+	pagings *pagingRegistry
 }
 
 var _ handler.Handler = (*ldifHandler)(nil) // Verify that *ldifHandler implements handler.Handler.
@@ -69,7 +67,7 @@ func NewLDIFHandler(logger logrus.FieldLogger, fn string, options *Options) (han
 
 		ctx: context.Background(),
 
-		activeSearchPagings: cmap.New(),
+		pagings: newPagingRegistry(defaultSearchPagingIdleTimeout),
 	}
 	if h.baseDN, err = ldapdn.ParseNormalize(options.BaseDN); err != nil {
 		return nil, err
@@ -259,58 +257,32 @@ func (h *ldifHandler) Search(bindDN string, searchReq *ldap.SearchRequest, conn 
 
 	doneControls := []ldap.Control{}
 	var pagingControl *ldap.ControlPaging
-	var pagingCookie []byte
 	if paging := ldap.FindControl(searchReq.Controls, ldap.ControlTypePaging); paging != nil {
 		pagingControl = paging.(*ldap.ControlPaging)
 		if searchReq.SizeLimit > 0 && pagingControl.PagingSize >= uint32(searchReq.SizeLimit) {
 			pagingControl = nil
-		} else {
-			pagingCookie = pagingControl.Cookie
 		}
 	}
 
-	pumpCh, resultCode := func() (<-chan *ldifEntry, ldapserver.LDAPResultCode) {
-		var pumpCh chan *ldifEntry
-		var start = true
-		if pagingControl != nil {
-			if len(pagingCookie) == 0 {
-				pagingCookie = []byte(base64.RawStdEncoding.EncodeToString(rndm.GenerateRandomBytes(8)))
-				pagingControl.Cookie = pagingCookie
-				pumpCh = make(chan *ldifEntry)
-				h.activeSearchPagings.Set(string(pagingControl.Cookie), pumpCh)
-				logger.WithField("paging_cookie", string(pagingControl.Cookie)).Debugln("ldap search paging pump start")
-			} else {
-				pumpChRecord, ok := h.activeSearchPagings.Get(string(pagingControl.Cookie))
-				if !ok {
-					return nil, ldap.LDAPResultUnwillingToPerform
-				}
-				if pagingControl.PagingSize > 0 {
-					logger.WithField("paging_cookie", string(pagingControl.Cookie)).Debugln("ldap search paging pump continue")
-					pumpCh = pumpChRecord.(chan *ldifEntry)
-					start = false
-				} else {
-					// No paging size with cookie, means abandon.
-					start = false
-					logger.WithField("paging_cookie", string(pagingControl.Cookie)).Debugln("search paging pump abandon")
-					// TODO(longsleep): Cancel paging pump context.
-					h.activeSearchPagings.Remove(string(pagingControl.Cookie))
-				}
-			}
-		} else {
-			pumpCh = make(chan *ldifEntry)
+	// Paging size zero with a cookie is the RFC 2696 abandon request. It ends
+	// the session and returns an empty result with an empty cookie.
+	if pagingControl != nil && pagingControl.PagingSize == 0 {
+		code := h.abandonSearchPagingSession(string(pagingControl.Cookie))
+		if code != ldap.LDAPResultSuccess {
+			err := fmt.Errorf("search unable to perform: %d", code)
+			return ldapserver.ServerSearchResult{
+				ResultCode: code,
+			}, err
 		}
-		if start {
-			current := h.load()
-			go h.searchEntriesPump(h.ctx, current, pumpCh, searchReq, pagingControl, indexFilter)
-		}
-
-		return pumpCh, ldap.LDAPResultSuccess
-	}()
-	if resultCode != ldap.LDAPResultSuccess {
-		err := fmt.Errorf("search unable to perform: %d", resultCode)
 		return ldapserver.ServerSearchResult{
-			ResultCode: resultCode,
-		}, err
+			Entries:   []*ldap.Entry{},
+			Referrals: []string{},
+			Controls: []ldap.Control{&ldap.ControlPaging{
+				PagingSize: 0,
+				Cookie:     []byte{},
+			}},
+			ResultCode: ldap.LDAPResultSuccess,
+		}, nil
 	}
 
 	filterPacket, err := ldapserver.CompileFilter(searchReq.Filter)
@@ -320,76 +292,52 @@ func (h *ldifHandler) Search(bindDN string, searchReq *ldap.SearchRequest, conn 
 		}, err
 	}
 
-	var entryRecord *ldifEntry
-	var entries []*ldap.Entry
-	var entry *ldap.Entry
-	var count uint32
-	var keep bool
-results:
-	for {
-		select {
-		case entryRecord = <-pumpCh:
-			if entryRecord == nil {
-				// All done, set cookie to empty.
-				pagingCookie = []byte{}
-				break results
-
-			} else {
-				entry = entryRecord.Entry
-
-				// Apply filter.
-				keep, resultCode = ldapserver.ServerApplyFilter(filterPacket, entry)
-				if resultCode != ldap.LDAPResultSuccess {
-					return ldapserver.ServerSearchResult{
-						ResultCode: resultCode,
-					}, errors.New("search filter apply error")
-				}
-				if !keep {
-					continue
-				}
-
-				// Filter scope.
-				keep, resultCode = ldapserver.ServerFilterScope(searchReq.BaseDN, searchReq.Scope, entry)
-				if resultCode != ldap.LDAPResultSuccess {
-					return ldapserver.ServerSearchResult{
-						ResultCode: resultCode,
-					}, errors.New("search scope apply error")
-				}
-				if !keep {
-					continue
-				}
-
-				// Make a copy, before filtering attributes.
-				e := &ldap.Entry{
-					DN:         entry.DN,
-					Attributes: make([]*ldap.EntryAttribute, len(entry.Attributes)),
-				}
-				copy(e.Attributes, entry.Attributes)
-
-				// Filter attributes from entry.
-				resultCode, err = ldapserver.ServerFilterAttributes(searchReq.Attributes, e)
-				if err != nil {
-					return ldapserver.ServerSearchResult{
-						ResultCode: resultCode,
-					}, err
-				}
-
-				// Append entry as result.
-				entries = append(entries, e)
-
-				// Count and more.
-				count++
-				if pagingControl != nil {
-					if count >= pagingControl.PagingSize {
-						break results
-					}
-				}
-				if searchReq.SizeLimit > 0 && count >= uint32(searchReq.SizeLimit) {
-					// TODO(longsleep): handle total sizelimit for paging.
-					break results
-				}
+	var session *searchPagingSession
+	var pageSize uint32
+	if pagingControl != nil {
+		pageSize = pagingControl.PagingSize
+		cookie := string(pagingControl.Cookie)
+		if cookie == "" {
+			// First page of a new session; the caller owns the new session.
+			session, err = h.startSearchPagingSession(conn, searchReq, indexFilter)
+			if err != nil {
+				return ldapserver.ServerSearchResult{
+					ResultCode: ldap.LDAPResultOperationsError,
+				}, err
+			}
+		} else {
+			var code ldapserver.LDAPResultCode
+			session, code = h.resumeSearchPagingSession(cookie)
+			if code != ldap.LDAPResultSuccess {
+				logger.WithField("paging_cookie", cookie).Debugf("ldap search paging session rejected: %d", code)
+				err := fmt.Errorf("search unable to perform: %d", code)
+				return ldapserver.ServerSearchResult{
+					ResultCode: code,
+				}, err
 			}
 		}
+	}
+
+	var entries []*ldap.Entry
+	var pagingCookie []byte
+	var resultCode ldapserver.LDAPResultCode
+	if session != nil {
+		// If the request unwinds unexpectedly, make sure the session is
+		// never left owned by a request that no longer exists.
+		defer func() {
+			if session != nil {
+				h.releaseSearchPagingSession(session)
+			}
+		}()
+		entries, pagingCookie, resultCode = h.collectSearchPage(session, pageSize, searchReq, filterPacket)
+		session = nil
+	} else {
+		entries, resultCode = h.collectSearchEntries(h.load(), searchReq, indexFilter, filterPacket)
+	}
+	if resultCode != ldap.LDAPResultSuccess {
+		return ldapserver.ServerSearchResult{
+			ResultCode: resultCode,
+		}, fmt.Errorf("search failed with result code %d", resultCode)
 	}
 
 	if pagingControl != nil {
@@ -407,38 +355,11 @@ results:
 	}, nil
 }
 
-func (h *ldifHandler) searchEntriesPump(ctx context.Context, current *ldifMemoryValue, pumpCh chan<- *ldifEntry, searchReq *ldap.SearchRequest, pagingControl *ldap.ControlPaging, indexFilter [][]string) {
-	defer func() {
-		if pagingControl != nil {
-			h.activeSearchPagings.Remove(string(pagingControl.Cookie))
-			close(pumpCh)
-			h.logger.WithField("paging_cookie", string(pagingControl.Cookie)).Debugln("ldap search paging pump ended")
-		} else {
-			close(pumpCh)
-		}
-	}()
-
-	pump := func(entryRecord *ldifEntry) bool {
-		select {
-		case pumpCh <- entryRecord:
-		case <-ctx.Done():
-			if pagingControl != nil {
-				h.logger.WithField("paging_cookie", string(pagingControl.Cookie)).Warnln("ldap search paging pump context done")
-			} else {
-				h.logger.Warnln("ldap search pump context done")
-			}
-			return false
-		case <-time.After(1 * time.Minute):
-			if pagingControl != nil {
-				h.logger.WithField("paging_cookie", string(pagingControl.Cookie)).Warnln("ldap search paging pump timeout")
-			} else {
-				h.logger.Warnln("ldap search pump timeout")
-			}
-			return false
-		}
-		return true
-	}
-
+// walkSearchEntries calls emit for every candidate entry of the search. It
+// returns false when emit asked to stop. The candidate set is the index
+// lookup result when the filter can be satisfied from an index, otherwise a
+// full tree walk scoped to the search BaseDN.
+func (h *ldifHandler) walkSearchEntries(current *ldifMemoryValue, searchReq *ldap.SearchRequest, indexFilter [][]string, emit func(*ldifEntry) bool) bool {
 	searchBaseDN := strings.ToLower(searchReq.BaseDN)
 
 	load := true
@@ -462,12 +383,12 @@ func (h *ldifHandler) searchEntriesPump(ctx context.Context, current *ldifMemory
 						// Prevent duplicates.
 						continue
 					}
+					cache[entryRecord] = struct{}{}
 					if strings.HasSuffix(entryRecord.DN, searchBaseDN) {
-						if ok := pump(entryRecord); !ok {
-							return
+						if ok := emit(entryRecord); !ok {
+							return false
 						}
 					}
-					cache[entryRecord] = struct{}{}
 				}
 			}
 		}
@@ -476,12 +397,180 @@ func (h *ldifHandler) searchEntriesPump(ctx context.Context, current *ldifMemory
 		// Walk through all entries (this is slow).
 		h.logger.WithField("filter", searchReq.Filter).Warnln("ldap search filter does not match any index, using slow walk")
 		current.t.WalkSuffix([]byte(searchBaseDN), func(key []byte, entryRecord interface{}) bool {
-			if ok := pump(entryRecord.(*ldifEntry)); !ok {
-				return true
-			}
-			return false
+			return !emit(entryRecord.(*ldifEntry))
 		})
 	}
+	return true
+}
+
+// filterSearchEntry applies the request filter, scope and attribute selection
+// and reports whether the entry belongs in the result. The returned entry is a
+// copy so attribute stripping does not mutate the stored record.
+func filterSearchEntry(searchReq *ldap.SearchRequest, entryRecord *ldifEntry, filterPacket *ber.Packet) (*ldap.Entry, bool, ldapserver.LDAPResultCode, error) {
+	entry := entryRecord.Entry
+
+	keep, resultCode := ldapserver.ServerApplyFilter(filterPacket, entry)
+	if resultCode != ldap.LDAPResultSuccess {
+		return nil, false, resultCode, errors.New("search filter apply error")
+	}
+	if !keep {
+		return nil, false, ldap.LDAPResultSuccess, nil
+	}
+
+	keep, resultCode = ldapserver.ServerFilterScope(searchReq.BaseDN, searchReq.Scope, entry)
+	if resultCode != ldap.LDAPResultSuccess {
+		return nil, false, resultCode, errors.New("search scope apply error")
+	}
+	if !keep {
+		return nil, false, ldap.LDAPResultSuccess, nil
+	}
+
+	// Make a copy, before filtering attributes.
+	e := &ldap.Entry{
+		DN:         entry.DN,
+		Attributes: make([]*ldap.EntryAttribute, len(entry.Attributes)),
+	}
+	copy(e.Attributes, entry.Attributes)
+
+	resultCode, err := ldapserver.ServerFilterAttributes(searchReq.Attributes, e)
+	if err != nil {
+		return nil, false, resultCode, err
+	}
+	return e, true, ldap.LDAPResultSuccess, nil
+}
+
+// collectSearchEntries gathers all matching entries for a non paged search.
+func (h *ldifHandler) collectSearchEntries(current *ldifMemoryValue, searchReq *ldap.SearchRequest, indexFilter [][]string, filterPacket *ber.Packet) ([]*ldap.Entry, ldapserver.LDAPResultCode) {
+	entries := []*ldap.Entry{}
+	var count uint32
+	var failure ldapserver.LDAPResultCode = ldap.LDAPResultSuccess
+	h.walkSearchEntries(current, searchReq, indexFilter, func(entryRecord *ldifEntry) bool {
+		entry, keep, resultCode, err := filterSearchEntry(searchReq, entryRecord, filterPacket)
+		if err != nil || resultCode != ldap.LDAPResultSuccess {
+			failure = resultCode
+			if failure == ldap.LDAPResultSuccess {
+				failure = ldap.LDAPResultOperationsError
+			}
+			return false
+		}
+		if !keep {
+			return true
+		}
+		entries = append(entries, entry)
+		count++
+		// SizeLimit only truncates a non paged search; it does not report
+		// SizeLimitExceeded here (the ldif backend runs without EnforceLDAP).
+		return searchReq.SizeLimit <= 0 || count < uint32(searchReq.SizeLimit)
+	})
+	return entries, failure
+}
+
+// collectSearchPage reads at most pageSize matching entries from the session's
+// delivery pump. When a page is full it peeks one entry ahead so the returned
+// cookie is empty exactly when no results remain. The session is released for
+// the next request when it still has entries, and ended when it is exhausted.
+func (h *ldifHandler) collectSearchPage(session *searchPagingSession, pageSize uint32, searchReq *ldap.SearchRequest, filterPacket *ber.Packet) ([]*ldap.Entry, []byte, ldapserver.LDAPResultCode) {
+	entries := []*ldap.Entry{}
+
+	// SizeLimit is a total over all pages of a paging session, so it is
+	// accounted for against what has already been delivered.
+	if searchReq.SizeLimit > 0 {
+		remaining := uint32(searchReq.SizeLimit)
+		if session.delivered >= remaining {
+			// The size limit was already reached by earlier pages.
+			h.endSearchPagingSession(session)
+			return entries, []byte{}, ldap.LDAPResultSuccess
+		}
+		if r := remaining - session.delivered; r < pageSize {
+			pageSize = r
+		}
+	}
+
+	// next returns the next candidate entry from the pump, first draining an
+	// entry that a previous page peeked ahead.
+	//
+	//   - (entry, true):  an entry is available
+	//   - (nil, false):   the pump ended, the result set is exhausted
+	//   - (nil, false) plus timedOut: the pump made no progress in time
+	next := func() (*ldifEntry, bool, bool) {
+		if session.pending != nil {
+			entry := &ldifEntry{Entry: session.pending}
+			session.pending = nil
+			return entry, true, false
+		}
+		timer := time.NewTimer(h.pagings.deliveryWait())
+		defer timer.Stop()
+		select {
+		case entryRecord, ok := <-session.ch:
+			if !ok || entryRecord == nil {
+				return nil, false, false
+			}
+			return entryRecord, true, false
+		case <-timer.C:
+			h.logger.WithField("paging_cookie", session.cookie).Warnln("ldap search paging delivery timeout")
+			return nil, false, true
+		}
+	}
+
+	var count uint32
+	for count < pageSize {
+		entryRecord, ok, timedOut := next()
+		if timedOut {
+			// No progress: tear the session down so a stale registry entry
+			// and a stuck pump cannot survive, and fail the request rather
+			// than return a silently truncated page.
+			h.endSearchPagingSession(session)
+			return []*ldap.Entry{}, []byte{}, ldap.LDAPResultOperationsError
+		}
+		if !ok {
+			break
+		}
+		entry, keep, resultCode, err := filterSearchEntry(searchReq, entryRecord, filterPacket)
+		if err != nil || resultCode != ldap.LDAPResultSuccess {
+			// Abort the whole session on a backend error; nothing may be
+			// left behind.
+			h.endSearchPagingSession(session)
+			if resultCode == ldap.LDAPResultSuccess {
+				resultCode = ldap.LDAPResultOperationsError
+			}
+			return []*ldap.Entry{}, []byte{}, resultCode
+		}
+		if !keep {
+			continue
+		}
+		entries = append(entries, entry)
+		count++
+	}
+
+	more := false
+	if count == pageSize && count > 0 {
+		// Page is full; peek ahead without losing the entry to decide
+		// whether a further page is needed. When the full page was the
+		// client's size limit, there is nothing more to return anyway.
+		if searchReq.SizeLimit <= 0 || session.delivered+count < uint32(searchReq.SizeLimit) {
+			entryRecord, ok, timedOut := next()
+			if timedOut {
+				h.endSearchPagingSession(session)
+				return []*ldap.Entry{}, []byte{}, ldap.LDAPResultOperationsError
+			}
+			if ok {
+				session.pending = entryRecord.Entry
+				more = true
+			}
+		}
+	}
+
+	session.delivered += count
+
+	var cookie []byte
+	if more {
+		cookie = []byte(session.cookie)
+		h.releaseSearchPagingSession(session)
+	} else {
+		cookie = []byte{}
+		h.endSearchPagingSession(session)
+	}
+	return entries, cookie, ldap.LDAPResultSuccess
 }
 
 func (h *ldifHandler) validateBindDN(bindDN string, conn net.Conn) error {
@@ -507,6 +596,10 @@ func (h *ldifHandler) Close(bindDN string, conn net.Conn) error {
 		"bind_dn":     bindDN,
 		"remote_addr": conn.RemoteAddr().String(),
 	}).Debugln("ldap close")
+
+	// The connection is gone, so every paging session scoped to it can never
+	// be resumed. Tear them down so neither registry entries nor pumps linger.
+	h.endSearchPagingSessionsForConn(conn)
 
 	return nil
 }
