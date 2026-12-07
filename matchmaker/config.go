@@ -8,6 +8,12 @@
 // The room assignment is stored in each session so your application can inspect
 // or clear the current match state later, for example from OnRoomLeave or
 // HandleDisconnect.
+//
+// Call HandleSessionDisconnect from Adler's HandleDisconnect hook so a session
+// that drops while queued or matched is removed reliably. The call is
+// idempotent and retries internally when the command buffer is full; a matched
+// room that drops below the minimum size is dissolved and its live survivors
+// are requeued.
 package matchmaking
 
 import (
@@ -63,9 +69,15 @@ func NewMatchmaker(a *adler.Adler, opts ...MatchmakingOption) *Matchmaker {
 		roomSize:           cfg.RoomSize,
 		minRoomSize:        cfg.MinRoomSize,
 		partialRoomTimeout: cfg.PartialRoomTimeout,
+		disconnectedSet:    map[*adler.Session]struct{}{},
+		pendingRemoves:     map[*adler.Session]struct{}{},
+		cleaned:            map[*adler.Session]struct{}{},
+		retryWake:          make(chan struct{}, 1),
+		closeCh:            make(chan struct{}),
 	}
 
 	go m.run()
+	go m.runRetry()
 	return m
 }
 

@@ -311,6 +311,40 @@ in the main queue. The worker consumes commands and then updates the main/waitin
 AddToQueue / RemoveFromQueue -> commands (1024 pending commands) -> worker -> player queues
 ```
 
+#### Disconnect cleanup
+
+Wire `Matchmaker.HandleSessionDisconnect(s)` into Adler's `HandleDisconnect` hook so a
+player who drops while queued or matched never becomes a ghost:
+
+```go
+a.HandleDisconnect(func(s *adler.Session) {
+    // The matchmaker retries internally if the command buffer is momentarily full.
+    if err := mm.HandleSessionDisconnect(s); err != nil {
+        log.Printf("disconnect cleanup delayed: %v", err)
+    }
+})
+```
+
+`HandleSessionDisconnect` removes the session from whichever matchmaking state it is in:
+
+- the **main queue** or the **waiting queue**, which also frees a slot for a waiting
+  player to be promoted;
+- a **matched room**, where the player is detached. If the room drops below
+  `WithMinRoomSize`, the room is dissolved: its still-connected survivors are returned
+  to the queue (each receiving a fresh `queue_joined`) and the empty room is closed and
+  deleted so it is never reused. A room that still has enough players keeps running.
+
+The call is idempotent. Repeated disconnect triggers for the same session collapse into a
+single cleanup, never emit duplicate events, and never return a player already matched
+into a room back to the queue. An `AddToQueue` command still buffered when the disconnect
+arrives is dropped, so a dead session can neither occupy a queue slot nor enter a room; a
+waiting player whose session has disconnected is likewise skipped during promotion.
+
+If the shared command buffer is full, `HandleSessionDisconnect` returns
+`ErrMatchmakerBusy`, but the cleanup is not lost: the session is recorded and a background
+retry loop re-enqueues it until the worker accepts it or the matchmaker is closed with
+`Matchmaker.Close()`. Both the JSON and Protobuf event formats are unchanged.
+
 ### 8. Close handling
 
 If the client sends a close frame, `HandleClose` receives the close status code and reason.

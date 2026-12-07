@@ -7,6 +7,24 @@ All notable changes for this project are documented here.
 - [x] Replace gobwas/ws with gws for ~2x throughput improvement and lower memory footprint
 - [ ] Implement matchmaking based on ELO ranking, including configurable ranking buckets and match quality rules.
 
+## Unreleased
+
+### Added
+
+- `Matchmaker.HandleSessionDisconnect(*Session)` for reliable disconnect cleanup from the main queue, the waiting queue, and matched rooms, safe to call from `Adler.HandleDisconnect`.
+- `Matchmaker.Close()` to stop the matchmaker worker and its disconnect-retry goroutine.
+- `Session.IsClosed()` public liveness accessor.
+- Retry loop that re-enqueues a disconnect cleanup when the shared command buffer is full, instead of silently dropping it.
+- Real-WebSocket regression tests covering main/waiting-queue disconnects, post-`MatchFound` room dissolution, viable-room retention, idempotent repeated disconnects, the buffer-full retry path, and JSON and Protobuf event formats.
+
+### Fixed
+
+- Disconnected players are removed from every piece of matchmaking state, eliminating ghost players in queues and rooms and unblocking waiting-queue promotion.
+- A room that loses too many players is dissolved and deleted (never reused); live survivors are requeued, while disconnected players are never returned to a queue.
+- A disconnect racing a match now converges: stale `AddToQueue` commands are dropped, dead sessions are skipped during room assembly and waiting-queue promotion, and room counts stay consistent with queue state.
+- Repeated disconnect triggers for one session collapse into a single idempotent cleanup with no duplicate removals or events.
+- Full-room creation no longer relaxes to `MinRoomSize`; the smaller minimum only applies to timed partial rooms as documented.
+
 ## 1.6.0
 
 ### Added

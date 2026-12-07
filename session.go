@@ -133,6 +133,13 @@ func (s *Session) isClosed() bool {
 	return s.closed
 }
 
+// IsClosed reports whether the session's WebSocket connection has been closed.
+// It is safe to call from other packages, for example to check a session's
+// liveness during matchmaking cleanup.
+func (s *Session) IsClosed() bool {
+	return s.isClosed()
+}
+
 // close marks the session as closed and releases connection resources once.
 func (s *Session) close() {
 	s.mu.Lock()
