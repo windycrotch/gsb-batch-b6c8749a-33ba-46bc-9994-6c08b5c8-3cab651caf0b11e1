@@ -1,0 +1,848 @@
+# Conduit Connector S3
+
+<!-- readmegen:description -->
+The S3 connector is one of [Conduit](https://github.com/ConduitIO/conduit)
+builtin plugins. It provides both, a source and a destination S3 connectors.
+
+## Source
+
+The S3 Source Connector connects to a S3 bucket with the provided
+configurations, using `aws.bucket`, `aws.accessKeyId`,`aws.secretAccessKey` and
+`aws.region`. If the bucket doesn't exist, or the permissions fail, then an
+error will occur. After that, the `Open` method is called to start the
+connection from the provided position.
+
+### Change Data Capture (CDC)
+
+This connector implements CDC features for S3 by scanning the bucket for changes
+every `pollingPeriod` and detecting any change that happened after a certain
+timestamp. These changes (update, delete, create) are then inserted into a
+buffer that is checked on each Read request.
+
+* Bucket versioning must be enabled. Without it a delete is never reported
+  and an overwrite is reported as a create, so `Open` refuses an unversioned
+  (or versioning-suspended) bucket with the error code
+  `s3.source.bucket_unversioned`. It reads the state with
+  `s3:GetBucketVersioning`; if that is denied, `Open` fails with
+  `s3.source.versioning_unverifiable`. Enable versioning on the bucket, or
+  set `cdc.allowUnversionedBucket` to `true` to accept the loss (the source
+  logs a warning with the code `s3.source.unversioned_bucket_allowed`).
+  Versioning is read again at the start of every poll, so a suspension that
+  is still in effect at the next check stops the source with the same codes.
+  Polling cannot close every gap, because `GetBucketVersioning` has no
+  history. A suspension that starts and ends between two checks goes
+  unseen. The gap is the duration of a poll plus `pollingPeriod`, plus any
+  time the source is down, paused or in restart backoff; a suspend and
+  restore entirely inside the snapshot is also unseen (a suspension that
+  lasts through the snapshot is caught at the first CDC poll). The harm in
+  every gap is the same: a null version is replaced unseen, and an overwrite
+  can be labelled a create instead of an update.
+
+#### Position Handling
+
+The connector goes through two modes.
+
+* Snapshot mode: which loops through the S3 bucket and returns the objects that
+  are already in there. The _Position_ during this mode is the object key
+  attached to an underscore, an "s" for snapshot, and the _maxLastModifiedDate_
+  found so far. As an example: "thisIsAKey_s12345", which makes the connector
+  know at what mode it is and what object it last read. The
+  _maxLastModifiedDate_ will be used when changing to CDC mode, the iterator
+  will capture changes that happened after that.
+
+* CDC mode: this mode iterates through the S3 bucket every `pollingPeriod` and
+  captures new actions made on the bucket. the _Position_ during this mode is
+  the object key attached to an underscore, a "c" for CDC, and the object's
+  _lastModifiedDate_ in seconds. As an example: "thisIsAKey_c1634049397". This
+  position is used to resume from the last record returned.
+
+  **CDC mode is listing based and best effort, bounded by `lookbackPeriod`.**
+  It detects changes by listing the bucket, which cannot be lossless: an
+  object that becomes visible in a listing late can be missed. Lossless S3
+  change capture needs bucket event notifications, which this connector does
+  not use. Every poll selects the objects modified since `lookbackPeriod`
+  (default 5m) before the newest object seen so far, and skips versions it
+  already delivered, so objects that become visible late, within that
+  window, are picked up: S3 stamps an object with the time its upload began,
+  a multipart upload with the time it was initiated, and lists in key order.
+  The object store's own timestamps decide, so the clock of the machine
+  running Conduit does not matter, with one exception: the newest timestamp
+  is capped at this machine's clock, so one bogus timestamp from the future
+  (a store clock that stepped forward, or a misbehaving endpoint) cannot hide
+  the objects written after it. The cap lowers the window's start, which
+  causes redelivery. If this machine's clock is behind the store's by more
+  than `lookbackPeriod` the source logs a warning with the code
+  `s3.source.host_clock_behind_store`: the window is stretched by the skew.
+
+  Delivery is at-least-once. After a restart the objects modified within
+  `lookbackPeriod` of the newest object are delivered again. The snapshot
+  hands over to CDC from the newest object that existed when the snapshot
+  started (found by one extra listing of the prefix, one request per 1000
+  keys, at the start of the snapshot), minus `lookbackPeriod`, so CDC
+  redelivers the objects written while the snapshot ran, however long it
+  took, plus those within `lookbackPeriod` before it started. On a bucket
+  that was bulk loaded recently this can be every object of the load.
+
+  The versions remembered for deduplication are limited to about 256 MiB
+  (peak memory of a poll is about 1.5 times that, candidates included). If
+  the objects inside the window need more, the window is **shortened**
+  instead of stopping the source: the oldest remembered entries are
+  forgotten by whole seconds and the window starts just above them. The
+  source logs a warning with the code `s3.source.dedupe_window_shrunk`
+  naming the effective lookback and the number of forgotten entries. While
+  the window is shortened, an object that becomes visible late by more than
+  the effective lookback can be missed, so the tolerance for late-visible
+  objects is lower than `lookbackPeriod`; lower `lookbackPeriod` to avoid
+  the shrinking. The source stops, with the error
+  `s3.source.dedupe_window_overflow` (after a warning), only if the versions
+  sharing a single second of `LastModified` do not fit, or when entries
+  stamped at or after this machine's present second (a store clock that is
+  ahead, or bogus timestamps from the future) take the budget: a shortened
+  window never starts later than the present second, because that would hide
+  the objects written from now on, so the source stops instead (the message
+  names the clock skew and says to fix the clock). A store clock that is ahead
+  by less than `lookbackPeriod` is normal and does not stop the source as long
+  as the entries stamped in the present and the future fit the budget. A
+  future-stamped object can therefore raise the start of the window at most
+  up to the present second, never past it. The shortened window is not
+  remembered across restarts: after a restart the window is rebuilt from the
+  position and shortened again, so a restart delivers the window's objects
+  again (duplicates, never a skip). When more objects share a second than
+  one poll can hand over, they are delivered over several polls, oldest
+  first, and the newest tracked entries may be dropped from tracking to make
+  room; those are delivered again later (duplicates). A catch-up after
+  downtime is delivered in bounded batches, oldest first. A resume position
+  with a timestamp in the future, which only an older release could have
+  written, is clamped to this machine's clock with a warning.
+
+  Known limits (listing cannot see these, or sees them too late):
+  * an upload that takes longer than `lookbackPeriod` to complete would be
+    missed when newer objects were seen in the meantime (a multipart upload
+    carries its initiation time), so every in-progress multipart upload the
+    source sees is tracked in the position (or, when it cannot be tracked,
+    holds the settled cut) until it completes or reaches
+    `cdc.maxPendingUploadAge`. At that age the source stops with the error
+    code `s3.source.upload_past_max_age`, naming the config path and the
+    fixes, instead of releasing the upload and losing its object. Abort the
+    upload, add an AbortIncompleteMultipartUpload lifecycle rule with
+    DaysAfterInitiation at most `cdc.maxPendingUploadAge`, or raise
+    `cdc.maxPendingUploadAge`. Many buckets hold abandoned multipart
+    uploads older than the default 24h, so expect this error on the first
+    start: list them (`aws s3api list-multipart-uploads --bucket <bucket>`)
+    and abort them, or add the lifecycle rule. `cdc.multipartHold: false`
+    turns this tracking off and loses such uploads, so `Open` refuses it
+    with the error code `s3.source.multipart_hold_disabled` unless
+    `cdc.allowMissedUploads` is `true` as well;
+  * replica buckets whose replication lag exceeds `lookbackPeriod`;
+  * a multipart upload that shares its initiation second with another object
+    of the same key (a version already listed, or a second upload) is not
+    tracked: it holds the settled cut instead (log code
+    `s3.source.cut_held_same_second`, a warning every 15 minutes once the
+    hold is older than that). New objects are delivered early until
+    `cdc.maxEarlyObjects` is full and the rest wait, for as long as the
+    upload runs, up to `cdc.maxPendingUploadAge`; after that the hold is
+    released and the upload is tracked. Nothing is lost, only latency
+    grows;
+  * a multipart upload that is older than `cdc.maxPendingUploadAge` when
+    the source first sees it, or reaches that age while it cannot be
+    tracked, and shares its second with nothing: the source stops with the
+    error code `s3.source.upload_past_max_age` (see the first item for the
+    fixes), because if it completed later its object would be missed. Setting
+    `cdc.allowMissedUploads` to `true` restores skip-and-continue: the source
+    logs the upload at error level with the code
+    `s3.source.stale_upload_ignored` and goes on, and its object can be
+    missed silently. Do not set it unless you accept that;
+  * an identical re-put of an object within the same second is not seen as a
+    change;
+  * in an unversioned bucket an overwrite is reported as a create (there is
+    no older version to compare with) and a delete is not reported, so the
+    source refuses such a bucket at `Open` (error code
+    `s3.source.bucket_unversioned`) unless `cdc.allowUnversionedBucket` is
+    `true`; see the CDC section above;
+  * in a versioned bucket intermediate versions that appear and are
+    superseded within one poll are not emitted, only the latest; removing a
+    delete marker (undelete) and permanently deleting the latest version are
+    not emitted;
+  * a GetObject that fails for another reason than the object having been
+    deleted, for example an object archived to Glacier or Deep Archive,
+    stops the source with that error.
+
+  Objects deleted between being listed and being read are skipped, in the
+  snapshot and in CDC. Values of `lookbackPeriod` above 1h log a warning and
+  above 24h are rejected.
+
+### Record Keys
+
+The S3 object key uniquely identifies the objects in an Amazon S3 bucket, which
+is why a record key is the key read from the S3 bucket.
+
+## Destination
+
+The S3 Destination Connector connects to an S3 bucket with the provided
+configurations, using `aws.bucket`, `aws.accessKeyId`,`aws.secretAccessKey` and
+`aws.region`. If the permissions fail, the connector will not be ready for
+writing to S3.
+
+### Writes and delivery
+
+Every batch the SDK hands to the destination (`sdk.batch.size` records, or
+fewer after `sdk.batch.delay`; defaults: 1000 records, 1s) is written
+with one `PutObject` per object, and the records are acknowledged only after
+`PutObject` succeeded. Delivery is at-least-once: a batch that is retried
+after a failure or a restart is written again as a new object, so a reader
+can see a record twice, never zero times. Object names are
+`<UnixNano>-<writer id>-<counter>.<ext>`: the write time in nanoseconds (so
+objects still sort by write time), a random 16-hex-character id per
+destination instance, and that instance's write counter. They are unique by
+construction, also across pipelines or Conduit instances writing to the same
+bucket and prefix in the same clock tick, and not deterministic (a retried
+batch gets a new name). With `conditionalWrites` (default true) every
+`PutObject` carries `If-None-Match: *`, so a store never replaces an existing
+object. The records of a refused write are not acknowledged:
+
+- `s3.destination.key_exists` (412): the key exists. Either another writer
+  used it, or the AWS SDK retried this writer's own `PutObject` after the
+  response to a successful first attempt was lost; in that case the records
+  are already stored, and redelivering them writes a duplicate under a new
+  key (at-least-once, nothing is lost).
+- `s3.destination.conditional_conflict` (409): a conflicting operation on
+  the key was in progress. Transient; a retry writes under a new key.
+- `s3.destination.conditional_writes_unsupported`: the store rejects the
+  header (501, or a 400/405 that names it). Set `conditionalWrites: false`;
+  keys stay unique by construction.
+
+A store that silently ignores `If-None-Match` writes unconditionally, with
+no warning; the protection then rests on the unique names alone. Tested on
+MinIO; AWS S3 documents support for conditional writes.
+
+### Formats
+
+- `json`: one JSON object per line with `Operation`, `Position`, `Payload`,
+  `Key` and `Metadata`; payload and key are JSON strings. A record whose key,
+  payload, position or metadata is not valid UTF-8 is refused with the error
+  `s3.destination.invalid_utf8` instead of being stored with replaced bytes.
+- `parquet`: the same fields as string columns.
+- `bytearray`: the payload bytes of every record, unchanged, each followed
+  by `format.bytearray.separator` (default a newline). Structured payloads
+  are written as their JSON encoding. A record without a payload (a delete,
+  a Kafka tombstone) or with an empty one is refused with the error
+  `s3.destination.null_value`; drop such records with a `filter` processor
+  if they are expected. A Kafka tombstone arrives as an empty value, so an
+  empty Kafka value cannot be told apart from it and is refused too. The
+  separator is not escaped inside payloads: a payload that contains it
+  cannot be split back unambiguously (as with Kafka Connect's
+  `ByteArrayFormat`).
+
+`compression` is `none` or `gzip` for `json` and `bytearray` (gzip appends
+`.gz` to the extension and sets the content type to `application/gzip`), and
+`none`, `gzip` (default) or `snappy` for `parquet`, where it is the column
+codec.
+
+When a record is refused, the records before it in the batch are written as
+one object and acked, the refused record and the ones after it are nacked
+(to the DLQ, if one is configured).
+
+### Coming from the Kafka Connect S3 sink
+
+- `ByteArrayFormat` is `format: bytearray`; `format.bytearray.separator` and
+  `format.bytearray.extension` have the same meaning (Kafka Connect's
+  extension default is `.bin` as well).
+- `JsonFormat` for topics with JSON values is `format: bytearray` with
+  `format.bytearray.extension: .json`: the stored bytes are the record
+  values. Kafka Connect re-serializes values through its converter, so
+  whitespace and key order can differ, and `schemas.enable=true` envelopes
+  are not produced.
+- `s3.compression.type: gzip` is `compression: gzip`; `parquet.codec` is
+  `compression` with `format: parquet` (Kafka Connect defaults to snappy,
+  this connector to gzip).
+- `behavior.on.null.values` other than `fail` has no counterpart.
+
+### Server-side encryption
+
+By default the destination sends no server-side encryption header, so the
+bucket's default encryption applies. On AWS every bucket encrypts new
+objects with SSE-S3 unless it is configured otherwise, and a bucket whose
+default is SSE-KMS gets SSE-KMS objects. An S3-compatible store without a
+default encryption configuration stores objects unencrypted. When
+`aws.serverSideEncryption` is empty, `Open` reads the bucket's default
+encryption (`GetBucketEncryption`, permission
+`s3:GetEncryptionConfiguration`) and logs a warning with the code
+`s3.destination.bucket_unencrypted` if there is none. It never refuses to
+start; without the permission the check is skipped (debug log).
+
+Set `aws.serverSideEncryption` to `AES256`, `aws:kms` or `aws:kms:dsse` to
+request a mode explicitly, and `aws.sseKmsKeyId` to pick the KMS key for the
+two KMS modes. An explicit mode overrides the bucket default.
+
+Upgrading from v0.9.5 or earlier: those versions sent `AES256` on every
+write, whatever the bucket default was, so an SSE-KMS bucket default was
+silently replaced by SSE-S3 (#1047). To keep the old behavior, set
+`aws.serverSideEncryption: AES256`.
+
+### Partitioning (Kafka Connect S3 sink layout)
+
+`partitioner` selects the directory layout under `prefix`:
+
+| `partitioner` | Object key |
+| --- | --- |
+| `none` (default) | `<prefix>/<UnixNano>.<ext>` |
+| `default` | `<prefix>/<collection>/partition=<kafka.partition>/<UnixNano>.<ext>` |
+| `field` | `<prefix>/<collection>/<field>=<value>/.../<UnixNano>.<ext>` |
+| `time`, `hourly`, `daily` | `<prefix>/<collection>/<time formatted with partitioner.pathFormat>/<UnixNano>.<ext>` |
+
+`<collection>` is the `opencdc.collection` metadata, which `builtin:kafka`
+sets to the topic, so with `prefix: topics` the directories are the ones the
+Kafka Connect S3 sink writes, and tables or partition projections defined
+over them keep working. `partitioner.pathFormat` takes Kafka Connect's
+`path.format` syntax (numeric fields only), for example
+`'year'=YYYY/'month'=MM/'day'=dd/'hour'=HH`. `hourly` and `daily` are Kafka
+Connect's `HourlyPartitioner` and `DailyPartitioner`. Partition values are
+escaped the way Hive escapes path names (`/` becomes `%2F`).
+
+A batch is split into one object per directory. If one of those writes
+fails, the records before the first record of the failed object are
+acknowledged and the rest are nacked with the error: the pipeline stops,
+or, with a dead-letter queue configured, those records go to it. Nothing is
+acknowledged that is not stored. A restart delivers the nacked records
+again, and records of objects that were already written can then be stored
+twice (at-least-once). A record without the value its partitioner needs
+(no collection, no `kafka.partition`, no `opencdc.createdAt`, a missing or
+null field) is never written under an empty partition: it fails with the
+error code `s3.destination.partition_value`.
+
+Differences from Kafka Connect's `FieldPartitioner` that a reader of the
+layout can notice:
+
+- a null field fails the record (`s3.destination.partition_value`); Kafka
+  Connect writes it under `field=null`;
+- values are escaped as Hive escapes path names (`/` becomes `%2F`, `=`
+  becomes `%3D`, and so on); Kafka Connect writes them unescaped, so a
+  value with `/` there becomes extra directory levels;
+- numbers keep the text they have in a raw JSON payload (`5`, `5.0`,
+  `1e3` stay as written), and a number in structured data is written in its
+  shortest form (`5` for 5.0). Kafka Connect writes the Java string of the
+  converted value (`5.0` for a double, `1000.0` for `1e3`), so a double
+  field with a whole value can land in `field=5` here and `field=5.0`
+  there.
+
+`builtin:kafka` does not set `kafka.partition` yet, so `partitioner: default`
+needs it set by a processor until it does.<!-- /readmegen:description -->
+
+## Authentication
+
+There are two ways to authenticate.
+
+**Static keys.** Set both `aws.accessKeyId` and `aws.secretAccessKey` in the
+pipeline. They work with any `aws.endpoint`, as before. Setting only one of the
+two is an error (`connector.credentials_incomplete`); it never falls back to
+the host's identity.
+
+**Ambient credentials (the AWS default credential chain).** Leave both keys
+unset and the connector uses the Conduit host's AWS identity: environment
+variables, shared config and SSO, web identity (IRSA on EKS), the ECS task role
+or the EC2 instance role. Because a pipeline would then act as the Conduit host,
+this only works when the Conduit operator allows it in `conduit.yaml`:
+
+```yaml
+connectors:
+  ambient-credentials:
+    enabled: true
+    allow-resources: ["acme-ingest-prod"]            # exact bucket names, required
+    allow-endpoints: ["https://minio.internal:9000"] # only if aws.endpoint (or AWS_ENDPOINT_URL*) is set
+```
+
+Rules under ambient credentials:
+
+- The pipeline must use the built-in connector, `builtin:s3`. A standalone or
+  registry-installed copy of this connector gets no operator policy and refuses.
+- `aws.bucket` must be listed exactly. Access-point ARNs and aliases
+  (`arn:...`, `-s3alias`, `--ol-s3`, `--op-s3`, `--x-s3`, `.mrap`) are refused.
+- A custom endpoint, from `aws.endpoint`, `AWS_ENDPOINT_URL_S3`,
+  `AWS_ENDPOINT_URL` or a shared-config profile, must be https and listed
+  exactly. With no custom endpoint, the SDK's regional AWS endpoint is used.
+- Redirects to another host or to http are refused; link-local and metadata
+  addresses (for example `169.254.169.254`) are never dialed.
+- `aws.region` must contain only lower-case letters, digits and dashes.
+- AWS error text shown in the pipeline has role ARNs and account IDs removed;
+  the full text is in the Conduit log.
+
+Without the operator setting, a pipeline with no keys fails at configure time
+with `connector.ambient_credentials_disabled` and no AWS call is made.
+Credentials from the chain are resolved on the first request: a host with no
+credentials fails at `Open` (source) or on the first write (destination), and
+nothing is acknowledged. Scope the host role's IAM policy to the listed buckets;
+the allowlist does not replace it. See Conduit's
+[ambient credentials runbook](https://github.com/ConduitIO/conduit/blob/main/docs/operations/ambient-credentials.md).
+
+### Dialer supplied by the host
+
+When the host that runs the connector puts a dialer on the context of the call
+that builds the S3 client (`dialer.WithDialContext` from
+`github.com/conduitio/conduit-commons/dialer`), every network connection the
+connector opens goes through it: the S3 requests of the source and the
+destination, and the credential providers (STS for AssumeRole and web identity,
+SSO, EC2 instance metadata, the container credentials endpoint). The dialer is
+read once, when the client is built. Without one the connector behaves as
+before.
+
+With a host dialer the connector no longer applies its own dial-time address
+refusal, which only runs inside a `net.Dialer`; the host dialer decides which
+addresses it connects to. The redirect and endpoint checks stay in place. While
+a host dialer is in use, `AWS_DEFAULTS_MODE` is not applied.
+
+## Source Configuration Parameters
+
+<!-- readmegen:source.parameters.yaml -->
+```yaml
+version: 2.2
+pipelines:
+  - id: example
+    status: running
+    connectors:
+      - id: example
+        plugin: "s3"
+        type: source
+        settings:
+          # the AWS S3 bucket name.
+          # Type: string
+          # Required: yes
+          aws.bucket: ""
+          # the AWS S3 bucket region
+          # Type: string
+          # Required: yes
+          aws.region: ""
+          # AWS access key id. Optional, but must be set together with
+          # aws.secretAccessKey. When both are unset the connector uses the
+          # Conduit host's ambient AWS identity (the AWS SDK default credential
+          # chain: environment, shared config and SSO, web identity/IRSA, ECS
+          # and EC2 roles), but only if the Conduit operator enabled
+          # connectors.ambient-credentials and listed the bucket, and only as
+          # the built-in connector (builtin:s3). Otherwise the connector refuses
+          # with connector.ambient_credentials_disabled.
+          # Type: string
+          # Required: no
+          aws.accessKeyId: ""
+          # The endpoint to connect to. Set this when using an S3-compatible
+          # object store such as MinIO (for example http://localhost:9000).
+          # Leave empty to use the default AWS endpoints. The AWS_ENDPOINT_URL
+          # environment variable is also honored when this is empty. Note that
+          # an http:// endpoint sends every request, including the SigV4
+          # Authorization header that carries the access key ID, in the clear:
+          # use https:// for anything that is not on localhost.
+          # Type: string
+          # Required: no
+          aws.endpoint: ""
+          # Use path-style addressing (http://endpoint/bucket/key) instead of
+          # virtual-hosted addressing (http://bucket.endpoint/key). Set this to
+          # true when using an S3-compatible store that does not support
+          # virtual-hosted addressing. The default MinIO setup (started without
+          # MINIO_DOMAIN) is one: it ignores the bucket in the host name and
+          # takes the first path segment as the bucket instead. What comes back
+          # depends on the key: with a prefix configured the remaining segments
+          # are still a key, so PutObject fails with a 404 NoSuchBucket; without
+          # a prefix there is no key left and MinIO answers with a 400
+          # MalformedXML. Leave false for AWS S3.
+          # Type: bool
+          # Required: no
+          aws.pathStyle: "false"
+          # AWS secret access key. Optional, but must be set together with
+          # aws.accessKeyId. See aws.accessKeyId for ambient credentials.
+          # Type: string
+          # Required: no
+          aws.secretAccessKey: ""
+          # UNSAFE, can lose data. A multipart upload older than
+          # cdc.maxPendingUploadAge that the source cannot track is refused by
+          # default: the source stops with the error code
+          # s3.source.upload_past_max_age, because if the upload completes its
+          # object is missed. true logs it (code s3.source.stale_upload_ignored)
+          # and goes on; the object of such an upload is then silently not
+          # delivered.
+          # Type: bool
+          # Required: no
+          cdc.allowMissedUploads: "false"
+          # UNSAFE, loses deletes and updates. Change capture on a bucket
+          # without versioning reports a delete never and an overwrite as a
+          # create, so Open refuses such a bucket (and a bucket whose versioning
+          # cannot be read) with the error code s3.source.bucket_unversioned.
+          # Enable versioning on the bucket (needs s3:GetBucketVersioning to
+          # verify), or set this to true to accept that deletes are not captured
+          # and overwrites arrive as creates.
+          # Type: bool
+          # Required: no
+          cdc.allowUnversionedBucket: "false"
+          # The largest number of new objects delivered before they settle (the
+          # early set kept in every position, about 20 bytes per object). A
+          # bucket written faster than cdc.maxEarlyObjects / lookbackPeriod gets
+          # the excess up to lookbackPeriod later. Memory: positions take up to
+          # records in flight x (80 + key length + 20 x this) bytes. 0 delivers
+          # everything only once settled. At most 16384. The default delivers a
+          # burst of the SDK acceptance suite's maximum batch (10000) at once
+          # instead of deferring it for lookbackPeriod.
+          # Type: int
+          # Required: no
+          cdc.maxEarlyObjects: "16384"
+          # Multipart uploads initiated longer ago than this are not tracked (an
+          # abandoned upload would otherwise occupy a slot forever). One that
+          # cannot be tracked and reaches this age stops the source with the
+          # error code s3.source.upload_past_max_age, because its object would
+          # be missed if it completed; abort it, add an
+          # AbortIncompleteMultipartUpload lifecycle rule with
+          # DaysAfterInitiation at most this, raise this, or set
+          # cdc.allowMissedUploads. Must be at least lookbackPeriod.
+          # Type: duration
+          # Required: no
+          cdc.maxPendingUploadAge: "24h"
+          # The memory budget, in bytes, for the settled objects one poll
+          # delivers (a catch-up after downtime continues on the next poll).
+          # Type: int
+          # Required: no
+          cdc.maxSettledBytesPerPoll: "67108864"
+          # The largest number of long-running multipart uploads tracked in a
+          # position. When more run at once, the oldest untracked one delays
+          # settling until a slot frees up. At most 10000.
+          # Type: int
+          # Required: no
+          cdc.maxTrackedUploads: "256"
+          # Track in-progress multipart uploads, so that an upload running
+          # longer than lookbackPeriod is not missed (AWS stamps the completed
+          # object with the time the upload started). Needs
+          # s3:ListBucketMultipartUploads. UNSAFE when false, can lose data:
+          # such an upload is silently missed. Open refuses false with the error
+          # code s3.source.multipart_hold_disabled unless cdc.allowMissedUploads
+          # is true too.
+          # Type: bool
+          # Required: no
+          cdc.multipartHold: "true"
+          # The late-visibility tolerance of change capture. An object is
+          # "settled" once it is older than this (by the store's clock); the
+          # source assumes that no object becomes visible in listings later than
+          # this after its LastModified (replication lag, a slow PUT and clock
+          # skew between store nodes must stay below it; multipart uploads are
+          # tracked separately). New objects are delivered at once while they
+          # fit cdc.maxEarlyObjects, the rest when they settle, so this is also
+          # the maximum extra latency on a busy bucket. Positions resume exactly
+          # whatever the value. 30s or more is supported; 1s to 29s is
+          # deprecated (a warning; rejected in a later release); 0 is accepted
+          # but lossy for late-visible objects; above 24h is rejected.
+          # Type: duration
+          # Required: no
+          lookbackPeriod: "5m"
+          # polling period for the CDC mode, formatted as a time.Duration
+          # string.
+          # Type: duration
+          # Required: no
+          pollingPeriod: "1s"
+          # the S3 key prefix.
+          # Type: string
+          # Required: no
+          prefix: ""
+          # Maximum delay before an incomplete batch is read from the source. 0
+          # returns what is already queued without waiting.
+          # Type: duration
+          # Required: no
+          sdk.batch.delay: "0s"
+          # Maximum size of batch before it gets read from the source.
+          # Type: int
+          # Required: no
+          sdk.batch.size: "0"
+          # Specifies whether to use a schema context name. If set to false, no
+          # schema context name will be used, and schemas will be saved with the
+          # subject name specified in the connector (not safe because of name
+          # conflicts).
+          # Type: bool
+          # Required: no
+          sdk.schema.context.enabled: "true"
+          # Schema context name to be used. Used as a prefix for all schema
+          # subject names. If empty, defaults to the connector ID.
+          # Type: string
+          # Required: no
+          sdk.schema.context.name: ""
+          # Whether to extract and encode the record key with a schema.
+          # Type: bool
+          # Required: no
+          sdk.schema.extract.key.enabled: "false"
+          # The subject of the key schema. If the record metadata contains the
+          # field "opencdc.collection" it is prepended to the subject name and
+          # separated with a dot.
+          # Type: string
+          # Required: no
+          sdk.schema.extract.key.subject: "key"
+          # Whether to extract and encode the record payload with a schema.
+          # Type: bool
+          # Required: no
+          sdk.schema.extract.payload.enabled: "false"
+          # The subject of the payload schema. If the record metadata contains
+          # the field "opencdc.collection" it is prepended to the subject name
+          # and separated with a dot.
+          # Type: string
+          # Required: no
+          sdk.schema.extract.payload.subject: "payload"
+          # The type of the payload schema.
+          # Type: string
+          # Required: no
+          sdk.schema.extract.type: "avro"
+```
+<!-- /readmegen:source.parameters.yaml -->
+
+## Destination Configuration Parameters
+
+<!-- readmegen:destination.parameters.yaml -->
+```yaml
+version: 2.2
+pipelines:
+  - id: example
+    status: running
+    connectors:
+      - id: example
+        plugin: "s3"
+        type: destination
+        settings:
+          # the AWS S3 bucket name.
+          # Type: string
+          # Required: yes
+          aws.bucket: ""
+          # the AWS S3 bucket region
+          # Type: string
+          # Required: yes
+          aws.region: ""
+          # The destination format: "json" (one OpenCDC-shaped JSON object per
+          # line), "parquet", or "bytearray" (the payload bytes of every record
+          # followed by format.bytearray.separator; Kafka Connect's
+          # ByteArrayFormat, and with format.bytearray.extension set to .json
+          # the bytes Kafka Connect's JsonFormat writes for JSON values).
+          # bytearray fails a record without a payload (a delete or a Kafka
+          # tombstone) or with an empty one (indistinguishable from a tombstone)
+          # with the error s3.destination.null_value; json fails a record that
+          # is not valid UTF-8 with s3.destination.invalid_utf8.
+          # Type: string
+          # Required: yes
+          format: ""
+          # AWS access key id. Optional, but must be set together with
+          # aws.secretAccessKey. When both are unset the connector uses the
+          # Conduit host's ambient AWS identity (the AWS SDK default credential
+          # chain: environment, shared config and SSO, web identity/IRSA, ECS
+          # and EC2 roles), but only if the Conduit operator enabled
+          # connectors.ambient-credentials and listed the bucket, and only as
+          # the built-in connector (builtin:s3). Otherwise the connector refuses
+          # with connector.ambient_credentials_disabled.
+          # Type: string
+          # Required: no
+          aws.accessKeyId: ""
+          # The endpoint to connect to. Set this when using an S3-compatible
+          # object store such as MinIO (for example http://localhost:9000).
+          # Leave empty to use the default AWS endpoints. The AWS_ENDPOINT_URL
+          # environment variable is also honored when this is empty. Note that
+          # an http:// endpoint sends every request, including the SigV4
+          # Authorization header that carries the access key ID, in the clear:
+          # use https:// for anything that is not on localhost.
+          # Type: string
+          # Required: no
+          aws.endpoint: ""
+          # Use path-style addressing (http://endpoint/bucket/key) instead of
+          # virtual-hosted addressing (http://bucket.endpoint/key). Set this to
+          # true when using an S3-compatible store that does not support
+          # virtual-hosted addressing. The default MinIO setup (started without
+          # MINIO_DOMAIN) is one: it ignores the bucket in the host name and
+          # takes the first path segment as the bucket instead. What comes back
+          # depends on the key: with a prefix configured the remaining segments
+          # are still a key, so PutObject fails with a 404 NoSuchBucket; without
+          # a prefix there is no key left and MinIO answers with a 400
+          # MalformedXML. Leave false for AWS S3.
+          # Type: bool
+          # Required: no
+          aws.pathStyle: "false"
+          # AWS secret access key. Optional, but must be set together with
+          # aws.accessKeyId. See aws.accessKeyId for ambient credentials.
+          # Type: string
+          # Required: no
+          aws.secretAccessKey: ""
+          # Server-side encryption to request for every object written: AES256
+          # (SSE-S3), aws:kms (SSE-KMS) or aws:kms:dsse (DSSE-KMS). Leave empty
+          # to send no encryption header, so the bucket's default encryption
+          # applies (on AWS every bucket encrypts with SSE-S3 by default; an
+          # S3-compatible store may store the object unencrypted). An explicit
+          # value overrides the bucket default: setting AES256 on a bucket whose
+          # default is SSE-KMS stores objects with SSE-S3 instead.
+          # Type: string
+          # Required: no
+          aws.serverSideEncryption: ""
+          # The KMS key ID, key ARN, alias name or alias ARN to encrypt objects
+          # with. Only valid when aws.serverSideEncryption is aws:kms or
+          # aws:kms:dsse; when empty with those modes, S3 uses the bucket's
+          # default KMS key, or the AWS managed key aws/s3.
+          # Type: string
+          # Required: no
+          aws.sseKmsKeyId: ""
+          # Compression of the objects: none or gzip for json and bytearray
+          # (gzip appends .gz to the extension), none, gzip or snappy (the
+          # column codec) for parquet. Empty means the format's default: none
+          # for json and bytearray, gzip for parquet.
+          # Type: string
+          # Required: no
+          compression: ""
+          # Send If-None-Match: * with every PutObject, so that the store
+          # refuses to replace an existing object (error
+          # s3.destination.key_exists) instead of silently overwriting one whose
+          # records were already acknowledged. Object keys are unique by
+          # construction; this makes any collision fail loudly (a 412 can also
+          # be the AWS SDK retrying this writer's own write after a lost
+          # response: then the redelivered records are a duplicate, never a
+          # loss). Tested on MinIO; AWS S3 documents support. Set to false for a
+          # store that answers with
+          # s3.destination.conditional_writes_unsupported. A store that silently
+          # ignores the header writes unconditionally, without a warning.
+          # Type: bool
+          # Required: no
+          conditionalWrites: "true"
+          # File extension of objects written by format bytearray, with or
+          # without the leading dot.
+          # Type: string
+          # Required: no
+          format.bytearray.extension: ".bin"
+          # Written after every record by format bytearray. The escapes \n, \r,
+          # \t and \\ are resolved. The separator is not escaped inside
+          # payloads, so a payload that contains it cannot be split back
+          # unambiguously (as with Kafka Connect's ByteArrayFormat); pick a
+          # separator the data cannot contain, or use json or parquet.
+          # Type: string
+          # Required: no
+          format.bytearray.separator: "\n"
+          # The directory layout under the prefix (<name> is the object name,
+          # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
+          # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
+          # the directories of the Kafka Connect S3 sink's partitioners, under
+          # <prefix>/<collection>/ (the collection is the opencdc.collection
+          # metadata, the topic for records from builtin:kafka): "default" adds
+          # partition=<kafka.partition metadata>, "field" adds <field>=<value>
+          # per field in partitioner.fields, "time" adds the record time
+          # formatted with partitioner.pathFormat, "hourly" and "daily" are
+          # "time" with Kafka Connect's hourly and daily patterns. A batch is
+          # split into one object per directory. A record that lacks the value
+          # its partitioner needs is not written: it fails with the error code
+          # s3.destination.partition_value.
+          # Type: string
+          # Required: no
+          partitioner: "none"
+          # The width of a time partition for partitioner "time", at least 1s
+          # (Kafka Connect: partition.duration.ms). The record time is floored
+          # to a multiple of it in partitioner.timezone.
+          # Type: duration
+          # Required: no
+          partitioner.duration: "0s"
+          # Comma-separated payload fields for partitioner "field", dots for
+          # nested fields (Kafka Connect: partition.field.name). The payload
+          # must be structured data or a raw JSON object.
+          # Type: string
+          # Required: no
+          partitioner.fields: ""
+          # The directory pattern for partitioner "time", in Kafka Connect's
+          # path.format syntax: yyyy or YYYY, MM, dd, HH, mm, ss, and quoted
+          # literal text, for example 'year'=YYYY/'month'=MM/'day'=dd/'hour'=HH.
+          # Text fields (MMM) are not supported.
+          # Type: string
+          # Required: no
+          partitioner.pathFormat: ""
+          # Where the time partitioners take the time from: "record" (the
+          # opencdc.createdAt metadata, the Kafka record timestamp for
+          # builtin:kafka), "recordField" (the payload field in
+          # partitioner.timestampField: epoch milliseconds, an RFC 3339 string
+          # or a time) or "wallclock" (the time of the write; a redelivered
+          # record can land in a later directory).
+          # Type: string
+          # Required: no
+          partitioner.timestampExtractor: "record"
+          # The payload field for timestampExtractor "recordField", dots for
+          # nested fields (Kafka Connect: timestamp.field).
+          # Type: string
+          # Required: no
+          partitioner.timestampField: ""
+          # The IANA time zone the time partitioners floor and format in.
+          # Type: string
+          # Required: no
+          partitioner.timezone: "UTC"
+          # the S3 key prefix.
+          # Type: string
+          # Required: no
+          prefix: ""
+          # Maximum delay before an incomplete batch is written to the
+          # destination.
+          # Type: duration
+          # Required: no
+          sdk.batch.delay: "1s"
+          # Maximum size of batch before it gets written to the destination.
+          # Type: int
+          # Required: no
+          sdk.batch.size: "1000"
+          # Allow bursts of at most X records (0 or less means that bursts are
+          # not limited). Only takes effect if a rate limit per second is set.
+          # Note that if `sdk.batch.size` is bigger than `sdk.rate.burst`, the
+          # effective batch size will be equal to `sdk.rate.burst`.
+          # Type: int
+          # Required: no
+          sdk.rate.burst: "0"
+          # Maximum number of records written per second (0 means no rate
+          # limit).
+          # Type: float
+          # Required: no
+          sdk.rate.perSecond: "0"
+          # The format of the output record. See the Conduit documentation for a
+          # full list of supported formats
+          # (https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format).
+          # Type: string
+          # Required: no
+          sdk.record.format: "opencdc/json"
+          # Options to configure the chosen output record format. Options are
+          # normally key=value pairs separated with comma (e.g.
+          # opt1=val2,opt2=val2), except for the `template` record format, where
+          # options are a Go template.
+          # Type: string
+          # Required: no
+          sdk.record.format.options: ""
+          # Whether to extract and decode the record key with a schema.
+          # Type: bool
+          # Required: no
+          sdk.schema.extract.key.enabled: "true"
+          # Whether to extract and decode the record payload with a schema.
+          # Type: bool
+          # Required: no
+          sdk.schema.extract.payload.enabled: "true"
+```
+<!-- /readmegen:destination.parameters.yaml -->
+
+### Finding an object named in a log line
+
+Log lines and errors never print an object key, a position or a record value:
+an object key is the record key, and the destination builds keys from partition
+values of the record. They carry `key_hash` (and `dir_hash`, `position_hash`
+for positions), a salted digest that is the same for the same value within one
+process, so lines about one object can be matched. The salt is random per
+process, so a hash cannot be turned back into a key, by design.
+
+To find the object a line is about, use the identifiers S3 assigned, which
+are opaque and do not contain record data: log lines also carry `version_id`
+(CDC) or `upload_id` (multipart uploads). Resolve them with your own
+credentials:
+
+```sh
+aws s3api list-multipart-uploads --bucket <bucket> --prefix <prefix>   # upload_id -> Key
+aws s3api list-object-versions   --bucket <bucket> --prefix <prefix>   # version_id -> Key
+```
+
+There is deliberately no setting that makes the connector print keys.
+
+### How to build it
+
+Run `make`.
+
+### Testing
+
+Run `make test` to run all the tests. You must set the environment variables (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_REGION`)
+before you run all the tests. If not set, the tests that use these variables will be ignored.
+
+### Known Limitations
+
+* If a pipeline restarts during the snapshot, then the connector will start scanning the objects from the beginning of
+  the bucket, which could result in duplications.
+
+![scarf pixel](https://static.scarf.sh/a.png?x-pxid=191ed0af-67f7-4462-9fc0-13d1cb8e463c)

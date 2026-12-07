@@ -1,0 +1,211 @@
+// Copyright © 2022 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package destination
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/conduitio/conduit-connector-s3/config"
+	"github.com/conduitio/conduit-connector-s3/destination/format"
+	"github.com/conduitio/conduit-connector-s3/destination/partitioner"
+	sdk "github.com/conduitio/conduit-connector-sdk"
+)
+
+const (
+	// ConfigKeyFormat is the config name for destination format.
+	ConfigKeyFormat = "format"
+
+	// ConfigKeyServerSideEncryption is the config name for the server-side
+	// encryption mode sent with every PutObject.
+	ConfigKeyServerSideEncryption = "aws.serverSideEncryption"
+
+	// ConfigKeySSEKMSKeyID is the config name for the KMS key used with
+	// aws:kms or aws:kms:dsse server-side encryption.
+	ConfigKeySSEKMSKeyID = "aws.sseKmsKeyId"
+)
+
+// Server-side encryption modes accepted by aws.serverSideEncryption. The empty
+// value sends no encryption header.
+const (
+	SSENone      = ""
+	SSEAES256    = "AES256"
+	SSEKMS       = "aws:kms"
+	SSEKMSDSSE   = "aws:kms:dsse"
+	sseModesHelp = `"" (bucket default), "AES256", "aws:kms" or "aws:kms:dsse"`
+)
+
+// Config represents S3 configuration with Destination specific configurations
+type Config struct {
+	sdk.DefaultDestinationMiddleware
+	config.Config
+
+	// The destination format: "json" (one OpenCDC-shaped JSON object per
+	// line), "parquet", or "bytearray" (the payload bytes of every record
+	// followed by format.bytearray.separator; Kafka Connect's ByteArrayFormat,
+	// and with format.bytearray.extension set to .json the bytes Kafka
+	// Connect's JsonFormat writes for JSON values). bytearray fails a record
+	// without a payload (a delete or a Kafka tombstone) or with an empty one
+	// (indistinguishable from a tombstone) with the error
+	// s3.destination.null_value; json fails a record that is not valid UTF-8
+	// with s3.destination.invalid_utf8.
+	Format format.Format `validate:"required,inclusion=parquet|json|bytearray"`
+	// Written after every record by format bytearray. The escapes \n, \r,
+	// \t and \\ are resolved. The separator is not escaped inside payloads,
+	// so a payload that contains it cannot be split back unambiguously
+	// (as with Kafka Connect's ByteArrayFormat); pick a separator the data
+	// cannot contain, or use json or parquet.
+	BytearraySeparator string `json:"format.bytearray.separator" default:"\\n"`
+	// File extension of objects written by format bytearray, with or without
+	// the leading dot.
+	BytearrayExtension string `json:"format.bytearray.extension" default:".bin"`
+	// Compression of the objects: none or gzip for json and bytearray (gzip
+	// appends .gz to the extension), none, gzip or snappy (the column codec)
+	// for parquet. Empty means the format's default: none for json and
+	// bytearray, gzip for parquet.
+	Compression string `json:"compression"`
+
+	// Server-side encryption to request for every object written: AES256
+	// (SSE-S3), aws:kms (SSE-KMS) or aws:kms:dsse (DSSE-KMS). Leave empty to
+	// send no encryption header, so the bucket's default encryption applies
+	// (on AWS every bucket encrypts with SSE-S3 by default; an S3-compatible
+	// store may store the object unencrypted). An explicit value overrides the
+	// bucket default: setting AES256 on a bucket whose default is SSE-KMS
+	// stores objects with SSE-S3 instead.
+	ServerSideEncryption string `json:"aws.serverSideEncryption"`
+	// The KMS key ID, key ARN, alias name or alias ARN to encrypt objects
+	// with. Only valid when aws.serverSideEncryption is aws:kms or
+	// aws:kms:dsse; when empty with those modes, S3 uses the bucket's default
+	// KMS key, or the AWS managed key aws/s3.
+	SSEKMSKeyID string `json:"aws.sseKmsKeyId"`
+	// Send If-None-Match: * with every PutObject, so that the store refuses
+	// to replace an existing object (error s3.destination.key_exists) instead
+	// of silently overwriting one whose records were already acknowledged.
+	// Object keys are unique by construction; this makes any collision fail
+	// loudly (a 412 can also be the AWS SDK retrying this writer's own
+	// write after a lost response: then the redelivered records are a
+	// duplicate, never a loss). Tested on MinIO; AWS S3 documents support. Set
+	// to false for a store that answers with
+	// s3.destination.conditional_writes_unsupported. A store that silently
+	// ignores the header writes unconditionally, without a warning.
+	ConditionalWrites bool `json:"conditionalWrites" default:"true"`
+	// The directory layout under the prefix (<name> is the object name,
+	// <UnixNano>-<writer id>-<counter>). "none" writes every batch to
+	// <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
+	// the directories of the Kafka Connect S3 sink's partitioners, under
+	// <prefix>/<collection>/ (the collection is the opencdc.collection
+	// metadata, the topic for records from builtin:kafka): "default" adds
+	// partition=<kafka.partition metadata>, "field" adds <field>=<value> per
+	// field in partitioner.fields, "time" adds the record time formatted with
+	// partitioner.pathFormat, "hourly" and "daily" are "time" with Kafka
+	// Connect's hourly and daily patterns. A batch is split into one object per
+	// directory. A record that lacks the value its partitioner needs is not
+	// written: it fails with the error code s3.destination.partition_value.
+	Partitioner string `json:"partitioner" default:"none" validate:"inclusion=none|default|field|time|hourly|daily"`
+	// Comma-separated payload fields for partitioner "field", dots for nested
+	// fields (Kafka Connect: partition.field.name). The payload must be
+	// structured data or a raw JSON object.
+	PartitionerFields []string `json:"partitioner.fields"`
+	// The directory pattern for partitioner "time", in Kafka Connect's
+	// path.format syntax: yyyy or YYYY, MM, dd, HH, mm, ss, and quoted literal
+	// text, for example 'year'=YYYY/'month'=MM/'day'=dd/'hour'=HH. Text fields
+	// (MMM) are not supported.
+	PartitionerPathFormat string `json:"partitioner.pathFormat"`
+	// The width of a time partition for partitioner "time", at least 1s
+	// (Kafka Connect: partition.duration.ms). The record time is floored to a
+	// multiple of it in partitioner.timezone.
+	PartitionerDuration time.Duration `json:"partitioner.duration"`
+	// The IANA time zone the time partitioners floor and format in.
+	PartitionerTimezone string `json:"partitioner.timezone" default:"UTC"`
+	// Where the time partitioners take the time from: "record" (the
+	// opencdc.createdAt metadata, the Kafka record timestamp for
+	// builtin:kafka), "recordField" (the payload field in
+	// partitioner.timestampField: epoch milliseconds, an RFC 3339 string or a
+	// time) or "wallclock" (the time of the write; a redelivered record can
+	// land in a later directory).
+	PartitionerTimestampExtractor string `json:"partitioner.timestampExtractor" default:"record" validate:"inclusion=record|recordField|wallclock"`
+	// The payload field for timestampExtractor "recordField", dots for nested
+	// fields (Kafka Connect: timestamp.field).
+	PartitionerTimestampField string `json:"partitioner.timestampField"`
+}
+
+// PartitionerConfig returns the partitioner settings.
+func (c *Config) PartitionerConfig() partitioner.Config {
+	return partitioner.Config{
+		Kind:               c.Partitioner,
+		Fields:             c.PartitionerFields,
+		PathFormat:         c.PartitionerPathFormat,
+		Duration:           c.PartitionerDuration,
+		Timezone:           c.PartitionerTimezone,
+		TimestampExtractor: c.PartitionerTimestampExtractor,
+		TimestampField:     c.PartitionerTimestampField,
+	}
+}
+
+// Encoder builds the encoder from the format settings. Errors name the config
+// path and the fix.
+func (c *Config) Encoder() (format.Encoder, error) {
+	return format.NewEncoder(c.Format, c.BytearraySeparator, c.BytearrayExtension, format.Compression(c.Compression))
+}
+
+// Validate implements sdk.Validatable: the SDK calls it automatically after
+// configuration parsing. It runs the middleware validations and the ones the
+// parameter specifications cannot express, such as the aws.endpoint URL shape and
+// the both-or-neither rule for the static AWS credentials.
+func (c *Config) Validate(ctx context.Context) error {
+	if err := c.DefaultDestinationMiddleware.Validate(ctx); err != nil {
+		return err
+	}
+	if err := config.ValidateEndpoint(c.AWSEndpoint); err != nil {
+		return err
+	}
+	if _, err := partitioner.New(c.PartitionerConfig()); err != nil {
+		return err
+	}
+	if _, err := c.Encoder(); err != nil {
+		return err
+	}
+	if err := c.validateEncryption(); err != nil {
+		return err
+	}
+	return c.ValidateAuth(ctx)
+}
+
+// validateEncryption checks aws.serverSideEncryption and aws.sseKmsKeyId. A
+// KMS key without a KMS mode is rejected rather than ignored: the user asked
+// for a specific key, and silently writing objects without it would be the
+// same kind of downgrade as #1047.
+func (c *Config) validateEncryption() error {
+	switch c.ServerSideEncryption {
+	case SSENone, SSEAES256, SSEKMS, SSEKMSDSSE:
+	default:
+		return fmt.Errorf("%s: unsupported value %q, must be one of %s: %w",
+			ConfigKeyServerSideEncryption, c.ServerSideEncryption, sseModesHelp, config.ErrInvalidParameterValue)
+	}
+	if strings.TrimSpace(c.SSEKMSKeyID) != c.SSEKMSKeyID {
+		// A key id with surrounding whitespace is never valid, and trimming
+		// silently would hide a copy-paste error in a security setting.
+		return fmt.Errorf("%s: %q has leading or trailing whitespace; remove it: %w",
+			ConfigKeySSEKMSKeyID, c.SSEKMSKeyID, config.ErrInvalidParameterValue)
+	}
+	if c.SSEKMSKeyID != "" && c.ServerSideEncryption != SSEKMS && c.ServerSideEncryption != SSEKMSDSSE {
+		return fmt.Errorf("%s is set but %s is %q: a KMS key is only used with aws:kms or aws:kms:dsse (set %s to aws:kms, or remove %s): %w",
+			ConfigKeySSEKMSKeyID, ConfigKeyServerSideEncryption, c.ServerSideEncryption,
+			ConfigKeyServerSideEncryption, ConfigKeySSEKMSKeyID, config.ErrInvalidParameterValue)
+	}
+	return nil
+}

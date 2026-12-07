@@ -1,0 +1,70 @@
+name: test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Test
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION: us-west-2
+          AWS_S3_BUCKET: conduit-tests
+          # This job has real AWS credentials: opt in to the tests that write
+          # to real AWS S3 (they skip without it, so local runs never do).
+          S3_ALLOW_REAL_AWS: "1"
+        run: make test GOTEST_FLAGS="-v -count=1"
+
+  minio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Start MinIO
+        run: docker compose -f test/docker-compose.yml up -d --wait
+
+      # MINIO_ENDPOINT, not AWS_ENDPOINT_URL: the AWS SDK reads AWS_ENDPOINT_URL
+      # itself (aws-sdk-go-v2 config/env_config.go -> cfg.BaseEndpoint), so
+      # setting it here would redirect the client to MinIO whether or not the
+      # connector's own aws.endpoint configuration works -- the tests would
+      # pass even with that plumbing deleted. MINIO_ENDPOINT only ever reaches
+      # the connector through its config, so this job actually exercises it.
+      # The tests fail if AWS_ENDPOINT_URL is set in the environment.
+      #
+      # Both packages run in a single invocation, mirroring
+      # `make test-integration-s3`.
+      - name: Test against MinIO
+        env:
+          AWS_ACCESS_KEY_ID: conduitminio
+          AWS_SECRET_ACCESS_KEY: conduitminiosecret
+          AWS_S3_BUCKET: conduit-s3-minio-test
+          AWS_REGION: us-east-1
+          MINIO_ENDPOINT: http://localhost:9000
+        run: go test -race -count=1 -p 1 -run '^(TestS3MinIO.*|TestS3Parquet|TestSource_.*|TestMinIO_.*)$' ./destination ./source
+
+      - name: Stop MinIO
+        if: always()
+        run: docker compose -f test/docker-compose.yml down
+
+      # Ambient credentials (AWS default chain under the Conduit operator
+      # policy) against a separate TLS MinIO on an ephemeral port. The script
+      # brings its own compose project up and down; no AWS account is used.
+      - name: Test ambient credentials against TLS MinIO
+        run: make test-integration-ambient
