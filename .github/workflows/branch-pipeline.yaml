@@ -1,0 +1,153 @@
+name: branch-pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - release-*
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test with Coverage
+    runs-on: ubuntu-latest
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.26'
+
+    - name: Check out code
+      uses: actions/checkout@v7
+
+    - name: Install dependencies
+      run: |
+        go mod download
+
+    - name: Run Unit tests
+      run: |
+        make test
+
+    - name: Install goveralls
+      run: go install github.com/mattn/goveralls@latest
+
+    - name: Send coverage
+      env:
+        COVERALLS_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
+      run: goveralls -coverprofile=coverage.txt -service=github
+
+  build:
+    name: Build and push Docker image
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        token: ${{ secrets.GH_TOKEN }}
+
+    - name: Check for [skip ci] in commit message
+      id: check_skip_ci
+      # The message goes through the environment, never straight into the script.
+      # Interpolating it inline pastes arbitrary commit text into the shell: a
+      # message containing a quote breaks the condition outright, and one crafted
+      # with a command substitution would execute on the runner.
+      env:
+        HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+      run: |
+        if [[ "$HEAD_COMMIT_MESSAGE" =~ \[skip\ ci\] ]]; then
+          echo "CI skip detected, exiting."
+          exit 0
+        fi
+
+    - name: Generate tag
+      id: get_tag
+      run: |
+        if [ "${GITHUB_REF##*/}" = "main" ]; then
+          TAG_NAME="latest"
+        else
+          BRANCH_NAME="${GITHUB_REF#refs/heads/}"
+          VERSION="${BRANCH_NAME#release-}"
+          # %Y prefix is required: SemVer forbids leading zeros in numeric
+          # pre-release identifiers, so a bare %m%d%H%M produces an unparseable
+          # tag for every build in January-September (e.g. 09121529).
+          TS=$(date '+%Y%m%d%H%M')
+          # Highest released tag on this minor line, e.g. v2.0.0 / v2.0.7 for
+          # release-2.0. The previous pattern "^v${VERSION}\\.$" ended in a literal
+          # dot, so it matched nothing and the patch-increment branch below was
+          # unreachable: every build on a release branch produced a .0 candidate,
+          # even after .0 had shipped.
+          LARGEST_TAG=$(git tag --sort=-v:refname | grep -E "^v${VERSION}\.[0-9]+$" | head -n 1)
+          if [ -z "$LARGEST_TAG" ]; then
+            # No existing tag found, use version from branch name with .0 patch version
+            TAG_NAME="v${VERSION}.0-rc.${TS}.${GITHUB_SHA::7}"
+          else
+            # Extract and increment patch version from existing tag.
+            # This regex handles both final tags (v1.2.3) and pre-release tags (v1.2.3-rc1)
+            if [[ $LARGEST_TAG =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+              MAJOR=${BASH_REMATCH[1]}
+              MINOR=${BASH_REMATCH[2]}
+              PATCH=${BASH_REMATCH[3]}
+              NEW_PATCH=$((PATCH + 1))
+              TAG_NAME="v${MAJOR}.${MINOR}.${NEW_PATCH}-rc.${TS}.${GITHUB_SHA::7}"
+            else
+              # Fallback if tag format is unexpected
+              TAG_NAME="${LARGEST_TAG}-rc.${TS}.${GITHUB_SHA::7}"
+            fi
+          fi
+        fi
+        echo "TAG_NAME=$TAG_NAME" >> $GITHUB_ENV
+
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v4
+
+    - name: Docker Setup Buildx
+      id: buildx
+      uses: docker/setup-buildx-action@v4
+      with:
+        platforms: linux/amd64,linux/arm64
+
+    - name: Docker Login
+      uses: docker/login-action@v4
+      with:
+        username: ${{ vars.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_TOKEN }}
+
+    - name: GitHub Login
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.repository_owner }}
+        password: ${{ secrets.GH_TOKEN }}
+
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v7
+      with:
+        file: ./Dockerfile
+        context: .
+        push: true
+        tags: |
+          ${{ vars.DOCKER_USERNAME }}/valkey-operator:${{ env.TAG_NAME }}
+          ghcr.io/${{ github.repository_owner }}/valkey-operator:${{ env.TAG_NAME }}
+        platforms: linux/amd64,linux/arm64
+
+    - name: Update Chart.yaml appVersion
+      run: |
+        sed -i "s/^appVersion:.*/appVersion: \"${TAG_NAME}\"/" charts/valkey-operator/Chart.yaml
+
+    - name: Commit and push Chart.yaml update
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add charts/valkey-operator/Chart.yaml
+        # Push only a new commit. With nothing to commit, pushing the checked-out
+        # commit fails as soon as another merge has moved the branch during the
+        # image build.
+        if ! git diff --cached --quiet; then
+          git commit -m "chore: update Helm chart appVersion to ${TAG_NAME} [skip ci]"
+          git push origin HEAD
+        fi
