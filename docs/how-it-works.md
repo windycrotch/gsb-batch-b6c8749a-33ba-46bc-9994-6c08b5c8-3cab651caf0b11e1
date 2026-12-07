@@ -146,7 +146,7 @@ No HTTP probe and no application test is added.
 
 If a step fails, the whole stack goes back to the last restore point: that of the last verified step, or the initial one if the first step fails. Files, images and volumes are restored, then verified again. If GitLab fails at its sixth stop, it stays at the fifth, already verified and running, and the next run starts from there. A step is never left half applied.
 
-If Palier is stopped in the middle of a run, it resumes it at restart: the stack goes back to the last verified step.
+If Palier is stopped in the middle of a run, it resumes it at restart: the stack goes back to the last verified step. If it was stopped before any step changed the stack, it leaves the stack alone and ends the run abandoned. This holds even when the recovery itself is interrupted: the next start finds the same run, puts the stack back at the same checkpoint, and ends it once — it does not rebuild the containers or write the volumes again.
 
 Palier does not insist. After a run that did not pass, it applies nothing on that stack on its own for a day, whatever the plan has become and even if Palier restarts. After three rollbacks in a row, or one rollback that did not pass, it stops until a run passes: `palier apply` or the Apply button, once the stack is in order. `palier status` and the stack page say why.
 

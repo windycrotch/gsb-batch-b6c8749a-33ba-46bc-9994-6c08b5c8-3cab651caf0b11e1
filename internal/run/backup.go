@@ -197,9 +197,6 @@ func (e *Engine) archive(ctx context.Context, id int64, st *inventory.Stack, s *
 	if err := e.ensureHelper(ctx); err != nil {
 		return err
 	}
-	if err := e.modified(id); err != nil {
-		return err
-	}
 	stopped := dependencyOrder(st, append([]string{s.Name}, clientsOf(st, s.Name)...))
 	slices.Reverse(stopped)
 	e.event(id, "stopping %s to archive the volumes of %s", strings.Join(stopped, ", "), s.Name)

@@ -69,12 +69,18 @@ func (e *Engine) snapshot(ctx context.Context, id int64, st *inventory.Stack, cp
 	if _, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"stop"}, reversed...)...); err != nil {
 		return err
 	}
+	// Whatever happens to the copies, the stack is started again: a failed copy must not leave the services down.
+	start := func() error {
+		e.event(id, "starting %s", strings.Join(ordered, ", "))
+		_, err := compose.Run(context.WithoutCancel(ctx), e.DockerHost, cp.Project, append([]string{"start"}, ordered...)...)
+		return err
+	}
 	for _, s := range targets {
 		copies, _ := dataMounts(s)
 		for i, snap := range copies {
 			snap.Volume = fmt.Sprintf("palier-run%d-step%d-%s-%d", id, cp.Step, s.Name, i)
 			if err := e.Docker.Post(ctx, "/volumes/create", map[string]any{"Name": snap.Volume, "Labels": map[string]string{"palier.run": fmt.Sprint(id)}}, nil); err != nil {
-				return err
+				return errors.Join(err, start())
 			}
 			cp.Snapshots = append(cp.Snapshots, snap)
 			skip := ""
@@ -90,12 +96,12 @@ func (e *Engine) snapshot(ctx context.Context, id int64, st *inventory.Stack, cp
 				err, skip = nil, "single file"
 			}
 			if err != nil {
-				return fmt.Errorf("copying %s (%s): %w", s.Name, snap.Mount.Destination, err)
+				return errors.Join(fmt.Errorf("copying %s (%s): %w", s.Name, snap.Mount.Destination, err), start())
 			}
 			if skip != "" {
 				cp.Snapshots = cp.Snapshots[:len(cp.Snapshots)-1]
 				if err := e.Docker.Delete(ctx, "/volumes/"+snap.Volume); err != nil {
-					return err
+					return errors.Join(err, start())
 				}
 				if single {
 					e.event(id, "%s: %s is a single file, not copied", s.Name, snap.Mount.Destination)
@@ -113,11 +119,9 @@ func (e *Engine) snapshot(ctx context.Context, id int64, st *inventory.Stack, cp
 	}
 	cp.SnapshotsDone = true
 	if err := e.save(id, cp); err != nil {
-		return err
+		return errors.Join(err, start())
 	}
-	e.event(id, "starting %s", strings.Join(ordered, ", "))
-	_, err := compose.Run(ctx, e.DockerHost, cp.Project, append([]string{"start"}, ordered...)...)
-	return err
+	return start()
 }
 
 func (e *Engine) ensureHelper(ctx context.Context) error {

@@ -67,7 +67,7 @@ A run ends in one of these states:
 |---|---|
 | completed | All steps passed. |
 | rolled back | A step failed, or Palier was restarted during the run, and the whole stack went back to the last verified step. Steps verified before that stay applied, and in automatic mode, a new run starts from there at the next scan. |
-| abandoned | Nothing was changed: the stack had changed since the plan was computed, a check of the catalog card (GitLab background migrations) did not pass yet, a backup hook or a backup failed, or the restore point was impossible. |
+| abandoned | Nothing was changed: the stack had changed since the plan was computed, a check of the catalog card (GitLab background migrations) did not pass yet, a backup hook or a backup failed, or the restore point was impossible. A run stopped before any step changed the stack also ends abandoned, and leaves it as it was. |
 | stopped | A step was applied and verified, but the check of the catalog card that must pass before the next step (GitLab background migrations) still failed after 2 hours. The stack stays on that step, and the next run changes nothing until the check passes. |
 | failed | Even the rollback failed. The details say what is left in the modified state. |
 

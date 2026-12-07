@@ -58,13 +58,14 @@ type Engine struct {
 
 // Checkpoint is the state of a stack before its first modification, then after each verified step.
 type Checkpoint struct {
-	Step           int                 `json:"step"`
-	Project        compose.Project     `json:"project"`
-	Files          []compose.FileState `json:"files"`
-	Services       []Saved             `json:"services"`
-	Snapshots      []Snapshot          `json:"snapshots"`
-	SnapshotsDone  bool                `json:"snapshots_done"`
-	CreatedVolumes []string            `json:"created_volumes"`
+	Step              int                 `json:"step"`
+	Project           compose.Project     `json:"project"`
+	Files             []compose.FileState `json:"files"`
+	Services          []Saved             `json:"services"`
+	Snapshots         []Snapshot          `json:"snapshots"`
+	SnapshotsDone     bool                `json:"snapshots_done"`
+	SnapshotsRestored bool                `json:"snapshots_restored,omitempty"`
+	CreatedVolumes    []string            `json:"created_volumes"`
 }
 
 // Saved is a service as it ran before the run.
@@ -171,20 +172,20 @@ func (e *Engine) Execute(ctx context.Context, id int64, st *inventory.Stack, p *
 		e.finish(id, Abandoned, fmt.Errorf("cannot create checkpoint: %w", err))
 		return
 	}
+	// From here the run may stop services (backup archive, volume copy) or change the stack; a restart must put the stack
+	// back rather than trust that nothing was touched. The checkpoint saved just above is its restore point.
+	if err := e.started(id); err != nil {
+		e.finish(id, Abandoned, err)
+		return
+	}
 	if err := e.backups(ctx, id, st); err != nil {
 		e.finish(id, Abandoned, err)
 		return
 	}
-	if err := e.modified(id); err != nil {
-		e.finish(id, Abandoned, err)
-		return
-	}
 	if err := e.snapshot(ctx, id, st, cp, changedServices(st, p)); err != nil {
-		if ctx.Err() != nil {
-			err = errors.New("Palier was stopped while it copied the volumes")
-		}
 		e.event(id, "cannot copy volumes: %v", err)
-		e.rollback(context.WithoutCancel(ctx), id, cp, err)
+		e.dropSnapshots(context.WithoutCancel(ctx), id, cp)
+		e.finish(id, Abandoned, fmt.Errorf("nothing is applied: cannot copy volumes: %w", err))
 		return
 	}
 	e.event(id, "checkpoint: %d Compose files, %d services, %d volume copies", len(cp.Files), len(cp.Services), len(cp.Snapshots))
@@ -195,6 +196,15 @@ func (e *Engine) Execute(ctx context.Context, id int64, st *inventory.Stack, p *
 			var expired *gateExpired
 			if errors.As(err, &expired) {
 				e.event(id, "step %d is applied and verified, but %v", i+1, err)
+				// Record the step, and the stack it left, before it stops: the next run starts from there, not from the
+				// checkpoint of the step before.
+				rest := &plan.Plan{}
+				if i+1 < len(p.Steps) {
+					rest.Steps = p.Steps[i+1:]
+				}
+				if next, aerr := e.advance(ctx, id, cp, rest, i+1); aerr == nil {
+					cp = next
+				}
 				e.dropSnapshots(ctx, id, cp)
 				e.dropImages(ctx, id, replaced)
 				if i+1 == len(p.Steps) {
@@ -215,15 +225,37 @@ func (e *Engine) Execute(ctx context.Context, id int64, st *inventory.Stack, p *
 			return
 		}
 		e.event(id, "step %d verified", i+1)
+		// Record the stack as this step left it, before the next step, so a restart rewinds to this step and never to the
+		// one before. advance takes an accurate checkpoint of the stack and saves it before the long volume copy, so the
+		// window in which a restart would take back a verified step is no longer than one scan.
+		rest := &plan.Plan{}
 		if i+1 < len(p.Steps) {
-			next, err := e.advance(ctx, id, cp, &plan.Plan{Steps: p.Steps[i+1:]}, i+1)
-			if err != nil {
-				e.event(id, "cannot create checkpoint after step %d: %v", i+1, err)
-				e.rollback(context.WithoutCancel(ctx), id, cp, err)
-				return
+			rest.Steps = p.Steps[i+1:]
+		}
+		prev := cp
+		next, err := e.advance(ctx, id, cp, rest, i+1)
+		if err != nil && next == nil {
+			// The verified step could not be recorded at all: the last durable checkpoint stays the truth.
+			e.event(id, "cannot record step %d as verified: %v", i+1, err)
+			if e.rollback(context.WithoutCancel(ctx), id, cp, err) {
+				e.dropImages(context.WithoutCancel(ctx), id, replaced)
 			}
-			cp = next
-			replaced = append(replaced, images(cp)...)
+			return
+		}
+		cp = next
+		replaced = append(replaced, images(cp)...)
+		if err != nil {
+			// Step i+1 is verified and recorded; only the copies for the steps left are missing. The stack is past prev,
+			// so its copies are no longer needed: drop them so a restart does not have to.
+			e.dropSnapshots(context.WithoutCancel(ctx), id, cp)
+			e.dropSnapshots(context.WithoutCancel(ctx), id, prev)
+			e.dropImages(context.WithoutCancel(ctx), id, replaced)
+			if i+1 == len(p.Steps) {
+				e.finish(id, Done, nil)
+			} else {
+				e.finish(id, Stopped, fmt.Errorf("stopped after step %d of %d: %w; the next steps wait for it", i+1, len(p.Steps), err))
+			}
+			return
 		}
 	}
 	e.dropSnapshots(ctx, id, cp)
@@ -285,8 +317,21 @@ func (e *Engine) dropImages(ctx context.Context, id int64, images []string) {
 	}
 }
 
-// advance replaces prev by a checkpoint of the stack as the first done steps left it, with fresh copies of the volumes rest changes.
+// advance replaces prev by a checkpoint of the stack as the first done steps left it, with fresh copies of the volumes
+// rest changes. It records the verified stack before any copy, then the copies: an interruption between the two leaves a
+// checkpoint that names step done and holds the stack of that step, so a restart rewinds to that step, not the one before.
 func (e *Engine) advance(ctx context.Context, id int64, prev *Checkpoint, rest *plan.Plan, done int) (*Checkpoint, error) {
+	// Record the verified step at once, from what is cheap to read — the files on disk and the containers by project —
+	// before the long volume copy. The window in which a restart would take back a verified step then lasts one quick read,
+	// not the minutes a copy of the volumes can take.
+	cp, err := e.checkpointNow(ctx, prev)
+	if err != nil {
+		return nil, err
+	}
+	cp.Step = done
+	if err := e.save(id, cp); err != nil {
+		return nil, err
+	}
 	stacks, err := inventory.Scan(ctx, e.Docker)
 	if err != nil {
 		return nil, err
@@ -295,22 +340,58 @@ func (e *Engine) advance(ctx context.Context, id int64, prev *Checkpoint, rest *
 	if i < 0 {
 		return nil, fmt.Errorf("stack %s not found", prev.Project.Name)
 	}
+	// The scan fills in the dependency graph that decides which volumes the steps left change; the files and services it
+	// reports are the same as the quick read above.
 	now := stacks[i]
-	cp, err := checkpoint(now)
-	if err != nil {
-		return nil, err
-	}
-	cp.Step = done
 	if err := e.snapshot(ctx, id, now, cp, changedServices(now, rest)); err != nil {
 		e.dropSnapshots(context.WithoutCancel(ctx), id, cp)
-		return nil, err
+		// Step done is verified and recorded; only the copies for the next step are missing. Return the checkpoint, with no
+		// copy, so the caller does not undo the step that passed.
+		cp.Snapshots, cp.SnapshotsDone = nil, false
+		return cp, err
 	}
 	if err := e.save(id, cp); err != nil {
 		e.dropSnapshots(context.WithoutCancel(ctx), id, cp)
-		return nil, err
+		cp.Snapshots, cp.SnapshotsDone = nil, false
+		return cp, err
 	}
 	e.dropSnapshots(ctx, id, prev)
 	e.event(id, "checkpoint after step %d: %d Compose files, %d services, %d volume copies", done, len(cp.Files), len(cp.Services), len(cp.Snapshots))
+	return cp, nil
+}
+
+// checkpointNow reads the Compose files and the containers of the project into a checkpoint, without a full inventory
+// scan: it is what advance needs to record a verified step before it copies the volumes.
+func (e *Engine) checkpointNow(ctx context.Context, prev *Checkpoint) (*Checkpoint, error) {
+	cp := &Checkpoint{Project: prev.Project}
+	files := slices.Clone(prev.Project.ConfigFiles)
+	if env := envFile(cp.Project); !slices.Contains(files, env) {
+		if _, err := os.Stat(env); err == nil {
+			files = append(files, env)
+		}
+	}
+	for _, f := range files {
+		fs, err := compose.ReadState(f)
+		if err != nil {
+			return nil, err
+		}
+		cp.Files = append(cp.Files, fs)
+	}
+	filters := url.QueryEscape(fmt.Sprintf(`{"label":["com.docker.compose.project=%s"]}`, cp.Project.Name))
+	var list []docker.Container
+	if err := e.Docker.Get(ctx, "/containers/json?all=1&filters="+filters, &list); err != nil {
+		return nil, err
+	}
+	for _, c := range list {
+		var d docker.ContainerDetail
+		if err := e.Docker.Get(ctx, "/containers/"+c.ID+"/json", &d); err != nil {
+			return nil, err
+		}
+		s := Saved{Name: c.Labels["com.docker.compose.service"], ImageID: c.ImageID}
+		ref := registry.ParseRef(d.Config.Image)
+		s.Image, s.Tag = ref.Name(), ref.Tag
+		cp.Services = append(cp.Services, s)
+	}
 	return cp, nil
 }
 
@@ -390,7 +471,8 @@ func (e *Engine) save(id int64, cp *Checkpoint) error {
 	return err
 }
 
-func (e *Engine) modified(id int64) error {
+// started records that the stack is about to change: a restart from here undoes what the run may have put on it.
+func (e *Engine) started(id int64) error {
 	_, err := e.DB.Exec(`UPDATE runs SET modified = 1 WHERE id = ?`, id)
 	return err
 }
@@ -794,8 +876,10 @@ func (e *Engine) check(ctx context.Context, project string, services []string, r
 	return "", nil
 }
 
-// rollback puts the stack back at cp and reports whether it could.
+// rollback puts the stack back at cp and reports whether it could. It runs its restore under a context that outlives
+// the caller's, so a shutdown that interrupts the run still lets the stack come back to its last verified step.
 func (e *Engine) rollback(ctx context.Context, id int64, cp *Checkpoint, cause error) bool {
+	ctx = context.WithoutCancel(ctx)
 	if cp.Step > 0 {
 		e.event(id, "rolling back the whole stack to the last verified step, after step %d", cp.Step)
 		cause = fmt.Errorf("%v; the stack stays at the last verified step, after step %d", cause, cp.Step)
@@ -816,15 +900,31 @@ func (e *Engine) rollback(ctx context.Context, id int64, cp *Checkpoint, cause e
 	return true
 }
 
+// restore puts the stack back at cp. It is written to be run again from the start after an interruption: writing the
+// files of the checkpoint, retagging the images and starting the stack are all idempotent, and a volume copy is only
+// restored once its target no longer matches the copy, so the second attempt of a recovery does not rebuild containers
+// or write the volumes again.
 func (e *Engine) restore(ctx context.Context, id int64, cp *Checkpoint) error {
+	// The stack is untouched by the run when its files already hold the checkpoint's and every service runs the image
+	// and state of the checkpoint. Then a restore would rebuild what is already in place: this holds after a step that
+	// stopped before its first operation, and after an earlier attempt of this recovery already recreated the stack.
+	at := e.filesAt(cp) && e.atCheckpoint(ctx, cp)
 	for _, f := range cp.Files {
+		cur, err := compose.ReadState(f.Path)
+		if err == nil && cur.Data == f.Data {
+			continue
+		}
 		if err := compose.Write(f); err != nil {
 			return err
 		}
 		e.event(id, "%s restored", f.Path)
 	}
-	if cp.SnapshotsDone {
+	if !at && cp.SnapshotsDone && !cp.SnapshotsRestored {
 		if err := e.restoreSnapshots(ctx, id, cp); err != nil {
+			return err
+		}
+		cp.SnapshotsRestored = true
+		if err := e.save(id, cp); err != nil {
 			return err
 		}
 	}
@@ -834,22 +934,79 @@ func (e *Engine) restore(ctx context.Context, id int64, cp *Checkpoint) error {
 			return err
 		}
 	}
-	e.event(id, "original images retagged, recreating the stack")
-	if _, err := compose.Run(ctx, e.DockerHost, cp.Project, "up", "-d", "--pull", "missing"); err != nil {
-		return err
+	if at {
+		e.event(id, "the stack already is the checkpoint, nothing to recreate")
+	} else {
+		e.event(id, "original images retagged, recreating the stack")
+		if _, err := compose.Run(ctx, e.DockerHost, cp.Project, "up", "-d", "--pull", "missing"); err != nil {
+			return err
+		}
 	}
 	for _, v := range cp.CreatedVolumes {
+		if _, still := e.volumeMounts(ctx, v); still {
+			e.event(id, "volume %s created during the run is still mounted, kept", v)
+			continue
+		}
 		if err := e.Docker.Delete(ctx, "/volumes/"+url.PathEscape(v)); err != nil {
 			e.event(id, "volume %s created during the run was not removed: %v", v, err)
 		} else {
 			e.event(id, "volume %s created during the run removed", v)
 		}
 	}
+	cp.CreatedVolumes = nil
+	_ = e.save(id, cp)
 	return nil
 }
 
-// Recover finishes the runs a stopped Palier left running: rolled back when they had modified the stack, abandoned otherwise.
+// filesAt reports whether the files on disk already hold what the checkpoint records, so a restore writes nothing.
+func (e *Engine) filesAt(cp *Checkpoint) bool {
+	for _, f := range cp.Files {
+		cur, err := compose.ReadState(f.Path)
+		if err != nil || cur.Data != f.Data {
+			return false
+		}
+	}
+	return true
+}
+
+// atCheckpoint reports whether every service of cp already runs its image and is up, so the stack is as the checkpoint
+// left it and a recovery that already recreated it does not have to again. A service the checkpoint declares but the
+// Compose files no longer do counts as not at the checkpoint, so a removed service comes back.
+func (e *Engine) atCheckpoint(ctx context.Context, cp *Checkpoint) bool {
+	declared := present(cp)
+	if len(declared) != len(cp.Services) {
+		return false
+	}
+	filters := url.QueryEscape(fmt.Sprintf(`{"label":["com.docker.compose.project=%s"]}`, cp.Project.Name))
+	var list []docker.Container
+	if e.Docker.Get(ctx, "/containers/json?all=1&filters="+filters, &list) != nil {
+		return false
+	}
+	for _, s := range cp.Services {
+		i := slices.IndexFunc(list, func(c docker.Container) bool { return c.Labels["com.docker.compose.service"] == s.Name })
+		if i < 0 || list[i].ImageID != s.ImageID || list[i].State != "running" {
+			return false
+		}
+	}
+	return true
+}
+
+// volumeMounts returns the containers that mount the volume and whether there is one.
+func (e *Engine) volumeMounts(ctx context.Context, name string) ([]docker.Container, bool) {
+	filters := url.QueryEscape(fmt.Sprintf(`{"volume":%q}`, name))
+	var list []docker.Container
+	if e.Docker.Get(ctx, "/containers/json?all=1&filters="+filters, &list) != nil {
+		return nil, false
+	}
+	return list, len(list) > 0
+}
+
+// Recover finishes the runs a stopped Palier left running. A run interrupted before it changed the stack ends abandoned
+// and leaves the stack untouched; a run that had changed it goes back to the checkpoint of its last verified step and
+// ends rolled back. Recovery is written to converge: called again on the same run it puts the stack in the same state and
+// finishes it once, never rebuilding the containers or deleting the volumes again.
 func (e *Engine) Recover(ctx context.Context) error {
+	defer e.sweep(ctx)
 	rows, err := e.DB.QueryContext(ctx, `SELECT id, modified, checkpoint FROM runs WHERE status = ?`, Running)
 	if err != nil {
 		return err
@@ -869,23 +1026,49 @@ func (e *Engine) Recover(ctx context.Context) error {
 		list = append(list, p)
 	}
 	rows.Close()
-	defer e.sweep(ctx)
 	for _, p := range list {
 		cause := errors.New("Palier stopped during the run")
+		var cp Checkpoint
+		if p.cp != "" {
+			if err := json.Unmarshal([]byte(p.cp), &cp); err != nil {
+				e.finish(p.id, Failed, fmt.Errorf("%v; unreadable checkpoint: %w", cause, err))
+				continue
+			}
+		}
 		if !p.modified {
-			e.event(p.id, "recovery at startup: no changes made")
+			// The stack was never touched: only the volume copies a first checkpoint may have made are to drop.
+			e.event(p.id, "recovery at startup: the stack was not changed, nothing to undo")
+			e.dropSnapshots(ctx, p.id, &cp)
 			e.finish(p.id, Abandoned, cause)
 			continue
 		}
-		var cp Checkpoint
-		if err := json.Unmarshal([]byte(p.cp), &cp); err != nil {
-			e.finish(p.id, Failed, fmt.Errorf("%v; unreadable checkpoint: %w", cause, err))
+		if cp.Project.Name == "" {
+			// A modified run with no checkpoint cannot be put back: there is nothing to restore from. It is failed, not
+			// left running, and the next start does not try again.
+			e.finish(p.id, Failed, fmt.Errorf("%v; no checkpoint to restore the stack from", cause))
 			continue
 		}
-		e.event(p.id, "recovery at startup: the stack had been modified")
+		if cp.Step == 0 && e.filesAt(&cp) && e.atCheckpoint(ctx, &cp) {
+			// The run was stopped before it changed the stack: the files and every service are already the checkpoint's,
+			// so it ends abandoned and nothing is touched.
+			e.event(p.id, "recovery at startup: the stack is as the checkpoint, nothing to undo")
+			e.dropSnapshots(ctx, p.id, &cp)
+			e.finish(p.id, Abandoned, cause)
+			continue
+		}
+		if cp.Step > 0 {
+			e.event(p.id, "recovery at startup: the stack goes back to the last verified step, after step %d", cp.Step)
+		} else {
+			e.event(p.id, "recovery at startup: the stack goes back to the checkpoint")
+		}
 		e.rollback(ctx, p.id, &cp, cause)
 	}
 	return nil
+}
+
+// short returns the first 12 characters of id, for a log line, or id when it is shorter.
+func short(id string) string {
+	return id[:min(12, len(id))]
 }
 
 // sweep removes what a stopped Palier left behind: its throwaway containers, and the volume copies of runs that ended
@@ -895,7 +1078,7 @@ func (e *Engine) sweep(ctx context.Context) {
 	if e.Docker.Get(ctx, "/containers/json?all=1&filters="+url.QueryEscape(`{"label":["palier.helper"]}`), &helpers) == nil {
 		for _, c := range helpers {
 			if e.Docker.Delete(ctx, "/containers/"+c.ID+"?force=1") == nil {
-				slog.Info("throwaway container left by a stopped Palier removed", "container", c.ID[:12])
+				slog.Info("throwaway container left by a stopped Palier removed", "container", short(c.ID))
 			}
 		}
 	}
@@ -911,6 +1094,11 @@ func (e *Engine) sweep(ctx context.Context) {
 	for _, v := range copies.Volumes {
 		var status string
 		if e.DB.QueryRowContext(ctx, `SELECT status FROM runs WHERE id = ?`, v.Labels["palier.run"]).Scan(&status) == nil && (status == Failed || status == Running) {
+			// A failed run keeps its copies for a person to look at; a running one may still be restoring from them.
+			continue
+		}
+		if _, mounted := e.volumeMounts(ctx, v.Name); mounted {
+			// A recovery of another process has the copy open: leave it to that recovery to drop it when done.
 			continue
 		}
 		if e.Docker.Delete(ctx, "/volumes/"+url.PathEscape(v.Name)) == nil {
