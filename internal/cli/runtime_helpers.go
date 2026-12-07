@@ -1,0 +1,605 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	neturl "net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"ovpn/internal/defaults"
+	"ovpn/internal/deploy"
+	"ovpn/internal/model"
+	"ovpn/internal/telegrambot"
+	"ovpn/internal/util"
+	"ovpn/internal/version"
+	"ovpn/internal/xraycfg"
+)
+
+// initOrDeployServer runs the full deploy workflow (optionally bootstrapping the host) and notifies Telegram of the outcome.
+func (a *App) initOrDeployServer(srv model.Server, bootstrap bool) (err error) {
+	event := "deploy"
+	if bootstrap {
+		event = "init"
+	}
+	defer func() {
+		status := "success"
+		severity := "info"
+		message := fmt.Sprintf("server=%s host=%s bootstrap=%v", srv.Name, srv.Host, bootstrap)
+		if err != nil {
+			status = "failure"
+			severity = "error"
+			message = err.Error()
+		}
+		a.sendTelegramNotifyEvent(srv, telegrambot.NotifyEvent{
+			Event:    event,
+			Status:   status,
+			Severity: severity,
+			Source:   "ovpn-cli",
+			Message:  message,
+		})
+	}()
+
+	runner := a.newRunner("deploy")
+	sshCfg := sshFromServer(srv)
+	a.log().Info("starting deploy workflow", "server", srv.Name, "host", srv.Host, "bootstrap", bootstrap, "dry_run", a.dryRun)
+	agentBinary, err := a.ensureAgentBinary()
+	if err != nil {
+		return err
+	}
+	telegramBotBinary, err := a.ensureTelegramBotBinary()
+	if err != nil {
+		return err
+	}
+	if bootstrap {
+		if err = deploy.BootstrapRemote(a.ctx, runner, sshCfg); err != nil {
+			return fmt.Errorf("bootstrap remote host %s for server %s: %w", srv.Host, srv.Name, err)
+		}
+	}
+	bundle, deployInput, err := a.renderDeployBundle(srv, agentBinary, telegramBotBinary)
+	if err != nil {
+		return err
+	}
+	defer deploy.CleanupBundle(bundle)
+	a.log().Debug("bundle rendered", "server", srv.Name, "bundle_dir", bundle.Dir, "config_bytes", len(bundle.ConfigRaw))
+	diagnostics := deployDiagnosticsMode(deployInput.ConnectionDiagnostics)
+	if diagnostics == "off" {
+		a.log().Warn("connection diagnostics are off for this deploy; the Xray access log will be disabled", "server", srv.Name)
+		fmt.Fprintf(a.output(), "connection diagnostics: off (Xray access log disabled on %s)\n", srv.Name)
+	}
+	a.log().Info("uploading rendered bundle", "server", srv.Name, "host", srv.Host)
+	if err := deploy.UploadBundle(a.ctx, runner, sshCfg, bundle.Dir); err != nil {
+		return fmt.Errorf("upload bundle to %s for server %s: %w", srv.Host, srv.Name, err)
+	}
+	a.log().Info("applying staged bundle on remote host", "server", srv.Name, "host", srv.Host)
+	if err := deploy.DeployRemote(a.ctx, runner, sshCfg); err != nil {
+		return fmt.Errorf("deploy remote stack on %s for server %s: %w", srv.Host, srv.Name, err)
+	}
+	if err := a.syncUserPolicies(srv); err != nil {
+		return fmt.Errorf("sync user policies on %s for server %s: %w", srv.Host, srv.Name, err)
+	}
+	if err := a.syncQuotaPolicy(srv); err != nil {
+		return fmt.Errorf("sync quota policy on %s for server %s: %w", srv.Host, srv.Name, err)
+	}
+	if err := a.store.SetServerLastDeploy(a.ctx, srv.ID); err != nil {
+		return err
+	}
+	rev := &model.DeployRevision{
+		ServerID:    srv.ID,
+		Revision:    time.Now().UTC().Format("20060102T150405"),
+		ConfigHash:  util.SHA256Bytes(bundle.ConfigRaw),
+		AppliedBy:   os.Getenv("USER"),
+		AppliedAt:   time.Now().UTC(),
+		Status:      "ok",
+		Description: deployRevisionDescription(version.Current(), version.Build(), diagnostics),
+	}
+	if err := a.store.AddDeployRevision(a.ctx, rev); err != nil {
+		return err
+	}
+	a.log().Info("deploy workflow completed", "server", srv.Name, "host", srv.Host, "config_hash", rev.ConfigHash, "build", rev.Description)
+	fmt.Fprintln(a.output(), "deploy complete")
+	return nil
+}
+
+// renderDeployBundle prepares local state and renders the bundle that a deploy uploads.
+// It performs no remote writes, so tests and previews exercise the exact deploy render path.
+func (a *App) renderDeployBundle(srv model.Server, agentBinary, telegramBotBinary string) (*deploy.Bundle, deploy.Input, error) {
+	if err := a.ensureRealityParity(); err != nil {
+		return nil, deploy.Input{}, err
+	}
+	if err := a.ensureVLESSEncryptionParity(); err != nil {
+		return nil, deploy.Input{}, err
+	}
+	if err := a.materializeCanonicalUsersOnServer(srv); err != nil {
+		return nil, deploy.Input{}, fmt.Errorf("materialize global users on %s: %w", srv.Name, err)
+	}
+	users, err := a.store.ListUsers(a.ctx, srv.ID)
+	if err != nil {
+		return nil, deploy.Input{}, err
+	}
+	users, err = a.usersForRuntimeConfig(srv, users)
+	if err != nil {
+		return nil, deploy.Input{}, err
+	}
+	a.log().Debug("loaded users for deploy", "server", srv.Name, "users", len(users))
+	fallbackUpload, fallbackDownload, err := a.realityFallbackRateLimits()
+	if err != nil {
+		return nil, deploy.Input{}, err
+	}
+	deployInput, err := a.buildDeployInput(srv, users, agentBinary, telegramBotBinary, fallbackUpload, fallbackDownload)
+	if err != nil {
+		return nil, deploy.Input{}, err
+	}
+	bundle, err := deploy.RenderBundle(deployInput)
+	if err != nil {
+		return nil, deploy.Input{}, fmt.Errorf("render deploy bundle for server %s: %w", srv.Name, err)
+	}
+	return bundle, deployInput, nil
+}
+
+// deployDiagnosticsMode returns the effective connection diagnostics mode used by the deploy bundle.
+func deployDiagnosticsMode(mode string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		return "basic"
+	}
+	return mode
+}
+
+// deployRevisionDescription records which Core build rendered a deploy and with which diagnostics mode,
+// so a deployed config hash can be traced back to a release or an unreleased build.
+func deployRevisionDescription(coreVersion string, build version.BuildInfo, diagnostics string) string {
+	commit := build.Revision
+	if len(commit) > 12 {
+		commit = commit[:12]
+	}
+	if commit == "" {
+		commit = "unknown"
+	}
+	return fmt.Sprintf("core=%s commit=%s modified=%t diagnostics=%s", strings.TrimSpace(coreVersion), commit, build.Modified, deployDiagnosticsMode(diagnostics))
+}
+
+// buildDeployInput assembles the deploy.Input for a server from local state and environment configuration.
+func (a *App) buildDeployInput(
+	srv model.Server,
+	users []model.User,
+	agentBinary string,
+	telegramBotBinary string,
+	fallbackUpload, fallbackDownload *xraycfg.FallbackRateLimit,
+) (deploy.Input, error) {
+	securityProfile, err := parseSecurityProfileFromEnv()
+	if err != nil {
+		return deploy.Input{}, err
+	}
+	var threatDNSServers []string
+	if securityProfile == xraycfg.SecurityProfileMinimal {
+		threatDNSServers, err = parseThreatDNSServersFromEnv()
+		if err != nil {
+			return deploy.Input{}, err
+		}
+	}
+	notifyChatIDs, ownerUserID, err := normalizeTelegramDeployIDs(
+		envOr("OVPN_TELEGRAM_NOTIFY_CHAT_IDS", ""),
+		envOr("OVPN_TELEGRAM_OWNER_USER_ID", ""),
+	)
+	if err != nil {
+		return deploy.Input{}, err
+	}
+	if strings.TrimSpace(envOr("OVPN_TELEGRAM_OWNER_USER_ID", "")) == "" && ownerUserID != "" {
+		a.log().Info("OVPN_TELEGRAM_OWNER_USER_ID is empty; using first notify chat id as owner fallback", "owner_user_id", ownerUserID)
+	}
+	agentToken, err := a.agentToken()
+	if err != nil {
+		return deploy.Input{}, err
+	}
+	input := deploy.Input{
+		Server:                       srv,
+		Users:                        users,
+		SecurityProfile:              securityProfile,
+		ThreatDNSServers:             threatDNSServers,
+		RealityLimitFallbackUpload:   fallbackUpload,
+		RealityLimitFallbackDownload: fallbackDownload,
+		AgentBinaryPath:              agentBinary,
+		TelegramBotBinaryPath:        telegramBotBinary,
+		XrayImage:                    defaults.DefaultXrayImage(normalizeXrayVersionTag(srv.XrayVersion)),
+		AgentImage:                   defaults.DefaultAgentImage,
+		TelegramBotImage:             envOr("OVPN_TELEGRAM_BOT_IMAGE", defaults.DefaultTelegramBotImage),
+		HAProxyImage:                 envOr("OVPN_HAPROXY_IMAGE", defaults.DefaultHAProxyImage),
+		AgentLogLevel:                a.agentLogLevel(),
+		AgentToken:                   agentToken,
+		AgentHostPort:                a.agentHostPort(),
+		TelegramBotHostPort:          a.telegramBotHostPort(),
+		AgentCertFile:                envOr("OVPN_AGENT_CERT_FILE", "/tmp/ovpn-agent-cert.pem"),
+		AgentCertHostPath:            envOr("OVPN_CERT_FULLCHAIN_PATH", "/dev/null"),
+		XrayLogLevel:                 a.xrayLogLevel(),
+		ConnectionDiagnostics:        envOr("OVPN_CONNECTION_DIAGNOSTICS", "basic"),
+		XrayAccessLogPath:            envOr("OVPN_XRAY_ACCESS_LOG", "/var/log/ovpn/xray-access.log"),
+		XrayAccessLogMaxBytes:        envOr("OVPN_XRAY_ACCESS_LOG_MAX_BYTES", "31457280"),
+		PrometheusImage:              envOr("OVPN_PROMETHEUS_IMAGE", defaults.DefaultPrometheusImage),
+		AlertmanagerImage:            envOr("OVPN_ALERTMANAGER_IMAGE", defaults.DefaultAlertmanagerImage),
+		GrafanaImage:                 envOr("OVPN_GRAFANA_IMAGE", defaults.DefaultGrafanaImage),
+		NodeExporterImage:            envOr("OVPN_NODE_EXPORTER_IMAGE", defaults.DefaultNodeExporterImage),
+		CAdvisorImage:                envOr("OVPN_CADVISOR_IMAGE", defaults.DefaultCAdvisorImage),
+		GrafanaAdminUser:             envOr("OVPN_GRAFANA_ADMIN_USER", "ovpn"),
+		GrafanaAdminPassword:         envOr("OVPN_GRAFANA_ADMIN_PASSWORD", "change-me-now"),
+		GrafanaPort:                  envOr("OVPN_GRAFANA_PORT", "3000"),
+		TelegramNotifyChatIDs:        notifyChatIDs,
+		TelegramOwnerUserID:          ownerUserID,
+		TelegramClientsPDFPath:       envOr("OVPN_TELEGRAM_CLIENTS_PDF_PATH", "/opt/ovpn-telegram-bot/assets/clients.pdf"),
+		TelegramClientsPDFSource:     envOr("OVPN_TELEGRAM_CLIENTS_PDF_SOURCE", "docs/clients.pdf"),
+		TelegramClientsRUPDFPath:     envOr("OVPN_TELEGRAM_CLIENTS_RU_PDF_PATH", "/opt/ovpn-telegram-bot/assets/clients-ru.pdf"),
+		TelegramClientsRUPDFSource:   envOr("OVPN_TELEGRAM_CLIENTS_RU_PDF_SOURCE", "docs/clients-ru.pdf"),
+		TelegramAPIFallbackIPs:       envOr("OVPN_TELEGRAM_API_FALLBACK_IPS", "149.154.167.220"),
+		TelegramAdminToken:           envOr("OVPN_TELEGRAM_ADMIN_TOKEN", ""),
+		TelegramLinkAddress:          firstNonEmpty(srv.Domain, srv.Host),
+		TelegramLinkServerName:       strings.TrimSpace(srv.RealityServerName),
+		TelegramLinkPublicKey:        strings.TrimSpace(srv.RealityPublicKey),
+		TelegramLinkShortID:          firstShortID(srv.RealityShortIDs),
+	}
+	serviceUsers, err := a.vpnServiceUsers(srv)
+	if err != nil {
+		return deploy.Input{}, err
+	}
+	if len(serviceUsers) > 0 {
+		input.ServiceUsers = serviceUsers
+	}
+	if srv.IsProxy() {
+		relay, backends, err := a.buildProxyRelay(srv)
+		if err != nil {
+			return deploy.Input{}, err
+		}
+		geositePath, geoipPath, err := a.ensureProxyGeodataAssets(srv)
+		if err != nil {
+			return deploy.Input{}, err
+		}
+		input.ProxyRelay = relay
+		input.BackendServers = backends
+		input.ProxyGeoSitePath = geositePath
+		input.ProxyGeoIPPath = geoipPath
+	}
+	return input, nil
+}
+
+// normalizeTelegramDeployIDs validates and normalizes telegram IDs used in runtime env.
+func normalizeTelegramDeployIDs(notifyChatIDsRaw, ownerRaw string) (string, string, error) {
+	notifyChatIDs := strings.TrimSpace(notifyChatIDsRaw)
+	owner := strings.TrimSpace(ownerRaw)
+
+	if notifyChatIDs != "" {
+		ids, err := parseTelegramIDsOrdered(notifyChatIDs)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid OVPN_TELEGRAM_NOTIFY_CHAT_IDS: %w", err)
+		}
+		normalized := make([]string, 0, len(ids))
+		for _, id := range ids {
+			normalized = append(normalized, strconv.FormatInt(id, 10))
+		}
+		notifyChatIDs = strings.Join(normalized, ",")
+	}
+
+	if owner != "" {
+		ids, err := parseTelegramIDsOrdered(owner)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid OVPN_TELEGRAM_OWNER_USER_ID: %w", err)
+		}
+		if len(ids) != 1 {
+			return "", "", errors.New("invalid OVPN_TELEGRAM_OWNER_USER_ID: provide exactly one numeric Telegram user ID")
+		}
+		owner = strconv.FormatInt(ids[0], 10)
+	}
+
+	return notifyChatIDs, inferTelegramOwnerUserID(owner, notifyChatIDs), nil
+}
+
+// inferTelegramOwnerUserID returns explicit owner id or fallback from notify-chat ids.
+func inferTelegramOwnerUserID(ownerRaw string, notifyChatIDsRaw string) string {
+	owner := strings.TrimSpace(ownerRaw)
+	if owner != "" {
+		return owner
+	}
+	ids, err := parseTelegramIDsOrdered(strings.TrimSpace(notifyChatIDsRaw))
+	if err != nil || len(ids) == 0 {
+		return ""
+	}
+	return strconv.FormatInt(ids[0], 10)
+}
+
+// parseTelegramIDsOrdered parses CSV Telegram ids, preserving first-seen order.
+func parseTelegramIDsOrdered(raw string) ([]int64, error) {
+	items := util.ParseCSV(strings.TrimSpace(raw))
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]int64, 0, len(items))
+	seen := make(map[int64]struct{}, len(items))
+	for _, item := range items {
+		id, err := strconv.ParseInt(item, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid id %q: %w", item, err)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// persistAndSyncPolicies persists config and syncs mirrored user+quota state to ovpn-agent.
+func (a *App) persistAndSyncPolicies(srv model.Server) error {
+	if err := a.persistConfigOnly(srv); err != nil {
+		return err
+	}
+	if err := a.syncUserPolicies(srv); err != nil {
+		return err
+	}
+	return a.syncQuotaPolicy(srv)
+}
+
+// persistConfigOnly renders and stores the runtime config locally without pushing it to the host.
+func (a *App) persistConfigOnly(srv model.Server) error {
+	// Runtime API changes are ephemeral across Xray restarts unless config.json is updated too.
+	// This path persists the reconciled config without forcing an immediate compose restart.
+	users, err := a.store.ListUsers(a.ctx, srv.ID)
+	if err != nil {
+		return err
+	}
+	users, err = a.usersForRuntimeConfig(srv, users)
+	if err != nil {
+		return err
+	}
+	spec, err := a.buildXraySpec(srv, users)
+	if err != nil {
+		return err
+	}
+	jsonRaw, err := xraycfg.RenderServerJSON(spec)
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp("", "ovpn-config-*.json")
+	if err != nil {
+		return err
+	}
+	tmpFile := file.Name()
+	if _, err = file.Write(jsonRaw); err != nil {
+		file.Close()
+		os.Remove(tmpFile)
+		return err
+	}
+	if err = file.Close(); err != nil {
+		os.Remove(tmpFile)
+		return err
+	}
+	defer os.Remove(tmpFile)
+	runner := a.newRunner("persist_config")
+	cfg := sshFromServer(srv)
+	a.log().Debug("persisting config only", "server", srv.Name, "host", srv.Host, "config_bytes", len(jsonRaw))
+	if err := runner.CopyFile(a.ctx, cfg, tmpFile, "/tmp/ovpn-config.json"); err != nil {
+		return err
+	}
+	// Re-apply the same ownership/permissions a deploy installs, otherwise persisting config from a
+	// user add/remove would leave config.json world-readable and leak the REALITY key and UUIDs.
+	remoteCmd := fmt.Sprintf(
+		"set -e; mkdir -p %[1]s/xray; mv /tmp/ovpn-config.json %[1]s/xray/config.json; sudo chown 0:%[2]d %[1]s/xray/config.json; sudo chmod 640 %[1]s/xray/config.json",
+		deploy.RemoteDir, deploy.XrayRuntimeGID,
+	)
+	_, err = runner.Exec(a.ctx, cfg, remoteCmd)
+	return err
+}
+
+// syncQuotaPolicy pushes the current quota policies to the agent and triggers enforcement.
+func (a *App) syncQuotaPolicy(srv model.Server) error {
+	if a.dryRun {
+		a.log().Info("dry-run: skipping remote quota policy sync", "server", srv.Name)
+		return nil
+	}
+	// Only effectively enabled users are synced to quota policy so expired/manual-disabled users
+	// stay disabled even after automatic rolling-window quota unblocks.
+	users, err := a.store.ListUsers(a.ctx, srv.ID)
+	if err != nil {
+		return err
+	}
+	inboundTags := runtimeInboundTagsForServer(srv)
+	policies := make([]model.QuotaUserPolicy, 0, len(users)*len(inboundTags))
+	for _, u := range users {
+		if !effectiveUserEnabled(u) {
+			continue
+		}
+		for _, inboundTag := range inboundTags {
+			policies = append(policies, model.QuotaUserPolicy{
+				Email:            u.Email,
+				UUID:             u.UUID,
+				InboundTag:       inboundTag,
+				QuotaEnabled:     u.QuotaEnabled,
+				MonthlyQuotaByte: u.TrafficLimitByte,
+			})
+		}
+	}
+	var lastErr error
+	for attempt := 1; attempt <= 15; attempt++ {
+		if _, err := a.fetchRemoteAgent(srv, "POST", a.agentURL("/quota/sync"), map[string]any{"users": policies}); err != nil {
+			lastErr = err
+			a.sleep(3 * time.Second)
+			continue
+		}
+		a.log().Info("quota policy synced", "server", srv.Name, "enabled_users", len(policies), "attempt", attempt)
+		return nil
+	}
+	if lastErr == nil {
+		return errors.New("quota sync failed after retries")
+	}
+	agentBase := a.agentBaseURL()
+	if strings.Contains(lastErr.Error(), "127.0.0.1 port") {
+		return fmt.Errorf("quota sync failed after retries: %w; hint: ovpn-agent is not reachable on %s, check `ovpn server status %s` and `ovpn server logs %s --service ovpn-agent --tail 200`", lastErr, agentBase, srv.Name, srv.Name)
+	}
+	return fmt.Errorf("quota sync failed after retries: %w", lastErr)
+}
+
+// syncUserPolicies mirrors full user state to ovpn-agent for expiry enforcement and bot views.
+func (a *App) syncUserPolicies(srv model.Server) error {
+	if a.dryRun {
+		a.log().Info("dry-run: skipping remote user policy sync", "server", srv.Name)
+		return nil
+	}
+	users, err := a.store.ListUsers(a.ctx, srv.ID)
+	if err != nil {
+		return err
+	}
+	inboundTags := runtimeInboundTagsForServer(srv)
+	policies := make([]model.UserPolicy, 0, len(users)*len(inboundTags))
+	for _, u := range users {
+		for _, inboundTag := range inboundTags {
+			policies = append(policies, model.UserPolicy{
+				Username:   u.Username,
+				Email:      u.Email,
+				UUID:       u.UUID,
+				Enabled:    u.Enabled,
+				ExpiryAt:   cloneTimePtr(u.ExpiryDate),
+				InboundTag: inboundTag,
+			})
+		}
+	}
+	var lastErr error
+	for attempt := 1; attempt <= 15; attempt++ {
+		if _, err := a.fetchRemoteAgent(srv, "POST", a.agentURL("/users/sync"), map[string]any{"users": policies}); err != nil {
+			lastErr = err
+			a.sleep(3 * time.Second)
+			continue
+		}
+		a.log().Info("user policy synced", "server", srv.Name, "users", len(policies), "attempt", attempt)
+		return nil
+	}
+	if lastErr == nil {
+		return errors.New("user policy sync failed after retries")
+	}
+	return fmt.Errorf("user policy sync failed after retries: %w", lastErr)
+}
+
+// fetchQuotaStatus reads the rolling-window quota status from the agent, optionally filtered by email.
+func (a *App) fetchQuotaStatus(srv model.Server, email string) (model.QuotaStatusResponse, error) {
+	url := a.agentURL("/quota/status")
+	if strings.TrimSpace(email) != "" {
+		url += "?email=" + neturl.QueryEscape(email)
+	}
+	body, err := a.fetchRemoteAgent(srv, "GET", url, nil)
+	if err != nil {
+		return model.QuotaStatusResponse{}, err
+	}
+	var status model.QuotaStatusResponse
+	if err := json.Unmarshal(body, &status); err != nil {
+		return model.QuotaStatusResponse{}, err
+	}
+	return status, nil
+}
+
+// isUserBlockedByQuota reports whether user blocked by quota.
+func (a *App) isUserBlockedByQuota(srv model.Server, email string) (bool, error) {
+	status, err := a.fetchQuotaStatus(srv, email)
+	if err != nil {
+		return false, fmt.Errorf("fetch quota status for %s on %s: %w", email, srv.Host, err)
+	}
+	if len(status.Users) == 0 {
+		return false, nil
+	}
+	return status.Users[0].BlockedByQuota, nil
+}
+
+// usersForRuntimeConfig filters and prepares the user set that should appear in the rendered runtime config.
+func (a *App) usersForRuntimeConfig(srv model.Server, users []model.User) ([]model.User, error) {
+	// First deploy and dry-run deploys have no safe remote quota_state source.
+	// Use local desired state only, preserving the preview contract for --dry-run.
+	if srv.LastDeployAt == nil || a.dryRun {
+		filtered := make([]model.User, 0, len(users))
+		for _, u := range users {
+			if !effectiveUserEnabled(u) {
+				u.Enabled = false
+			}
+			filtered = append(filtered, u)
+		}
+		return filtered, nil
+	}
+	status, err := a.fetchQuotaStatus(srv, "")
+	if err != nil {
+		return nil, fmt.Errorf("fetch remote quota status before rendering config on %s: %w", srv.Host, err)
+	}
+	blocked := make(map[string]model.QuotaUserStatus, len(status.Users))
+	for _, row := range status.Users {
+		if row.BlockedByQuota {
+			blocked[row.Email] = row
+		}
+	}
+	filtered := make([]model.User, 0, len(users))
+	for _, u := range users {
+		if !effectiveUserEnabled(u) {
+			u.Enabled = false
+		}
+		if row, ok := blocked[u.Email]; ok {
+			a.log().Info("excluding quota-blocked user from rendered runtime config", "server", srv.Name, "username", u.Username, "email", u.Email)
+			u.Enabled = false
+			u.QuotaBlocked = true
+			u.QuotaBlockedAt = row.BlockedAt
+		}
+		filtered = append(filtered, u)
+	}
+	return filtered, nil
+}
+
+func effectiveUserEnabled(u model.User) bool {
+	return model.IsEffectivelyEnabled(u.Enabled, u.ExpiryDate, time.Now().UTC())
+}
+
+func runtimeInboundTagsForServer(srv model.Server) []string {
+	profiles := srv.NormalizedEnabledProfiles()
+	tags := make([]string, 0, len(profiles))
+	seen := map[string]bool{}
+	for _, profile := range profiles {
+		meta, ok := model.LookupTransportProfile(profile)
+		if !ok || strings.TrimSpace(meta.InboundTag) == "" {
+			continue
+		}
+		if seen[meta.InboundTag] {
+			continue
+		}
+		seen[meta.InboundTag] = true
+		tags = append(tags, meta.InboundTag)
+	}
+	if len(tags) == 0 {
+		return []string{"vless-reality"}
+	}
+	return tags
+}
+
+// applyRuntimeUser adds or removes a user from every enabled live Xray inbound via the agent.
+func (a *App) applyRuntimeUser(srv model.Server, user model.User, enable bool) error {
+	inboundTags := runtimeInboundTagsForServer(srv)
+	path := "/runtime/user/remove"
+	if enable {
+		blockedByQuota, err := a.isUserBlockedByQuota(srv, user.Email)
+		if err != nil {
+			return err
+		}
+		if blockedByQuota {
+			return errRuntimeQuotaBlocked
+		}
+		path = "/runtime/user/add"
+	}
+	payload := map[string]string{
+		"email": user.Email,
+		"uuid":  user.UUID,
+	}
+	for _, inboundTag := range inboundTags {
+		payload["inbound_tag"] = inboundTag
+		a.log().Debug("applying runtime user operation", "server", srv.Name, "host", srv.Host, "username", user.Username, "email", user.Email, "inbound_tag", inboundTag, "operation", path)
+		// Runtime operations are a best-effort fast path. If one inbound fails after earlier inbounds changed,
+		// callers fall back to a full deploy to reconcile live Xray state from local policy.
+		if _, err := a.fetchRemoteAgent(srv, "POST", a.agentURL(path), payload); err != nil {
+			return err
+		}
+	}
+	a.log().Info("runtime user operation applied", "server", srv.Name, "username", user.Username, "email", user.Email, "inbounds", strings.Join(inboundTags, ","), "operation", path)
+	return nil
+}

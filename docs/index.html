@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ovpn - self-hosted Xray operations</title>
+    <meta
+      name="description"
+      content="ovpn is a Go CLI and Docker Compose runtime for operating self-hosted Xray VLESS + REALITY servers over SSH."
+    >
+    <meta property="og:title" content="ovpn - self-hosted Xray operations">
+    <meta
+      property="og:description"
+      content="An open-source Go CLI for operating self-hosted Xray VLESS + REALITY servers over SSH, with users, quotas, monitoring, backups, and HA proxy support."
+    >
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://agentram.github.io/ovpn/">
+    <meta property="og:image" content="https://agentram.github.io/ovpn/assets/ovpn-hero.png">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:site" content="@OVPN_project">
+    <meta name="twitter:title" content="ovpn - self-hosted Xray operations">
+    <meta
+      name="twitter:description"
+      content="Operate self-hosted Xray VLESS + REALITY servers from a local Go CLI over SSH."
+    >
+    <meta name="twitter:image" content="https://agentram.github.io/ovpn/assets/ovpn-hero.png">
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; upgrade-insecure-requests"
+    >
+    <style>
+      :root {
+        --bg: #030404;
+        --panel: #0b0d0e;
+        --panel-2: #111417;
+        --ink: #f3f4f1;
+        --muted: #a8aaa5;
+        --quiet: #757a78;
+        --line: #25292b;
+        --line-strong: #42474a;
+        --silver: #d8d9d4;
+        --accent: #8fb7c4;
+        --green: #8bb99a;
+        --warn: #d2a65f;
+      }
+
+      * { box-sizing: border-box; }
+      html {
+        width: 100%;
+        max-width: 100%;
+        overflow-x: hidden;
+        scroll-behavior: smooth;
+      }
+
+      section[id] { scroll-margin-top: 88px; }
+
+      body {
+        width: 100%;
+        max-width: 100%;
+        margin: 0;
+        overflow-x: hidden;
+        color: var(--ink);
+        background: var(--bg);
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+
+      a { color: var(--silver); }
+
+      .wrap {
+        width: min(1160px, calc(100% - 32px));
+        margin: 0 auto;
+      }
+
+      .topbar {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        background: rgba(3, 4, 4, 0.84);
+        backdrop-filter: blur(16px);
+      }
+
+      .topbar-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 20px;
+        min-height: 72px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        color: var(--ink);
+        font-weight: 900;
+        letter-spacing: 0.12em;
+        text-decoration: none;
+        text-transform: uppercase;
+      }
+
+      .nav {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
+      .nav a,
+      .button {
+        min-width: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 38px;
+        padding: 9px 13px;
+        border: 1px solid var(--line-strong);
+        border-radius: 8px;
+        background: rgba(12, 14, 15, 0.82);
+        color: var(--ink);
+        font-size: 0.9rem;
+        font-weight: 800;
+        line-height: 1;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+
+      .button.primary {
+        border-color: rgba(216, 217, 212, 0.62);
+        background: var(--silver);
+        color: #080909;
+      }
+
+      .hero-shell {
+        position: relative;
+        min-height: calc(100vh - 72px);
+        overflow: hidden;
+        border-bottom: 1px solid var(--line);
+        background:
+          linear-gradient(90deg, rgba(3, 4, 4, 0.98) 0%, rgba(3, 4, 4, 0.72) 42%, rgba(3, 4, 4, 0.24) 100%),
+          linear-gradient(180deg, rgba(3, 4, 4, 0.12) 0%, rgba(3, 4, 4, 0.94) 100%),
+          url("assets/ovpn-hero.png") center center / cover no-repeat;
+      }
+
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        align-items: center;
+        min-height: calc(100vh - 72px);
+        padding: 64px 0 86px;
+      }
+
+      .eyebrow {
+        margin-bottom: 14px;
+        color: var(--accent);
+        font-size: 0.78rem;
+        font-weight: 900;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+      }
+
+      h1, h2, h3, p { margin-top: 0; }
+
+      h1 {
+        max-width: 760px;
+        margin-bottom: 18px;
+        color: var(--ink);
+        font-size: clamp(4rem, 12vw, 9.6rem);
+        line-height: 0.86;
+        letter-spacing: 0;
+        text-transform: uppercase;
+      }
+
+      .lede {
+        max-width: 760px;
+        margin-bottom: 26px;
+        color: var(--muted);
+        font-size: clamp(1.04rem, 1.8vw, 1.22rem);
+        line-height: 1.62;
+      }
+
+      .actions,
+      .quick-nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        max-width: 100%;
+      }
+
+      .quick-nav {
+        margin-top: 24px;
+      }
+
+      .quick-nav a {
+        min-width: 0;
+        color: var(--muted);
+        font-size: 0.9rem;
+        font-weight: 800;
+        text-decoration: none;
+      }
+
+      .status-strip {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1px;
+        margin-top: -50px;
+        position: relative;
+        z-index: 2;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--line);
+      }
+
+      .stat {
+        min-height: 106px;
+        padding: 18px;
+        background: rgba(11, 13, 14, 0.94);
+      }
+
+      .stat strong {
+        display: block;
+        margin-bottom: 7px;
+        color: var(--ink);
+        font-size: 1rem;
+      }
+
+      .stat span {
+        color: var(--muted);
+        font-size: 0.9rem;
+        line-height: 1.46;
+        overflow-wrap: anywhere;
+      }
+
+      section {
+        padding: 66px 0;
+        border-top: 1px solid var(--line);
+      }
+
+      h2 {
+        max-width: 800px;
+        margin-bottom: 14px;
+        color: var(--ink);
+        font-size: clamp(1.75rem, 3.4vw, 3rem);
+        line-height: 1.06;
+      }
+
+      .section-lede {
+        max-width: 820px;
+        margin-bottom: 26px;
+        color: var(--muted);
+        font-size: 1.04rem;
+        line-height: 1.64;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(245px, 100%), 1fr));
+        gap: 12px;
+      }
+
+      .card,
+      .arch-node,
+      .arch-note,
+      .doc-list a,
+      .support {
+        min-width: 0;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+      }
+
+      .card {
+        padding: 20px;
+      }
+
+      .card h3 {
+        margin-bottom: 8px;
+        color: var(--silver);
+        font-size: 1.08rem;
+      }
+
+      .card p,
+      .arch-node span,
+      .doc-list span,
+      .support p {
+        color: var(--muted);
+        line-height: 1.55;
+        overflow-wrap: anywhere;
+      }
+
+      code {
+        color: var(--silver);
+        font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+        overflow-wrap: anywhere;
+        word-break: break-all;
+      }
+
+      .arch-panel {
+        margin-top: 24px;
+        padding: 18px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #070809;
+      }
+
+      .arch-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        margin-bottom: 18px;
+      }
+
+      .arch-title {
+        margin: 0;
+        color: var(--quiet);
+        font-size: 0.82rem;
+        font-weight: 900;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+
+      .arch-tags {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
+      .arch-tags span {
+        padding: 6px 9px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--muted);
+        font-size: 0.78rem;
+        font-weight: 800;
+      }
+
+      .arch-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 48px minmax(0, 1.18fr) 48px minmax(0, 1fr);
+        gap: 12px;
+        align-items: stretch;
+      }
+
+      .arch-stack {
+        display: grid;
+        align-content: start;
+        gap: 12px;
+      }
+
+      .arch-lane {
+        color: var(--quiet);
+        font-size: 0.78rem;
+        font-weight: 900;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+      }
+
+      .arch-node {
+        min-height: 96px;
+        padding: 14px;
+        border-left: 4px solid var(--green);
+      }
+
+      .arch-node.host { border-left-color: var(--accent); }
+      .arch-node.runtime { border-left-color: var(--warn); }
+      .arch-node.optional { border-left-color: #9b92cf; }
+      .arch-node.client { border-left-color: var(--silver); }
+
+      .arch-node strong {
+        display: block;
+        margin-bottom: 6px;
+        color: var(--ink);
+      }
+
+      .arch-arrow-column {
+        display: grid;
+        align-items: center;
+      }
+
+      .arch-arrow {
+        position: relative;
+        height: 2px;
+        background: var(--line-strong);
+      }
+
+      .arch-arrow::after {
+        content: "";
+        position: absolute;
+        top: 50%;
+        right: -1px;
+        width: 10px;
+        height: 10px;
+        border-top: 2px solid var(--line-strong);
+        border-right: 2px solid var(--line-strong);
+        transform: translateY(-50%) rotate(45deg);
+      }
+
+      .arch-notes {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 16px;
+      }
+
+      .arch-note {
+        padding: 12px;
+        color: var(--muted);
+        font-size: 0.9rem;
+        line-height: 1.45;
+        background: var(--panel-2);
+      }
+
+      .split {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(280px, 440px);
+        gap: 26px;
+        align-items: start;
+      }
+
+      #quick-start p:not(.section-lede) {
+        color: var(--muted);
+        line-height: 1.6;
+      }
+
+      .tech-list {
+        display: grid;
+        gap: 10px;
+        padding: 0;
+        margin: 0;
+        list-style: none;
+      }
+
+      .tech-list li {
+        padding: 12px 14px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+        color: var(--muted);
+        line-height: 1.5;
+      }
+
+      .terminal {
+        max-width: 100%;
+        overflow: auto;
+        padding: 18px;
+        border: 1px solid var(--line-strong);
+        border-radius: 8px;
+        background: #050606;
+        color: #e7e8e3;
+        font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+        font-size: 0.86rem;
+        line-height: 1.65;
+      }
+
+      .terminal code { white-space: pre; }
+
+      .doc-list {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+        gap: 12px;
+      }
+
+      .doc-list a {
+        display: block;
+        min-height: 78px;
+        padding: 16px;
+        color: var(--ink);
+        font-weight: 850;
+        text-decoration: none;
+      }
+
+      .doc-list span {
+        display: block;
+        margin-top: 5px;
+        font-size: 0.9rem;
+        font-weight: 500;
+      }
+
+      .support {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 24px;
+        padding: 28px;
+        background:
+          linear-gradient(90deg, rgba(143, 183, 196, 0.11), rgba(216, 217, 212, 0.04)),
+          var(--panel);
+      }
+
+      .support p {
+        max-width: 720px;
+        margin-bottom: 0;
+      }
+
+      footer {
+        padding: 26px 0 44px;
+        color: var(--quiet);
+        font-size: 0.92rem;
+      }
+
+      @media (max-width: 860px) {
+        .wrap {
+          width: calc(100% - 20px);
+          max-width: 1160px;
+        }
+
+        .topbar-inner {
+          align-items: flex-start;
+          flex-direction: column;
+          padding: 14px 0;
+        }
+
+        .topbar { position: static; }
+
+        .nav {
+          display: grid;
+          grid-template-columns: 1fr;
+          justify-content: stretch;
+          width: 100%;
+        }
+
+        .nav a { width: 100%; }
+
+        .actions {
+          display: grid;
+          grid-template-columns: 1fr;
+          width: 100%;
+        }
+
+        .quick-nav {
+          display: grid;
+          grid-template-columns: 1fr;
+          width: 100%;
+        }
+
+        .nav a,
+        .button {
+          white-space: normal;
+          text-align: center;
+        }
+
+        .hero {
+          grid-template-columns: 1fr;
+          min-height: auto;
+          padding-top: 48px;
+        }
+
+        .status-strip,
+        .arch-notes {
+          grid-template-columns: 1fr;
+        }
+
+        .split { grid-template-columns: 1fr; }
+
+        .arch-header {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+
+        .arch-tags { justify-content: flex-start; }
+
+        .arch-grid { grid-template-columns: 1fr; }
+
+        .arch-arrow-column { min-height: 28px; }
+
+        .arch-arrow {
+          width: 2px;
+          height: 28px;
+          justify-self: center;
+        }
+
+        .arch-arrow::after {
+          top: auto;
+          right: 50%;
+          bottom: -1px;
+          transform: translateX(50%) rotate(135deg);
+        }
+
+        .support {
+          align-items: flex-start;
+          flex-direction: column;
+        }
+      }
+
+      @media (max-width: 460px) {
+        .actions {
+          grid-template-columns: 1fr;
+        }
+
+        .button { width: 100%; }
+
+        h1 { font-size: clamp(3.2rem, 23vw, 5.2rem); }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="wrap topbar-inner">
+        <a class="brand" href="./">ovpn</a>
+        <nav class="nav" aria-label="Primary navigation">
+          <a href="https://github.com/agentram/ovpn">GitHub</a>
+          <a href="#quick-start">Quick start</a>
+          <a href="#design">Design</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#docs">Docs</a>
+          <a href="donate/">Donate</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="hero-shell">
+        <section class="wrap hero">
+          <div>
+            <div class="eyebrow">For operators and engineers</div>
+            <h1>ovpn</h1>
+            <p class="lede">
+              Deploy Xray servers, issue client access, check the runtime, and recover from backups with a local Go CLI. State stays local and deployments go over SSH. Licensed under Apache 2.0.
+            </p>
+            <div class="actions">
+              <a class="button primary" href="https://github.com/agentram/ovpn/releases/tag/1.13.1">Download CLI</a>
+              <a class="button" href="#quick-start">First connection</a>
+              <a class="button" href="https://github.com/agentram/ovpn">View repository</a>
+            </div>
+            <div class="quick-nav" aria-label="Fast navigation">
+              <a href="#design">design</a>
+              <a href="#automation">automation</a>
+              <a href="doc.html?doc=ha.md">HA guide</a>
+              <a href="doc.html?doc=security.md">security</a>
+              <a href="doc.html?doc=cli.md">CLI guide</a>
+              <a href="doc.html?doc=transports.md">transports</a>
+              <a href="doc.html?doc=monitoring.md">monitoring</a>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="wrap status-strip" aria-label="Project properties">
+        <div class="stat">
+          <strong>Local state</strong>
+          <span><code>~/.ovpn</code> stores servers, users, quotas, and deploy metadata.</span>
+        </div>
+        <div class="stat">
+          <strong>SSH deploy</strong>
+          <span>The CLI renders runtime bundles locally and applies them over SSH/SCP.</span>
+        </div>
+        <div class="stat">
+          <strong>Docker runtime</strong>
+          <span>Xray, agent, proxy, and monitoring run under Compose in <code>/opt/ovpn</code>.</span>
+        </div>
+        <div class="stat">
+          <strong>HA option</strong>
+          <span>HAProxy can front several VPN backends and apply country preset routing.</span>
+        </div>
+      </div>
+
+      <section class="wrap" id="quick-start">
+        <h2>Your first connection</h2>
+        <p class="section-lede">
+          Download the CLI, deploy a server, create a user, and import the link or QR code into a client.
+        </p>
+        <div class="split">
+          <div>
+            <h3>1. Download the CLI</h3>
+            <p>
+              Core <a href="https://github.com/agentram/ovpn/releases/tag/1.13.4">1.13.4</a> is source-only. Choose a prebuilt archive from <a href="https://github.com/agentram/ovpn/releases/tag/1.13.1">1.13.1</a> for Linux or macOS, on Intel/AMD 64-bit or ARM64. Extract it and open a terminal in that directory. Release binaries include the Linux runtime assets; Go and Docker are not required on your workstation.
+            </p>
+            <h3>2. Prepare a server</h3>
+            <p>
+              Use a clean Debian 12+ or Ubuntu 22.04+ host, a domain that resolves to it, and SSH key access. Port <code>443/tcp</code> must be free and allowed through the host and provider firewalls.
+              Connect once with <code>ssh -i &lt;ssh-private-key&gt; root@&lt;server-ip&gt;</code> and verify the host key. Replace all placeholders in the commands, including the SSH private key path.
+            </p>
+            <h3>3. Deploy and create access</h3>
+            <p>
+              Run the commands shown here. <code>server init</code> installs Docker/Compose if needed and performs the first runtime deployment. Use <code>deploy</code> for later runtime changes. On an existing installation, <code>user add</code> provisions the user across all enabled servers.
+            </p>
+            <h3>4. Connect a client</h3>
+            <p>
+              Import the personal VLESS link or terminal QR code, connect, and load an HTTPS page while checking the client's traffic counter. The <a href="doc.html?doc=clients.md">client guide</a> has platform-specific instructions. Treat the link and QR code as credentials.
+            </p>
+            <p>
+              <code>doctor</code> checks the server runtime; a successful request through the client confirms the client path. See the <a href="https://github.com/agentram/ovpn#quick-start">full quick start</a> for download choices and troubleshooting, and the <a href="https://github.com/agentram/ovpn/blob/main/README.ansible.md">Ansible bootstrap</a> for production host hardening.
+            </p>
+          </div>
+          <pre class="terminal" id="quick-commands"><code>./ovpn version
+
+./ovpn server add \
+  --name &lt;server&gt; \
+  --host &lt;server-ip&gt; \
+  --domain &lt;domain&gt; \
+  --ssh-user root \
+  --ssh-port 22 \
+  --ssh-identity &lt;ssh-private-key&gt;
+
+./ovpn server init &lt;server&gt;
+./ovpn doctor &lt;server&gt;
+./ovpn user add --username &lt;user&gt;
+./ovpn user link \
+  --server &lt;server&gt; \
+  --username &lt;user&gt;</code></pre>
+        </div>
+      </section>
+
+      <section class="wrap" id="design">
+        <h2>Control plane without a public admin API</h2>
+        <p class="section-lede">
+          ovpn is built around files, SSH access, and reproducible deploys. The public repository contains the tool and templates; real inventory, hostnames, tokens, keys, and local state stay outside it.
+        </p>
+        <div class="grid">
+          <article class="card">
+            <h3>Desired state on the operator machine</h3>
+            <p>Servers, users, quotas, and deploy metadata live under <code>~/.ovpn</code>. Deploy renders that state into the remote runtime.</p>
+          </article>
+          <article class="card">
+            <h3>Go CLI, Linux runtime</h3>
+            <p>The operator uses one CLI. Release builds embed Linux runtime assets for <code>ovpn-agent</code> and the Telegram bot.</p>
+          </article>
+          <article class="card">
+            <h3>Docker Compose on hosts</h3>
+            <p>Xray, the agent, monitoring, optional proxy, and backups are kept under <code>/opt/ovpn</code> for predictable maintenance.</p>
+          </article>
+          <article class="card">
+            <h3>Multi-host operations</h3>
+            <p>User add/remove/enable/disable, expiry, and quota commands can apply to all enabled VPN hosts by default.</p>
+          </article>
+          <article class="card">
+            <h3>Security defaults</h3>
+            <p>The minimal Xray profile blocks BitTorrent and public tracker domains. Ansible can add host-level Tor exit filtering.</p>
+          </article>
+          <article class="card">
+            <h3>Operational checks</h3>
+            <p><code>doctor</code>, status, logs, backup, restore, cleanup, monitoring, and release smoke checks are first-class workflows.</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="wrap" id="architecture">
+        <h2>Architecture</h2>
+        <p class="section-lede">
+          Operations start from the operator machine. VPN hosts receive rendered Compose bundles. Clients connect directly to one or more VPN hosts, or through an optional HA entrypoint.
+        </p>
+        <div class="arch-panel" aria-label="ovpn architecture diagram">
+          <div class="arch-header">
+            <p class="arch-title">local control / remote runtime</p>
+            <div class="arch-tags" aria-label="architecture properties">
+              <span>SSH/SCP</span>
+              <span>Docker Compose</span>
+              <span>Desired state</span>
+              <span>Optional HA</span>
+            </div>
+          </div>
+          <div class="arch-grid">
+            <div class="arch-stack">
+              <div class="arch-lane">Operator machine</div>
+              <div class="arch-node">
+                <strong>ovpn CLI</strong>
+                <span>Deploys, user changes, quotas, status checks, logs, backup, restore, cleanup, and monitoring setup.</span>
+              </div>
+              <div class="arch-node">
+                <strong>Local state</strong>
+                <span><code>~/.ovpn</code> stores desired state and metadata. Private operational data stays local.</span>
+              </div>
+              <div class="arch-node">
+                <strong>Ansible baseline</strong>
+                <span>Bootstrap and maintenance playbooks handle Docker, firewall, SSH, unattended upgrades, and host hardening.</span>
+              </div>
+            </div>
+            <div class="arch-arrow-column" aria-hidden="true"><div class="arch-arrow"></div></div>
+            <div class="arch-stack">
+              <div class="arch-lane">VPN hosts</div>
+              <div class="arch-node host">
+                <strong>VPN host A</strong>
+                <span><code>/opt/ovpn</code> contains Docker Compose, Xray on <code>443/tcp</code>, ovpn-agent, config, and snapshots.</span>
+              </div>
+              <div class="arch-node runtime">
+                <strong>VPN host B..N</strong>
+                <span>Additional hosts use the same runtime model for users, quotas, health, and metrics.</span>
+              </div>
+              <div class="arch-node optional">
+                <strong>Monitoring</strong>
+                <span>Optional Prometheus, Grafana, Alertmanager, cAdvisor, node-exporter, and Telegram operator bot.</span>
+              </div>
+            </div>
+            <div class="arch-arrow-column" aria-hidden="true"><div class="arch-arrow"></div></div>
+            <div class="arch-stack">
+              <div class="arch-lane">Traffic path</div>
+              <div class="arch-node optional">
+                <strong>HAProxy entrypoint</strong>
+                <span>Optional proxy node with country presets, local-destination bypass, foreign relay, and backend pool failover.</span>
+              </div>
+              <div class="arch-node client">
+                <strong>Clients</strong>
+                <span>Mobile and desktop clients import a VLESS link or QR and use the public <code>443/tcp</code> endpoint.</span>
+              </div>
+            </div>
+          </div>
+          <div class="arch-notes">
+            <div class="arch-note">Release archives contain only <code>ovpn</code>; embedded runtime assets are materialized during deploy.</div>
+            <div class="arch-note">Runtime mutations use the agent fast path and fall back to full deploy when needed.</div>
+            <div class="arch-note">The public workflows validate Go, Ansible, security scans, docs, and release packaging.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="wrap" id="automation">
+        <h2>Automation surface</h2>
+        <p class="section-lede">
+          The CLI is the operator surface for initial bootstrap, normal deploys, user lifecycle, quotas, monitoring, and recovery.
+        </p>
+        <ul class="tech-list">
+          <li><code>server init</code> and <code>deploy</code> render desired state and apply it through SSH/SCP.</li>
+          <li><code>user add</code>, <code>user rm</code>, <code>quota-set</code>, and expiry commands mirror users across enabled servers.</li>
+          <li><code>doctor</code>, <code>status</code>, logs, backups, restore, cleanup, and monitoring are built-in workflows.</li>
+          <li>GitHub Actions cover Go quality, Ansible quality, security scans, and self-contained release packaging.</li>
+        </ul>
+      </section>
+
+      <section class="wrap" id="docs">
+        <h2>Documentation</h2>
+        <p class="section-lede">
+          Documentation links open in the GitHub Pages renderer so Markdown files remain readable outside GitHub.
+        </p>
+        <div class="doc-list">
+          <a href="https://github.com/agentram/ovpn#readme">README <span>Operator entrypoint and quick start.</span></a>
+          <a href="doc.html?doc=cli.md">CLI operations <span>Command map, user support flows, and targeted debug windows.</span></a>
+          <a href="doc.html?doc=transports.md">Transport profiles <span>Fallback profile workflow for TCP and XHTTP links.</span></a>
+          <a href="doc.html?doc=clients.md">Client guide EN <span>End-user VLESS setup for iOS, Android, Windows, and macOS.</span></a>
+          <a href="doc.html?doc=clients-ru.md">Client guide RU <span>Russian end-user VLESS setup for iOS, Android, Windows, and macOS.</span></a>
+          <a href="doc.html?doc=monitoring.md">Monitoring <span>Prometheus, Grafana, alerts, and Telegram bot operations.</span></a>
+          <a href="doc.html?doc=probes.md">Traffic probes <span>HTTPS client checks and private exports for Xray Checker.</span></a>
+          <a href="doc.html?doc=subscriptions.md">Client subscriptions <span>Stable multi-server URLs, prepared bundles, and delivery-token revocation.</span></a>
+          <a href="doc.html?doc=ha.md">HA topology <span>Proxy role, backend pools, split routing, and failure model.</span></a>
+          <a href="doc.html?doc=security.md">Security model <span>Threat surface, REALITY guidance, host hardening, and secrets handling.</span></a>
+          <a href="doc.html?doc=ci.md">CI/CD <span>Public workflow boundaries, release rules, and local parity checks.</span></a>
+          <a href="doc.html?doc=testing.md">Testing <span>Repository test strategy and validation commands.</span></a>
+          <a href="doc.html?doc=upgrades.md">Upgrades <span>Version bumps, rollback, cleanup, and operational recovery.</span></a>
+        </div>
+      </section>
+
+      <section class="wrap">
+        <div class="support">
+          <div>
+            <h2>Project updates and support</h2>
+            <p>
+              Follow development notes on X, or support maintenance through the donation page.
+            </p>
+          </div>
+          <div class="actions">
+            <a class="button" href="https://x.com/OVPN_project">Follow on X</a>
+            <a class="button primary" href="donate/">Donate</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="wrap">
+      OVPN Core is licensed under the <a href="https://github.com/agentram/ovpn/blob/main/LICENSE">Apache License 2.0</a>.
+    </footer>
+  </body>
+</html>

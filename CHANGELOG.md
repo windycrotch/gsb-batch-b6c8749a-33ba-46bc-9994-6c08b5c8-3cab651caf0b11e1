@@ -1,0 +1,474 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on Keep a Changelog and this repository uses plain semantic versions without a `v` prefix.
+
+## 1.13.4
+
+- Add an upgrade regression test: state created by 1.11.2 must render the same Xray server config (except the intended `statsUserOnline` policy), for previews and for deploys of an already deployed server, and the same client links for the XHTTP, self-SNI TLS and VLESS Encryption profiles.
+- Record the Core version, source commit, uncommitted-changes flag and connection diagnostics mode in each deploy revision, and warn when a deploy disables the Xray access log. Builds without VCS information, such as builds from a source archive, record `commit=unknown`.
+- Cover `vless-xhttp-plain` and `vless-xhttp-vlessenc` links in the Docker client compatibility test, including refusal of a disabled user.
+- Update `github.com/pion/dtls/v3` to 3.1.14 to resolve four HIGH advisories reported by the dependency scan.
+
+## 1.13.3
+
+- Keep sanitized output from failed server diagnostics and VPN connection checks available in the current Desk session.
+- Expose configured connection methods as structured Desk results and report unavailable deployment runtime assets.
+- Include the resolved Xray image in deployment plans for Desk review.
+
+## 1.13.2
+
+- Release OVPN Core source under Apache License 2.0. This release contains source archives. Earlier releases retain their existing terms.
+
+## 1.13.1
+
+- Update GitHub issue and pull request templates to record ownership, review decisions, and release evidence.
+
+## 1.13.0
+
+Move the desktop, Android and iOS application source and build pipelines into separate repositories. Keep the CLI, server components and client-compatible VPN access APIs here. Replace deployment-specific test fixture values with synthetic data.
+
+### Added
+- Manage VPN subscriptions through Desk and CLI, publish verified public routes, and report profile revisions. Allow workspace-local names for nodes and transport profiles.
+- Add proxy/backend topology, direct-routing presets, agent-collected HAProxy health and backend-first HA application with verified backups and dependency failure blocking. Include entry-server setup and actual HAProxy Docker failover/recovery acceptance in CI.
+- Add user creation, enable/disable, expiry and rolling quota changes, explicit QR/link delivery, and one-time setup codes that verify trusted HTTPS delivery and the published profile snapshot before issue.
+- Expose the CLI command catalog through additive machine protocol 1 methods. Review affected servers and input values before writes; deletion, restore and cleanup require a separate typed confirmation.
+- Coordinate CLI and Desk mutations with an encrypted operation journal, snapshot checks, idempotency keys, process ownership and local/remote writer locks. Reconcile interrupted user changes and retain separate outcomes for each server.
+- Add a server setup wizard with fingerprint review, pinned SSH trust, SSH/sudo checks and installation, plus deployment, restart, profile/backend, log, debug, backup and recovery actions.
+- Refresh service/traffic data every 30 seconds and current Xray presence every 10 seconds while Desk is open. Show unknown readings explicitly and keep per-server rolling quotas separate.
+- Check every eligible user/profile every 15 minutes after consent, with immediate refresh for changed access, four shared traffic slots, one slot per server, native TLS/REALITY probes and pinned Checker for compatible XHTTP. Keep Knife in advanced diagnostics and mask probe activity from current-user presence.
+
+### Security
+- Update the WebSocket dependency to address GO-2026-6278.
+
+### Fixed
+- Restore from a staged archive even if the runtime was lost. Snapshot existing state privately and prune only after recovery starts the services successfully.
+- Reject disabled nodes in HA plans and let the server wizard save corrected SSH settings only after validating them.
+- Index the encrypted operation journal, expire unused plans, bound completed history, and show Cancel only to the job's owner.
+- Verify delivery before creating subscription users and keep interrupted operations resumable.
+
+### Changed
+- Retire Google and email sign-in for subscription delivery. Existing anonymous device receipts continue to work.
+- Keep setup codes valid for 30 minutes by default and allow a longer one-time code lifetime of up to 72 hours.
+- Fix SQLite file URIs for Windows workspaces and observation history, including spaces and non-ASCII paths. Keep the version command independent of local state and check native workspace access in the packaging matrix.
+- Replace overflowing action button grids with compact primary actions and a searchable grouped catalog. Translate diagnostic task states and keep task completion separate from connection success.
+- Preserve usage for disabled users, keep missing quota data unknown, and verify suspended access without requiring an active quota policy. Mark incomplete user distribution as partial and checkpoint local repair per target.
+- Require Go 1.27.4 for the standard-library HTTP security fix and use GTK4/WebKitGTK 6 dependencies for native Linux builds.
+- Create private, consistent SQLite backup snapshots while monitoring continues; validate remote archives and checksums before reporting backup success.
+- Bundle matching Linux agent binaries into development Desk workers so deployment does not require Go source on the operator's computer.
+- Extend regression coverage with real-worker Desk journeys, telemetry/queue edges, independent-process locking and crash-after-write recovery. Native three-platform acceptance and the five-person usability pilot remain release gates.
+
+## 1.12.0
+
+### Added
+- Gate merges on CLI, Desk and Android release journeys selected by the changed code, with disposable workspaces and real pinned Checker/Knife probes.
+- Add O Tunnel for Android with one-time setup codes, camera and saved QR import, and English, Russian and Simplified Chinese. Switch TCP/TLS or TCP/REALITY profiles from the home screen and preview a local connection report before sharing.
+- Open the configured OVPN workspace on Desktop startup and select eligible users per server for manual checks, schedules and Knife diagnostics. Remove simulated inventory and actions from the application.
+- Add opt-in native/Checker schedules, persisted observation history and incidents, pinned Checker/Knife installation and finite Knife diagnostics in Desktop and `observe` CLI. Reserve daily check attempts, reject duplicate schedules, separate observer errors from traffic failures, and expire evidence after source/configuration changes.
+- Preview create/enable/disable user intent through a shared, read-only planner in Desktop and `user plan`. Show current/proposed policy for every enabled node and reject a changed local snapshot with `--expect-digest`; live execution still requires the operation journal and locking milestone.
+- Expose paged desktop user-policy inventory without client credentials, add clearer green/red/amber status styling and expand the application plan with monitoring, Checker/Knife integration and change/recovery workflow previews. Live server/user writes remain planned.
+- Add the first OVPN Desk development build: English/Russian React UI, a Wails host with a verified bundled worker, read-only inventory and explicit native HTTPS checks. Add protocol 1 via `ovpn machine --stdio --protocol 1`; server write workflows and public desktop installers remain future work.
+- Document the OVPN Desk architecture and visual direction, with an interactive desktop prototype using sample data. This is a design proposal, not a native desktop release.
+- Export per-user multi-server subscriptions and publish stable URLs with token rotation, revocation and per-profile expiry filtering. An optional read-only delivery service consumes prepared bundles without the control database or SSH keys, and requires TLS outside loopback.
+- Export private, profile-aware Xray JSON files for Xray Checker with `user export --format xray-checker`.
+- Check HTTPS traffic over TCP/REALITY or TCP/TLS from the operator machine with `user probe`, using the pinned Xray client core and credential-free JSON results. Probes enforce TLS verification, time and response-size limits, and the expected HTTP status without redirects or a direct fallback.
+
+### Fixed
+- Preserve Vision flow when adding users at runtime to the VLESS Encryption/XHTTP inbound. Show an explicit compatibility result when Knife rejects unencrypted VLESS for a public IP.
+- Distinguish agent-default, explicit and disabled quotas in desktop user inventory instead of presenting inherited defaults as unlimited.
+- Wait for the verified HTTPS fixture and server listener in client compatibility tests instead of relying on a fixed startup delay.
+- Complete the project site's first-server example with user creation and remove the redundant deploy after `server init`.
+- Put release downloads and the first-connection workflow near the start of the README and project site, with SSH prerequisites and client verification steps.
+
+### Security
+- Update `golang.org/x/net` to `0.62.0` for GO-2026-6860 and GO-2026-6866.
+- Update `github.com/andybalholm/brotli` to `1.2.7` and `github.com/klauspost/compress` to `1.20.2` for GO-2026-6888 and GO-2026-6865.
+
+## 1.11.2
+
+### Fixed
+- Preserve service-specific certificate, runtime and snapshot ownership during `server init` instead of recursively reassigning the deployment directories (#49).
+- Explain how to restore self-SNI certificate permissions after an earlier init reset them.
+- Add a Linux Docker regression for repeated bootstrap and certificate access by the unprivileged Xray runtime on VPN and proxy servers.
+
+### Security
+- Require Go `1.27.3` for the `crypto/x509` certificate distrust fix (GO-2026-6809).
+
+## 1.11.1
+
+### Added
+- Persist a per-server REALITY minimum client version, configurable before init or through `server set-reality-min-client-version`; retain the upstream default unless explicitly changed.
+- Test REALITY and TCP/TLS self-SNI HTTPS traffic with Xray, sing-box and Mihomo cores in an isolated Docker network.
+
+### Fixed
+- Preserve the selected REALITY client policy across redeploys and user changes; new servers inherit it from the first enabled server of the same role unless overridden.
+- Keep expired users out of deployed configs even when no quota blocks exist.
+- Generate valid IPv6 VLESS endpoints and escape profile labels correctly.
+
+### Security
+- Run the gosec high/high gate through golangci-lint for Go 1.27 export-format support.
+- Update Go to `1.27.2` and `golang.org/x/net` to `0.60.0` for the HTTP/2 security fixes.
+
+## 1.11.0
+
+### Added
+- Support `vless-tcp-tls-selfsni-web` on proxy servers, including TLS certificates and the internal HTTPS fallback site (#45).
+
+### Fixed
+- Require REALITY on proxy VPN backends and reject profile changes that would disable their relay listener.
+- Preserve the Vision flow when re-enabling self-SNI users through the runtime API or quota recovery.
+- Clarify proxy certificate preparation, source-build requirements and HTTPS verification.
+
+## 1.10.0
+
+### Fixed
+- Local config validation uses the CLI user's UID/GID to read owner-only geodata without changing file permissions (#44).
+- Geodata permission errors now point to filesystem access instead of disabling the security profile.
+
+### Security
+- Validation configs use private temporary directories and `0600` permissions, with automatic cleanup.
+- Updated Go to `1.27.1`, dependencies, pinned Actions, security tools and runtime images; consolidated Dependabot #39, #41 and #43.
+- Aligned the Xray Go module with runtime `26.7.28`, including its TLS pinning fix; retained patched gRPC `1.83.2`.
+
+## 1.9.0
+
+### Added
+- Added experimental `vless-xhttp-vlessenc`: XHTTP on `13180/tcp` with Xray VLESS Encryption (`mlkem768x25519plus.native`), cluster-shared encrypted key material, and profile-specific client links.
+
+### Docs
+- Documented the required Ansible firewall change, client compatibility boundary, rollout commands, and handling of VLESS Encryption client/server values.
+
+## 1.8.0
+
+### Security
+- Updated the CI Ansible pin to `ansible-core 2.20.7`, which includes the fix for the `ansible-galaxy` argument-injection advisory.
+- Removed the ambiguous `xhttp` profile alias; use `vless-xhttp-plain` explicitly.
+
+### Added
+- Added opt-in `vless-tcp-tls-selfsni-web` transport profile: VLESS over TCP/TLS on `443/tcp` with Xray fallback to an internal static `ovpn-web` service for ordinary HTTPS responses.
+- Added optional Ansible self-SNI prerequisites in a separate `camouflage.yml` task file for certificate issuance, renewal hook, fallback site directory, and conditional `80/tcp` firewall access.
+- Added profile-aware validation and link generation for self-SNI, including a clear `443/tcp` conflict with the TCP/REALITY profile.
+- Added `--fingerprint` and `--spider-x` overrides to `user link` and `user qr`, plus `--fingerprint` / `--fingerprints` export variants for operators who need explicit client-link hardening.
+- Added `--legacy-reality` and `--no-spider-x` link-generation options for compatibility checks with older REALITY client profiles.
+- Added a doctor warning when `reality_server_name` differs from the `reality_target` host, because target/SNI changes require deliberate server config updates, deploy, and fresh REALITY links.
+
+### Changed
+- Refreshed Go dependencies, including Prometheus client, `golang.org/x/crypto`, gRPC, sqlite, and table rendering libraries.
+- Updated pinned GitHub Actions versions for checkout, Go setup, Python setup, cache metadata, and golangci-lint.
+- New generated REALITY/TLS client links now default to `fp=firefox` instead of `fp=chrome` and include a stable per-user REALITY `spx` path. Existing imported user profiles keep working until users import a newly generated link.
+- Made `vless-reality-tcp-vision` the default REALITY profile and removed the unused `vless-reality-xhttp` and `vless-ws-tls-web` profiles from the supported/deployable profile set. Old local records are normalized without rendering those profiles again.
+- Updated the repository Xray default to `26.7.28`; REALITY target/SNI changes remain explicit per-server operations.
+- Minimal security routing blocks IPv6-literal destinations again (`::/0 -> block`) so IPv4-only VPS hosts do not accept unroutable client-preferred IPv6 targets and then stall traffic.
+
+### Docs
+- Documented the self-SNI rollout path, certificate prerequisites, fallback-site behavior, and when users need new links.
+
+## 1.7.4
+
+### Security
+- Bumped the GitHub Actions toolchain and Go dependencies from the superseded dependency PRs.
+- Bumped the Go toolchain requirement from `1.26.4` to `1.26.5` to clear the reachable `crypto/tls` finding reported by `govulncheck`.
+
+### Fixed
+- The Ansible security role now persists `nf_conntrack` module loading through `/etc/modules-load.d/98-ovpn-conntrack.conf`, so conntrack sysctl limits are applied reliably after reboot.
+- Quota reset and automatic quota unblock now treat "runtime user already exists" from Xray as an idempotent success. This lets operators reset or re-enable a user when the remote runtime already contains the user but local quota state still marks them as blocked.
+
+## 1.7.3
+
+### Fixed
+- `ovpn server monitor telegram-setup` now force-recreates the `ovpn-telegram-bot` container immediately after uploading the new token file, so the bot always starts with the correct token. Previously the deploy step could start the bot with the old on-disk token before the new token was written, and the subsequent `monitor up` call did not force-recreate the already-running container.
+
+### Docs
+- Expanded `docs/monitoring.md` Telegram setup section with step-by-step BotFather bot creation instructions and a `@RawDataBot` tip for finding your numeric Telegram user ID (`owner-user-id`).
+
+## 1.7.2
+
+### Security
+- Bumped `golang.org/x/net` from `0.54.0` to `0.55.0` to clear six HIGH advisories flagged by the Trivy filesystem scan (`CVE-2026-25680`, `CVE-2026-25681`, `CVE-2026-27136`, `CVE-2026-39821`, `CVE-2026-42502`, `CVE-2026-42506`). These were not reachable per `govulncheck`, but the dependency-scan gate flags them regardless.
+
+### Changed
+- Ansible now defaults the managed swapfile to `2GiB` and applies the swap baseline before package-heavy bootstrap and host-maintenance tasks, so low-memory hosts can grow swap before apt/appstream work runs.
+
+## 1.7.1
+
+### Changed
+- Monitoring now samples host/container metrics every `60s`, enables Prometheus WAL compression, reduces cAdvisor housekeeping overhead, disables Grafana background reporting/update checks, and makes memory/collector warning alerts less noisy while keeping resolved notifications.
+- Prometheus now also has a `512MB` TSDB size cap, host memory gets a fast `64MiB` critical guard, runtime operation warnings require repeated failures, cAdvisor OOM events are alerted explicitly, and the conntrack textfile timer is aligned with the `60s` scrape interval.
+- CI tool pins were refreshed for `golangci-lint`, `gosec`, `govulncheck`, and Trivy.
+
+## 1.7.0
+
+### Added
+- Added transport profile metadata and server policy fields so operators can keep the deprecated compatibility `vless-reality-tcp-vision` profile while enabling opt-in fallback profiles.
+- Added `server profile list`, `server profile enable`, `server profile disable`, and `server profile switch` for controlled profile rollout with primary-profile guard rails.
+- Added profile-aware `user link --profile`, `user qr`, and `user export --all-profiles` commands for per-user fallback links and QR codes.
+- Added profile-aware validation errors so link and QR commands explain how to enable/deploy a disabled profile instead of printing broken credentials.
+- Added optional Xray inbounds for `vless-reality-xhttp` and `vless-xhttp-plain`; deploy exposes their ports only when those profiles are enabled.
+- Added a `vless-xhttp-plain` fallback profile for networks where REALITY profiles fail or stall before traffic flows reliably.
+- Added host conntrack metrics through node-exporter's textfile collector, with missing/high/critical conntrack alerts in the bundled Prometheus rules.
+- Added `docs/transports.md` with practical rollout notes, client compatibility warnings, and diagnostics workflow.
+
+### Changed
+- Existing servers keep the original TCP/REALITY/vision profile for compatibility, while operators can opt into plain XHTTP after testing and accepting its lack of transport security.
+- Human-readable CLI list outputs for stats, top users, proxy backends, and per-user diagnostics now use the same bordered table style as `server list`.
+- Ansible host maintenance tunes conntrack for VPN/NAT workloads and opens the XHTTP fallback port in the example inventory defaults.
+
+### Fixed
+- Host maintenance preserves the hardened Xray config ownership/mode instead of loosening it while locking down runtime files.
+
+### Upgrade notes
+- To add a fallback profile such as `vless-xhttp-plain`, update the local `ovpn` binary first, make sure the host firewall allows the profile port, deploy the updated runtime, then generate new profile-specific links. Existing links keep using their original profile; users need new QR codes/links only for the newly added profile.
+
+  Example for two VPN servers and three users:
+
+  ```bash
+  # 1. Update ovpn locally or download from releases, then verify the version.
+  # From source:
+  go build -o ./ovpn ./cmd/ovpn
+  ./ovpn version
+
+  # 2. Apply host maintenance so UFW/conntrack/node-exporter textfile metrics match the new runtime.
+  # Make sure production inventory allows 13179/tcp, for example:
+  # ovpn_firewall_extra_tcp_ports:
+  #   - 13179
+  cd ansible
+  ANSIBLE_CONFIG=ansible.cfg ansible-playbook -i inventories/production/hosts.yml playbooks/host-maintenance.yml --limit vpn-a.example.net,vpn-b.example.net --check --diff
+  ANSIBLE_CONFIG=ansible.cfg ansible-playbook -i inventories/production/hosts.yml playbooks/host-maintenance.yml --limit vpn-a.example.net,vpn-b.example.net
+  cd ..
+
+  # 3. Enable the fallback profile and deploy both servers.
+  ./ovpn server profile enable vpn-a vless-xhttp-plain
+  ./ovpn server profile enable vpn-b vless-xhttp-plain
+  ./ovpn deploy vpn-a
+  ./ovpn deploy vpn-b
+  ./ovpn doctor vpn-a
+  ./ovpn doctor vpn-b
+
+  # 4. Export fallback-profile credentials for users who need to switch clients.
+  mkdir -p ~/Downloads/ovpn-xhttp
+  for server in vpn-a vpn-b; do
+    for user in user-a user-b user-c; do
+      ./ovpn user export --server "$server" --username "$user" --profile vless-xhttp-plain --out ~/Downloads/ovpn-xhttp
+    done
+  done
+
+  # Optional: make future plain `user link` output use this profile by default.
+  ./ovpn server profile switch vpn-a vless-xhttp-plain
+  ./ovpn server profile switch vpn-b vless-xhttp-plain
+  ```
+
+## 1.6.1
+
+### Changed
+- IPv6-literal destinations are no longer blackholed by the base Xray routing. Mobile clients such as iOS/Streisand can prefer IPv6 addresses before falling back to IPv4, and silently blocking `::/0` caused slow page loads and repeated app "Updating..." states.
+- Clarified HA proxy rollout order so operators attach and deploy a backend before initializing the proxy.
+
+### Fixed
+- Deploy staging now recreates `/opt/ovpn/.incoming` with `sudo` before extracting, so non-root deploy users can recover from stale staged directories containing Xray-owned access-log paths.
+- Deploy bundle uploads now allow slower WAN links up to fifteen minutes before timing out, avoiding false failures while copying multi-megabyte runtime bundles.
+- `doctor` now reads the proxy relay service identity from the root-owned Xray config through `sudo`, avoiding false backend identity failures for non-root deploy users.
+
+## 1.6.0
+
+### Added
+- Added lightweight per-user connection diagnostics based on bounded Xray access-log aggregates, including `ovpn user diagnose` and targeted `ovpn user debug` sessions for short support windows. Diagnostics default to `basic`; set `OVPN_CONNECTION_DIAGNOSTICS=off` before deploy if the operator does not want per-user connection metadata collected.
+- Added low-cardinality Prometheus metrics for recent per-user connection activity, approximate source-network counts, IPv6 destination attempts, parse errors, and tailer health.
+- Added `ovpn user debug list` so operators can see currently active targeted debug sessions.
+- Added `docs/cli.md` with a practical command map, per-user diagnostics workflow, and targeted debug usage notes.
+
+### Changed
+- Xray access logs are now rendered when connection diagnostics are enabled, shared with `ovpn-agent`, and capped at `30 MiB` as scratch data that is not backed up.
+- Xray routing now uses `domainStrategy=AsIs` so destination domains remain available to routing and diagnostics instead of being resolved during routing. On proxy-role servers, GeoIP direct rules now apply to IP-literal destinations; required country-local domain traffic should be covered by the preset's geosite/domain rules.
+- Minimal security routing now blocks IPv6-literal egress by default (`::/0 -> block`). This is a partial guard under `domainStrategy=AsIs`: it catches IPv6-literal destinations, while domain destinations are still handled by domain rules and the IPv4-preferred freedom outbound.
+- `server list` now renders a proper CLI table with headers instead of raw tab-separated columns.
+- `user reconcile` is now hidden from normal help and documented as an advanced local-state repair command rather than a routine user sync step.
+- Fresh-host Ansible bootstrap now ensures the local hostname resolves through `/etc/hosts`, avoiding noisy `sudo: unable to resolve host` warnings on template-based images.
+
+### Fixed
+- Stopping a targeted debug session now deletes that user's captured debug events immediately while leaving aggregate diagnostics intact.
+- `doctor` now reads root-owned `.env` values through `sudo` after deploy hardening locks runtime secrets down, so Xray validation and runtime probes do not fail with `.env: Permission denied`.
+- CLI calls to protected `ovpn-agent` endpoints now read `OVPN_AGENT_TOKEN` through `sudo`, keeping user/quota/runtime operations compatible with hardened remote file permissions.
+- `doctor` now checks the agent SQLite database through `sudo`, avoiding false missing-database warnings for Docker volumes owned by root.
+- Xray config validation mounts the runtime access-log directory during `xray -test`, matching the deployed diagnostics configuration.
+
+## 1.5.1
+
+### Fixed
+- `ovpn-agent` now persists its bearer token in its data directory and reuses it if it is restarted with an empty `OVPN_AGENT_TOKEN`, so a token-aware agent will not silently fall back to unauthenticated when its rendered env loses the token. Scope: this protects deploys that ship a `1.5.1+` agent; a deploy run by a pre-auth `ovpn` replaces the agent binary itself with an unauthenticated one and still disables auth, so keep every operator and host on `ovpn >= 1.5.x` — that is the only protection against the old-CLI downgrade.
+- The CLI reports a 401 from `ovpn-agent` as an explicit auth-token/version mismatch (with a `ovpn deploy` hint) rather than a generic runtime error, so the cause is clear instead of being masked by the deploy fallback.
+
+### Security
+- Bumped the pinned Go toolchain to `1.26.4` to pick up standard-library fixes for `GO-2026-5039` (`net/textproto`) and `GO-2026-5037` (`crypto/x509`).
+- Bumped pinned GitHub Actions (Dependabot): `actions/checkout` 6.0.2 → 6.0.3 and `github/codeql-action` 4.36.0 → 4.36.1.
+
+## 1.5.0
+
+### Security
+- `ovpn-agent` mutating endpoints (`/quota/*`, `/users/sync`, `/runtime/user/*`, `/collect`) now require a bearer token when `OVPN_AGENT_TOKEN` is set. The CLI auto-generates and persists a token under `~/.ovpn/secrets/agent-token` and renders it into the remote `.env`, so deploys enable it automatically. Read-only endpoints (`/metrics`, `/health`, stats/status) stay open for Prometheus and health checks.
+- Rendered `xray/config.json` is now delivered as `0640 root:<xray-gid>` (was world-readable `0644`); it embeds the REALITY private key and client UUIDs, so it is now readable only by root and the xray runtime group.
+- Added a `govulncheck` job to the security workflow.
+
+### Changed
+- Deploy bundles extract with `tar --no-same-owner`, so remote files are owned by the deploying account instead of the operator's local UID baked into the archive.
+- Repo-root `docker-compose.yml`/`docker-compose.monitoring.yml` are kept byte-identical to the embedded deploy templates (guarded by a test); the duplicate, drifted `deploy/compose/` tree was removed.
+- Both HTTP servers (`ovpn-agent`, `ovpn-telegram-bot`) now set read/write/idle timeouts.
+
+### Fixed
+- Traffic deltas and their source counter are now persisted in a single transaction, preventing double-counting if a write fails between them.
+
+## 1.4.5
+
+### Added
+- Split VPN client documentation into separate English and Russian guides.
+- Telegram `/guide` now sends both English and Russian client PDF guides when both assets are available.
+
+### Changed
+- `make docs-pdf` now builds both `clients.pdf` and `clients-ru.pdf`.
+
+## 1.4.4
+
+### Changed
+- Added focused unit coverage across CLI, agent, Telegram bot, stores, stats, SSH, backup, runtime assets, and version helpers.
+
+### Fixed
+- Release self-contained dry-run deploy smoke no longer calls remote agent HTTP endpoints while `--dry-run` is active.
+- Dry-run deploy rendering no longer reads remote quota state from an already deployed server, keeping dry-run preview local-only.
+
+## 1.4.3
+
+### Added
+- Added `ovpn user quota-set --monthly-gb <gb>` for human-sized rolling `30d` quota changes.
+- Added stronger unit coverage for quota parsing, user command argument validation, terminal QR rendering, remote agent HTTP parsing, and runtime user removal.
+
+### Changed
+- Refreshed README and GitHub Pages content for engineer-focused operations: Docker runtime, local desired state, SSH/SCP automation, HA proxy topology, security defaults, Ansible hardening, CI badges, fast navigation, and architecture diagrams.
+- Terminal QR output now uses a smaller QR encoding and trims the quiet zone without corrupting multi-byte terminal characters.
+- Remote agent HTTP calls now parse HTTP status explicitly so fallback-capable runtime mutations do not surface agent `500` responses as SSH command failures.
+
+### Fixed
+- Runtime user removal is idempotent when the user is already absent from Xray, avoiding unnecessary scary errors before deploy fallback.
+- User subcommands now reject unexpected positional arguments instead of silently ignoring mistyped input.
+
+## 1.4.2
+
+### Fixed
+- Telegram bot stale polling now degrades health metrics without failing the Docker healthcheck, avoiding restart loops during temporary Telegram API outages.
+
+## 1.4.1
+
+### Added
+- Telegram bot user-link generation now sends a QR image after the owner-only `vless://` link.
+- Added the `cn` proxy preset for China split routing, with `china` accepted as an alias.
+
+### Changed
+- Release archives now contain only the `ovpn` CLI because `ovpn-agent` and `ovpn-telegram-bot` are embedded in release builds for deploy and Telegram setup.
+- Terminal QR output for `ovpn user link` is smaller while keeping the link as the first stdout line.
+
+## 1.4.0
+
+### Added
+- Embedded Linux `ovpn-agent` and `ovpn-telegram-bot` runtime binaries in release `ovpn` builds, so normal deploys no longer require a local Go toolchain or source checkout.
+- Added default terminal QR output to `ovpn user link`, `--qr=false` for link-only output, and `--qr-file <path.png>` for saved PNG QR codes.
+
+### Changed
+- Release builds now package `ovpn-telegram-bot` alongside `ovpn` and `ovpn-agent`, and run a self-contained deploy smoke test without `go` in `PATH`.
+
+## 1.3.3
+
+### Changed
+- Simplified public documentation for first-time users, local proof-of-concept setups, and small VPS/VDS deployments.
+- Updated the pinned CodeQL SARIF upload action from `4.35.3` to `4.35.5`.
+
+## 1.3.2
+
+### Changed
+- Increased the default rolling `30d` quota for users from `200 GB` to `300 GB`.
+- Updated quota documentation and CLI help text to match the new default.
+
+## 1.3.1
+
+### Changed
+- Refreshed Go module dependencies, including the CLI table renderer, gRPC, modernc SQLite, Prometheus support libraries, and `golang.org/x` modules.
+- Documented source-root resolution for installed `ovpn` binaries that run `init` or `deploy` outside the repository checkout.
+
+### Fixed
+- Installed `ovpn` binaries now resolve the project source root before building local runtime binaries, so `server init` no longer fails with a missing `go.mod` when launched from another directory.
+- Deploy workflows now validate local runtime binary builds before bootstrapping a remote host.
+
+## 1.3.0
+
+### Changed
+- Added an Ansible host-maintenance playbook for already-deployed hosts so host baseline changes can be applied without rewriting runtime scaffolding.
+- Docker daemon management now merges live-restore and default json-file log rotation into existing daemon config for more predictable maintenance behavior.
+- SSH hardening now disables agent forwarding by default while preserving explicit TCP forwarding overrides for monitoring tunnels.
+- Host maintenance now supports optional declared apt source/package cleanup and obsolete UFW allow cleanup.
+- Login MOTD now shows OVPN service role, domain, deploy root, public VPN port, monitoring tunnel policy, and no-auto-reboot maintenance policy.
+- Monitoring compose now gives node_exporter/cAdvisor host metadata mounts and aligns Alertmanager retention with weekly expiry alert repeats.
+
+### Fixed
+- Existing OVPN runtime secret files and backup archives are locked down when present without failing on fresh hosts where those files do not exist yet.
+- Deploy now preserves the same runtime file permissions expected by host maintenance for `.env` and Xray config, avoiding permission drift after redeploys.
+- Generated Grafana provisioning now creates empty alerting/plugins directories to avoid missing-directory startup noise.
+
+## 1.2.1
+
+### Changed
+- Grafana dashboards now present sparse operational events as zero instead of empty panels, hide noisy Prometheus internals in user tables, and treat missing certificate monitoring as not configured rather than expired.
+- Container dashboard memory-percent panels now preserve per-service labels when dividing by host memory.
+- Proxy HA dashboard now distinguishes regular VPN hosts from proxy hosts instead of showing HAProxy as a broken scrape target on non-proxy deployments.
+- Ansible unattended-upgrades policy is now explicitly managed as security-only by default, with normal Ubuntu updates, Docker updates, and reboots left for manual maintenance.
+
+### Fixed
+- Host-specific unattended-upgrades package blacklists are now inventory-driven instead of hard-coded into the public defaults.
+- Container presence cards now display boolean `1`/`0` values instead of raw `container_last_seen` Unix timestamps.
+
+## 1.2.0
+
+### Added
+- Additive HA proxy topology with a new `proxy` server role, backend attachment commands, proxy-aware Xray rendering, and local HAProxy failover.
+- Country-specific proxy presets for HA, with `ru` as the first built-in preset and future presets extensible on the same `proxy` role.
+- Proxy-specific observability surfaces including Prometheus scrape config, HAProxy alerts, Grafana HA dashboard, and Telegram bot service awareness.
+- Proxy rollout and operations documentation for Ansible bootstrap, deployment order, monitoring, troubleshooting, and failure model.
+
+### Changed
+- Plain `vpn` deployments no longer carry dormant proxy relay runtime identities unless the backend is actually attached to a proxy.
+- Proxy rollout docs now require backend deploy after attachment so HA service identity reaches the backend runtime before proxy traffic is sent.
+- Monitoring docs now describe the proxy dashboard as proxy-only instead of a universal dashboard.
+
+### Fixed
+- Proxy relay now targets the HAProxy service correctly and HAProxy binds on the container network so proxy-to-backend traffic can flow.
+- Deploy and doctor remote validation paths now fail explicitly instead of hanging indefinitely on slow remote compose checks.
+- Normal deploys preserve an already running monitoring stack instead of pruning `ovpn-telegram-bot`.
+
+## 1.1.0
+
+### Added
+- User expiration dates with UTC end-of-day semantics, Telegram visibility, and Prometheus/Grafana alerting.
+- Global-by-default user mirroring across enabled servers with reconcile support and REALITY parity checks.
+- Owner-confirmed Telegram recovery actions for restart and heal flows.
+- Pinned repository versioning with `VERSION`, `CHANGELOG.md`, and automated plain-semver releases.
+- Public community scaffolding: issue forms, discussion forms, PR template, contributor guide, and template validation.
+- Generated-document tooling for rebuilding the optional VPN client PDF locally instead of tracking the binary artifact.
+
+### Changed
+- Telegram bot UX is now operations-first with compact status, services, doctor, and user audit flows.
+- Monitoring stack now exposes richer service checks and expiry-aware diagnostics.
+- User identities default to globally mirrored email addressing to avoid server-specific drift.
+- Renamed `README.codex.md` to `DEVELOPMENT.md` and rewrote contributor-facing docs for a public audience.
+- Removed deploy, backup, and restore GitHub Actions workflows from the public repository boundary.
+- Refreshed pinned runtime and monitoring versions to current stable releases in safe major lines.
+- Release automation now creates a new public release automatically when `VERSION` and `CHANGELOG.md` are updated together on `main`.
+
+### Fixed
+- Bot owner detection now falls back safely when the explicit owner user id is missing.
+- Expiry updates no longer trigger redundant runtime add operations for already-active users.
+- Existing drift and cleanup paths were hardened for multi-server user mirroring.
+- GitHub issue and discussion templates were simplified and validated against GitHub form requirements.
+- Repository hygiene checks now block tracked generated PDFs, local workstation paths, private inventories, and common secret patterns.
+- Root-disk fill prediction alert now requires both low free space and a negative trend to reduce false positives.
+
+## 1.0.0
+
+### Added
+- Initial stable release of the `ovpn` CLI, `ovpn-agent`, monitoring stack, Grafana dashboards, and Telegram bot.

@@ -1,0 +1,183 @@
+package xrayapi
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
+
+	handlercommand "github.com/xtls/xray-core/app/proxyman/command"
+	statscommand "github.com/xtls/xray-core/app/stats/command"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/proxy/vless"
+)
+
+type Client struct {
+	conn    *grpc.ClientConn
+	stats   statscommand.StatsServiceClient
+	handler handlercommand.HandlerServiceClient
+}
+
+const defaultVLESSFlow = "xtls-rprx-vision"
+
+// New dials the Xray gRPC API at addr and waits for the connection to become ready.
+func New(ctx context.Context, addr string) (*Client, error) {
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	if err := waitForReady(ctx, conn, 5*time.Second); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &Client{
+		conn:    conn,
+		stats:   statscommand.NewStatsServiceClient(conn),
+		handler: handlercommand.NewHandlerServiceClient(conn),
+	}, nil
+}
+
+// waitForReady blocks until the gRPC connection is ready or the timeout elapses.
+func waitForReady(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration) error {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	conn.Connect()
+	for {
+		state := conn.GetState()
+		if state == connectivity.Ready {
+			return nil
+		}
+		if !conn.WaitForStateChange(waitCtx, state) {
+			return fmt.Errorf("xray gRPC connection timed out (last state: %s)", state)
+		}
+	}
+}
+
+// Close closes the gRPC connection.
+func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+// QueryStats returns Xray stat counters matching pattern, optionally resetting them.
+func (c *Client) QueryStats(ctx context.Context, pattern string, reset bool) (map[string]int64, error) {
+	resp, err := c.stats.QueryStats(ctx, &statscommand.QueryStatsRequest{
+		Pattern: pattern,
+		Reset_:  reset,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(resp.Stat))
+	for _, st := range resp.Stat {
+		out[st.Name] = st.Value
+	}
+	return out, nil
+}
+
+// AddUser adds a VLESS client to a live inbound via the Handler service.
+func (c *Client) AddUser(ctx context.Context, inboundTag, email, uuid string) error {
+	acc := accountForInbound(inboundTag, uuid)
+	op := &handlercommand.AddUserOperation{
+		User: &protocol.User{
+			Email:   email,
+			Level:   0,
+			Account: serial.ToTypedMessage(acc),
+		},
+	}
+	_, err := c.handler.AlterInbound(ctx, &handlercommand.AlterInboundRequest{
+		Tag:       inboundTag,
+		Operation: serial.ToTypedMessage(op),
+	})
+	return err
+}
+
+// accountForInbound builds the VLESS account (with the appropriate flow) for an inbound.
+func accountForInbound(inboundTag, uuid string) *vless.Account {
+	acc := &vless.Account{Id: uuid}
+	// Keep runtime adds aligned with the rendered profiles that use Vision.
+	switch strings.ToLower(strings.TrimSpace(inboundTag)) {
+	case "", "vless-reality", "vless-tcp-tls-selfsni-web", "vless-xhttp-vlessenc":
+		acc.Flow = defaultVLESSFlow
+	}
+	return acc
+}
+
+// RemoveUser removes a client from a live inbound via the Handler service.
+func (c *Client) RemoveUser(ctx context.Context, inboundTag, email string) error {
+	op := &handlercommand.RemoveUserOperation{Email: email}
+	_, err := c.handler.AlterInbound(ctx, &handlercommand.AlterInboundRequest{
+		Tag:       inboundTag,
+		Operation: serial.ToTypedMessage(op),
+	})
+	return err
+}
+
+type UserCounter struct {
+	Email    string
+	Uplink   int64
+	Downlink int64
+}
+
+// ParseUserCounters folds raw `user>>>...` stat keys into per-user uplink/downlink counters.
+func ParseUserCounters(stats map[string]int64) map[string]UserCounter {
+	out := map[string]UserCounter{}
+	for name, val := range stats {
+		if !strings.HasPrefix(name, "user>>>") {
+			continue
+		}
+		parts := strings.Split(name, ">>>")
+		if len(parts) < 4 {
+			continue
+		}
+		email := parts[1]
+		dir := parts[3]
+		entry := out[email]
+		entry.Email = email
+		switch dir {
+		case "uplink":
+			entry.Uplink = val
+		case "downlink":
+			entry.Downlink = val
+		}
+		out[email] = entry
+	}
+	return out
+}
+
+// EnsureAPIReachable dials the Xray API and closes it, returning an error when it is unreachable.
+func EnsureAPIReachable(ctx context.Context, addr string) error {
+	c, err := New(ctx, addr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_, err = c.QueryStats(ctx, "", false)
+	if err != nil {
+		return fmt.Errorf("xray API not reachable: %w", err)
+	}
+	return nil
+}
+
+// OnlineUsers reads active user identifiers without fetching client IP addresses.
+func (c *Client) OnlineUsers(ctx context.Context) ([]string, error) {
+	response, err := c.stats.GetAllOnlineUsers(ctx, &statscommand.GetAllOnlineUsersRequest{})
+	if err != nil {
+		return nil, err
+	}
+	users := make([]string, 0, len(response.Users))
+	for _, name := range response.Users {
+		name = strings.TrimPrefix(name, "user>>>")
+		name = strings.TrimSuffix(name, ">>>online")
+		users = append(users, name)
+	}
+	return users, nil
+}

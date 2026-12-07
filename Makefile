@@ -1,0 +1,77 @@
+.PHONY: fmt-check vet test test-cover test-race lint gosec govulncheck docker-validate client-compatibility ansible-lint ansible-syntax repo-hygiene templates-validate actionlint docs-pdf ci-local
+
+fmt-check:
+	@files="$$(gofmt -l $$(git ls-files '*.go'))"; \
+	if [ -n "$$files" ]; then \
+		echo "Not gofmt-formatted:"; \
+		echo "$$files"; \
+		exit 1; \
+	fi
+
+vet:
+	go vet ./...
+
+test:
+	go test ./...
+
+test-cover:
+	go test -covermode=atomic -coverprofile=coverage.out ./...
+	go tool cover -func=coverage.out
+
+test-race:
+	# Vision uses upstream reflect-based TLS access; retain race instrumentation
+	# while disabling checkptr only for the VLESS implementation.
+	go test -race -gcflags='github.com/xtls/xray-core/proxy/vless/...=-d=checkptr=0' ./...
+
+lint:
+	golangci-lint run --timeout=5m
+
+gosec:
+	golangci-lint run --enable-only gosec --timeout=5m
+
+govulncheck:
+	govulncheck ./...
+
+# docker-compose.yml and docker-compose.monitoring.yml are kept byte-identical to the embedded
+# deploy templates under internal/deploy/templates, so validating them here validates what ships.
+docker-validate:
+	cp .env.example .env
+	docker compose --env-file .env -f docker-compose.yml config -q
+	docker compose --env-file .env -f docker-compose.monitoring.yml config -q
+
+client-compatibility:
+	OVPN_TEST_CLIENT_COMPAT=1 go test -v ./internal/cli -run '^TestClientCoreCompatibility$$' -count=1
+
+ansible-lint:
+	ANSIBLE_CONFIG=ansible/ansible.cfg ansible-lint -c .ansible-lint ansible
+
+ansible-syntax:
+	ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/example/hosts.yml ansible/playbooks/bootstrap.yml --syntax-check
+	ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/example/hosts.yml ansible/playbooks/deploy.yml --syntax-check
+	ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook -i ansible/inventories/example/hosts.yml ansible/playbooks/security.yml --syntax-check
+
+repo-hygiene:
+	./scripts/repo_hygiene_check.sh
+
+templates-validate:
+	./scripts/validate_github_templates.sh
+
+actionlint:
+	go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 -color
+
+docs-pdf:
+	./scripts/build_clients_pdf.sh
+
+ci-local: repo-hygiene templates-validate fmt-check vet test docker-validate ansible-lint ansible-syntax
+	@echo "Local CI checks passed"
+
+.PHONY: e2e-cli e2e-tools
+e2e-cli:
+	python3 -B tests/e2e/run.py cli
+
+e2e-tools:
+	python3 -B tests/e2e/run.py cli --tools
+
+.PHONY: e2e-ha
+e2e-ha:
+	OVPN_E2E_HA=1 go test -v -count=1 -run '^TestHAProxyFailover$$' ./internal/deploy

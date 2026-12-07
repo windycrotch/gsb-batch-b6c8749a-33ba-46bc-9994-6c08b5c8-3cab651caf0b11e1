@@ -1,0 +1,30 @@
+package cli
+
+import "github.com/spf13/cobra"
+
+// serverCmd builds the `server` command group for managing servers.
+func (a *App) serverCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "server", Short: "Manage servers"}
+	cmd.AddCommand(
+		a.newServerAddCmd(),
+		a.newServerInspectCmd(),
+		a.newServerTestCmd(),
+		a.newServerSetSSHCmd(),
+		a.newServerBackendCmd(),
+		a.newServerHAApplyCmd(),
+		a.newServerProfileCmd(),
+		a.newServerInitCmd(),
+		a.newServerSubscriptionCmd(),
+		a.newServerListCmd(),
+		a.newServerSetXrayVersionCmd(),
+		a.newServerSetRealityTargetCmd(),
+		a.newServerSetRealityMinClientVersionCmd(),
+		a.newServerStatusCmd(),
+		a.newServerBackupCmd(),
+		a.newServerRestoreCmd(),
+		a.newServerLogsCmd(),
+		a.newServerMonitorCmd(),
+		a.newServerCleanupCmd(),
+	)
+	return cmd
+}
