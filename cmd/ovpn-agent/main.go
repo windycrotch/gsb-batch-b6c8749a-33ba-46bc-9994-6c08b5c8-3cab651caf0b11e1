@@ -90,6 +90,9 @@ func main() {
 		logger:   logger,
 		observer: metrics,
 	}
+	// converger is the single serialized authority that projects the database policy/ban
+	// state onto Xray for every endpoint and the periodic collector enforcement.
+	converger := NewCoordinator(store, runtime, logger, metrics)
 
 	quotaEnforcer := &stats.QuotaEnforcer{
 		Store:                     store,
@@ -129,6 +132,16 @@ func main() {
 		Observer:        metrics,
 		Quota:           quotaEnforcer,
 		Expiry:          expiryEnforcer,
+		// Route periodic enforcement through the same serialized coordinator as the HTTP
+		// endpoints. Detach from the collector's cancellable context so a reconcile already
+		// inside its runtime-write phase is not aborted mid-RPC by the shutdown signal; the
+		// coordinator bounds each RPC and is drained explicitly during shutdown.
+		Converge: func(cctx context.Context, now time.Time) error {
+			convCtx, cancelConv := context.WithTimeout(context.WithoutCancel(cctx), 20*time.Second)
+			defer cancelConv()
+			_, err := converger.ReconcileAll(convCtx, now)
+			return err
+		},
 	}
 	go func() {
 		if err := collector.Run(ctx); err != nil && err != context.Canceled {
@@ -171,8 +184,8 @@ func main() {
 
 	refreshMetrics := newMetricsRefreshFunc(store, logger, metrics)
 	refreshMetrics(ctx)
-	if err := expiryEnforcer.Enforce(ctx, time.Now().UTC()); err != nil {
-		logger.Warn("initial expiry enforcement failed", "error", err)
+	if _, err := converger.ReconcileAll(ctx, time.Now().UTC()); err != nil {
+		logger.Warn("initial convergence failed", "error", err)
 	}
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -195,6 +208,7 @@ func main() {
 		quota:        quotaEnforcer,
 		expiry:       expiryEnforcer,
 		runtime:      runtime,
+		converger:    converger,
 		metrics:      metrics,
 		logger:       logger,
 		xrayAPI:      xrayAPI,
@@ -222,11 +236,27 @@ func main() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 	logger.Info("shutdown signal received")
+
+	// Give in-flight runtime writes a bounded window to finish (or fail explicitly). The
+	// per-RPC coordinator timeout bounds individual Xray calls; the drain below waits for
+	// every admitted convergence operation.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutdownCancel()
+
+	// Stop background workers (collector/tailer/metrics tickers) from starting new cycles.
 	cancel()
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
+	// Stop accepting new HTTP requests and wait for in-flight handlers. Each mutating handler
+	// runs inside the coordinator's tracked serialized section.
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("graceful shutdown failed", "error", err)
+		logger.Warn("graceful HTTP shutdown failed", "error", err)
 	}
+
+	// Wait for any convergence operation still in its runtime-write phase (e.g. a collector
+	// reconcile that started just before the signal). After this returns no coordinator
+	// operation can still write to Xray, so shutdown cannot leave an orphan user behind.
+	if err := converger.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("convergence drain did not complete", "error", err)
+	}
+	logger.Info("ovpn-agent stopped")
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -25,6 +26,7 @@ type routeDeps struct {
 	quota        *stats.QuotaEnforcer
 	expiry       *stats.ExpiryEnforcer
 	runtime      stats.RuntimeManager
+	converger    *Coordinator
 	metrics      *agentMetrics
 	logger       *slog.Logger
 	xrayAPI      string
@@ -203,6 +205,12 @@ func newMetricsRefreshFunc(store *remote.Store, logger *slog.Logger, metrics *ag
 
 // registerHTTPRoutes wires the agent's HTTP handlers (health, stats, quota, user sync, and runtime user add/remove) onto mux.
 func registerHTTPRoutes(ctx context.Context, mux *http.ServeMux, d routeDeps) {
+	// Every mutating endpoint converges through the same serialized coordinator so sync,
+	// reset, and runtime add/remove can never interleave their read-decide-write sections.
+	conv := d.converger
+	if conv == nil {
+		conv = NewCoordinator(d.store, d.runtime, d.logger, d.metrics)
+	}
 	// Serialize runtime add/remove calls to avoid concurrent AlterInbound races against one Xray process.
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/ha/status", handleHAStatus(d.haMetricsURL))
@@ -297,14 +305,12 @@ func registerHTTPRoutes(ctx context.Context, mux *http.ServeMux, d routeDeps) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request"})
 			return
 		}
-		if err := d.store.ReplaceQuotaPolicies(r.Context(), req.Users); err != nil {
-			d.logger.Warn("quota sync failed", "error", err)
-			d.metrics.OnDBWriteError("replace_quota_policy")
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if err := d.quota.Enforce(r.Context(), time.Now().UTC()); err != nil {
-			d.logger.Warn("quota enforcement after sync failed", "error", err)
+		// The policy commit and the runtime convergence run as one serialized operation.
+		// A failure after the policy is committed is surfaced as 500; the idempotent
+		// reconciliation is retried by the caller/collector and never leaves a decision
+		// that a later sync cannot converge.
+		if _, err := conv.SyncQuotaPolicies(r.Context(), req.Users); err != nil {
+			d.logger.Warn("quota sync convergence failed", "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
@@ -321,18 +327,12 @@ func registerHTTPRoutes(ctx context.Context, mux *http.ServeMux, d routeDeps) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request"})
 			return
 		}
-		if err := d.store.ReplaceUserPolicies(r.Context(), req.Users); err != nil {
-			d.logger.Warn("user sync failed", "error", err)
-			d.metrics.OnDBWriteError("replace_user_policy")
+		// User policy commit plus unified convergence (quota precedence included) in one
+		// serialized section projects the full desired membership, not only expirations.
+		if _, err := conv.SyncUserPolicies(r.Context(), req.Users); err != nil {
+			d.logger.Warn("user sync convergence failed", "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
-		}
-		if d.expiry != nil {
-			if err := d.expiry.Enforce(r.Context(), time.Now().UTC()); err != nil {
-				d.logger.Warn("expiry enforcement after sync failed", "error", err)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-				return
-			}
 		}
 		d.refreshOnce(r.Context())
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "users": len(req.Users)})
@@ -524,50 +524,30 @@ func registerHTTPRoutes(ctx context.Context, mux *http.ServeMux, d routeDeps) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "email is required"})
 			return
 		}
-		if err := d.store.SetQuotaBlocked(r.Context(), req.Email, false, nil); err != nil {
-			d.logger.Warn("quota reset persist failed", "email", req.Email, "error", err)
-			d.metrics.OnDBWriteError("quota_reset")
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		resp := map[string]any{"ok": true, "email": req.Email, "runtime_readd": false}
-		policies, err := d.store.ListQuotaPolicies(r.Context())
+		// The coordinator clears the local block marker and converges the email against the
+		// authoritative policy/usage/expiry state in one serialized section. It restores the
+		// runtime identity only when the user is effective and quota allows; otherwise the
+		// response reports the real reason and Xray stays consistent with the database.
+		outcome, err := conv.ResetQuota(r.Context(), req.Email)
 		if err != nil {
-			d.logger.Warn("quota reset policies lookup failed", "email", req.Email, "error", err)
-			d.metrics.OnDBWriteError("quota_list_policy")
+			d.logger.Warn("quota reset convergence failed", "email", req.Email, "error", err)
+			d.metrics.observeQuotaEvent("manual_reset", "error")
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
-		}
-		userPolicy, userPolicyFound, err := d.store.GetUserPolicy(r.Context(), req.Email)
-		if err != nil {
-			d.logger.Warn("quota reset user-policy lookup failed", "email", req.Email, "error", err)
-			d.metrics.OnDBWriteError("user_get_policy")
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if userPolicyFound && model.IsEffectivelyEnabled(userPolicy.Enabled, userPolicy.ExpiryAt, time.Now().UTC()) {
-			for _, policy := range policies {
-				if policy.Email != req.Email || strings.TrimSpace(policy.UUID) == "" {
-					continue
-				}
-				if err := d.runtime.AddUser(r.Context(), policy.InboundTag, policy.Email, policy.UUID); err != nil {
-					if isRuntimeUserAlreadyPresentError(err) {
-						resp["runtime_readd"] = true
-						continue
-					}
-					d.logger.Warn("quota reset runtime add failed", "email", req.Email, "inbound_tag", policy.InboundTag, "error", err)
-					d.metrics.observeQuotaEvent("manual_reset", "error")
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-					return
-				}
-				resp["runtime_readd"] = true
-			}
-		}
-		if resp["runtime_readd"] == true {
-			d.metrics.observeQuotaEvent("manual_reset", "success")
 		}
 		d.refreshOnce(r.Context())
-		writeJSON(w, http.StatusOK, resp)
+		d.metrics.observeQuotaEvent("manual_reset", "success")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"email":             req.Email,
+			"runtime_readd":     outcome.Restored,
+			"restored":          outcome.Restored,
+			"reason":            outcome.Reason,
+			"user_known":        outcome.UserKnown,
+			"effective_enabled": outcome.EffectiveEnabled,
+			"quota_allowed":     outcome.QuotaAllowed,
+			"inbound_tags":      outcome.Tags,
+		})
 	})
 	mux.HandleFunc("/runtime/user/add", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -589,70 +569,46 @@ func registerHTTPRoutes(ctx context.Context, mux *http.ServeMux, d routeDeps) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "email and uuid are required"})
 			return
 		}
-		// Quota state is authoritative for runtime add decisions. This prevents deploy/runtime sync
-		// from re-adding a user that is still blocked by the rolling 30d hard cap.
-		qs, found, err := d.store.GetQuotaState(r.Context(), req.Email)
+		// Authoritative admission (quota ban with precedence over expiry) and the idempotent
+		// runtime add happen inside the coordinator's serialized section, so a concurrent sync
+		// or reset cannot slip a banned/disabled user back into Xray.
+		result, err := conv.AddRuntimeUser(r.Context(), req.InboundTag, req.Email, req.UUID)
 		if err != nil {
-			d.logger.Warn("runtime add quota-state lookup failed", "email", req.Email, "error", err)
-			d.metrics.OnDBWriteError("quota_get_state")
-			d.metrics.observeRuntime("add", "error")
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if found && qs.Blocked {
-			policy, policyFound, err := d.store.GetQuotaPolicy(r.Context(), req.Email)
-			if err != nil {
-				d.logger.Warn("runtime add quota-policy lookup failed", "email", req.Email, "error", err)
-				d.metrics.OnDBWriteError("quota_get_policy")
-				d.metrics.observeRuntime("add", "error")
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-				return
-			}
-			quotaDisabled := !policyFound || !policy.QuotaEnabled
-			if quotaDisabled {
-				if err := d.store.SetQuotaBlocked(r.Context(), req.Email, false, nil); err != nil {
-					d.logger.Warn("runtime add quota-state cleanup failed", "email", req.Email, "error", err)
-					d.metrics.OnDBWriteError("quota_set_blocked")
-					d.metrics.observeRuntime("add", "error")
-					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			var guard *GuardError
+			if errors.As(err, &guard) {
+				if guard.Kind == GuardQuota {
+					d.metrics.observeRuntime("add", "blocked_by_quota")
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error":  guard.Reason,
+						"email":  req.Email,
+						"reason": string(GuardQuota),
+					})
 					return
 				}
-				d.refreshOnce(r.Context())
-			} else {
-				d.metrics.observeRuntime("add", "blocked_by_quota")
+				d.metrics.observeRuntime("add", "blocked_by_expiry")
 				writeJSON(w, http.StatusConflict, map[string]any{
-					"error": "user is blocked by rolling 30d quota",
-					"email": req.Email,
+					"error":  guard.Reason,
+					"email":  req.Email,
+					"reason": string(GuardExpiry),
 				})
 				return
 			}
-		}
-		userPolicy, ok, err := d.store.GetUserPolicy(r.Context(), req.Email)
-		if err != nil {
-			d.logger.Warn("runtime add user-policy lookup failed", "email", req.Email, "error", err)
-			d.metrics.OnDBWriteError("user_get_policy")
-			d.metrics.observeRuntime("add", "error")
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if ok && !model.IsEffectivelyEnabled(userPolicy.Enabled, userPolicy.ExpiryAt, time.Now().UTC()) {
-			d.metrics.observeRuntime("add", "blocked_by_expiry")
-			writeJSON(w, http.StatusConflict, map[string]any{
-				"error": "user is disabled or expired",
-				"email": req.Email,
-			})
-			return
-		}
-		if err := d.runtime.AddUser(r.Context(), req.InboundTag, req.Email, req.UUID); err != nil {
+			if errors.Is(err, ErrAgentShuttingDown) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "agent is shutting down"})
+				return
+			}
 			d.logger.Warn("runtime add user failed", "email", req.Email, "inbound_tag", req.InboundTag, "error", err)
 			d.metrics.observeRuntime("add", "error")
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
+		if result.StaleBlockCleared {
+			d.refreshOnce(r.Context())
+		}
 		d.metrics.observeRuntime("add", "success")
 		d.metrics.OnXrayAPIReachable(true)
-		d.logger.Info("runtime user added", "email", req.Email, "inbound_tag", req.InboundTag)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		d.logger.Info("runtime user added", "email", req.Email, "inbound_tag", req.InboundTag, "already_present", result.AlreadyPresent)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "already_present": result.AlreadyPresent})
 	})
 	mux.HandleFunc("/runtime/user/remove", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -673,12 +629,10 @@ func registerHTTPRoutes(ctx context.Context, mux *http.ServeMux, d routeDeps) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "email is required"})
 			return
 		}
-		if err := d.runtime.RemoveUser(r.Context(), req.InboundTag, req.Email); err != nil {
-			if isRuntimeUserAbsentError(err) {
-				d.metrics.observeRuntime("remove", "already_absent")
-				d.metrics.OnXrayAPIReachable(true)
-				d.logger.Info("runtime user already absent", "email", req.Email, "inbound_tag", req.InboundTag)
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "absent": true})
+		absent, err := conv.RemoveRuntimeUser(r.Context(), req.InboundTag, req.Email)
+		if err != nil {
+			if errors.Is(err, ErrAgentShuttingDown) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "agent is shutting down"})
 				return
 			}
 			d.logger.Warn("runtime remove user failed", "email", req.Email, "inbound_tag", req.InboundTag, "error", err)
@@ -686,8 +640,14 @@ func registerHTTPRoutes(ctx context.Context, mux *http.ServeMux, d routeDeps) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		d.metrics.observeRuntime("remove", "success")
 		d.metrics.OnXrayAPIReachable(true)
+		if absent {
+			d.metrics.observeRuntime("remove", "already_absent")
+			d.logger.Info("runtime user already absent", "email", req.Email, "inbound_tag", req.InboundTag)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "absent": true})
+			return
+		}
+		d.metrics.observeRuntime("remove", "success")
 		d.logger.Info("runtime user removed", "email", req.Email, "inbound_tag", req.InboundTag)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})

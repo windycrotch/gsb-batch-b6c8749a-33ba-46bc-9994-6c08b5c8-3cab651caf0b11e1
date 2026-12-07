@@ -1,0 +1,36 @@
+{
+  "users": [
+    {
+      "username": "banned",
+      "email": "banned@accept.test",
+      "uuid": "11111111-1111-4111-8111-000000000001",
+      "enabled": true,
+      "expiry_at": "2099-01-01T00:00:00Z",
+      "inbound_tag": "vless-reality"
+    },
+    {
+      "username": "expired",
+      "email": "expired@accept.test",
+      "uuid": "11111111-1111-4111-8111-000000000002",
+      "enabled": true,
+      "expiry_at": "2020-01-01T00:00:00Z",
+      "inbound_tag": "vless-reality"
+    },
+    {
+      "username": "normal",
+      "email": "normal@accept.test",
+      "uuid": "11111111-1111-4111-8111-000000000003",
+      "enabled": true,
+      "expiry_at": "2099-01-01T00:00:00Z",
+      "inbound_tag": "vless-reality"
+    },
+    {
+      "username": "both",
+      "email": "both@accept.test",
+      "uuid": "11111111-1111-4111-8111-000000000004",
+      "enabled": true,
+      "expiry_at": "2020-01-01T00:00:00Z",
+      "inbound_tag": "vless-reality"
+    }
+  ]
+}

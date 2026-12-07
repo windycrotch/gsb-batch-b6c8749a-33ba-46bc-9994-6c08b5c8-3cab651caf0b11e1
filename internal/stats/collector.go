@@ -47,6 +47,11 @@ type Collector struct {
 	Observer        Observer
 	Quota           *QuotaEnforcer
 	Expiry          *ExpiryEnforcer
+	// Converge, when set, is the single serialized authoritative reconciliation invoked after
+	// counters are persisted. Production wires it to the agent's Coordinator so periodic
+	// enforcement participates in the same per-process serialization as HTTP sync/reset/add/remove.
+	// When nil, CollectOnce falls back to the legacy Quota/Expiry enforcers.
+	Converge func(ctx context.Context, now time.Time) error
 
 	mu sync.Mutex
 }
@@ -144,6 +149,13 @@ func (c *Collector) CollectOnce(ctx context.Context) error {
 			c.Observer.OnDBWriteError("set_meta_last_collect_at")
 		}
 		retErr = err
+		return retErr
+	}
+	if c.Converge != nil {
+		if err := c.Converge(ctx, now); err != nil {
+			retErr = fmt.Errorf("converge runtime state: %w", err)
+			return retErr
+		}
 		return retErr
 	}
 	if c.Quota != nil {
