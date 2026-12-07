@@ -1,0 +1,1363 @@
+package tenure // import "github.com/hmdsefi/tenure"
+
+Package tenure shards single-writer services: each shard of a space has one
+owner at a time, and every ownership carries a term that a downstream fence can
+check.
+
+CONSTANTS
+
+const DefaultSlotGrace = 60 * time.Second
+    DefaultSlotGrace is the SlotGrace that Start uses when
+    Config.Timing sets other fields but leaves SlotGrace zero. It equals
+    core.DefaultTiming.SlotGrace.
+
+
+VARIABLES
+
+var (
+	// ErrNoSlot means the store has no free slot for the holder.
+	ErrNoSlot = errors.New("tenure: no free slot")
+
+	// ErrSessionLost means the holder's session has ended for good.
+	ErrSessionLost = errors.New("tenure: session lost")
+
+	// ErrClosed means the value has been closed, for example a Membership after Leave, and
+	// takes no further calls.
+	ErrClosed = errors.New("tenure: closed")
+
+	// ErrNotOwner means this member does not own the shard. Every error of a Shard that is no
+	// longer owned, and every *NotOwnerError, matches it with errors.Is.
+	ErrNotOwner = errors.New("tenure: not owner")
+
+	// ErrNoMembers means no member can serve the key, for example because no member of the
+	// group is eligible.
+	ErrNoMembers = errors.New("tenure: no members")
+
+	// ErrDraining means the node is draining, or has drained, and refuses the call.
+	ErrDraining = errors.New("tenure: draining")
+
+	// ErrWatchOnly means the value only watches, for example a Membership that follows a group
+	// for a Router without being a member, and refuses every call that would write.
+	ErrWatchOnly = errors.New("tenure: watch only")
+)
+var ErrSpaceMismatch = errors.New("tenure: space mismatch")
+    ErrSpaceMismatch is wrapped by the error a Router's lookups return for
+    a space whose shard count differs from the one a member of the group
+    advertises: see SpaceMismatchError.
+
+
+TYPES
+
+type Config struct {
+	// Self is this member. Its ID must be valid as core.Member.Validate says, and no key of its
+	// Meta may start with "tenure.", a prefix tenure reserves. Start ignores Slot and Draining:
+	// the member always joins with Slot -1 and Draining false. When the node has spaces, the
+	// member joins with Meta["tenure.spaces"] added: each space's name and shard count, sorted
+	// by name, as "markets:64,orders:8", which lets a Router check that it uses the same shard
+	// counts (a ',', ':' or '%' in a name is written as %2C, %3A or %25).
+	Self Member
+
+	// Membership tells the node which members its group has. It is required.
+	Membership Membership
+
+	// Store keeps the shard records, the session and, with slots, the slot records. It may be
+	// nil only when Spaces is empty and Slots is 0: the node then only joins the group and
+	// follows its views.
+	Store Store
+
+	// Slots is the slot count this member expects the group to have, or 0 for no slots. A count
+	// above 0 needs a Store that is a SlotStore. Start writes the count when the store holds
+	// none; when the store holds another count, the stored count wins.
+	Slots int
+
+	// Spaces lists the spaces whose shards this member takes part in.
+	Spaces []Space
+
+	// Timing holds the session timings. The zero value means core.DefaultTiming; otherwise a
+	// zero SlotGrace means DefaultSlotGrace, so a LeaseDuration above DefaultSlotGrace needs
+	// SlotGrace set.
+	Timing core.Timing
+
+	// Rand is the source of the 16 random bytes that name each session of this member. nil
+	// means crypto/rand.Reader.
+	Rand io.Reader
+
+	// Logger, when not nil, gets a log record for each event of the node, at the event kind's
+	// level, with the kind's message, such as "tenure: shard acquired", and the attributes
+	// "member" (Self.ID) and "holder" (the node's holder when it emitted the event) followed by
+	// the kind's own. The record's time is the handler's. The node writes the records on the
+	// goroutine that calls OnEvent, and Close waits for a record being written. nil means no log
+	// records.
+	Logger *slog.Logger
+
+	// OnEvent, when not nil, is called with each event of the node, one at a time and in order
+	// of Seq, right after the event's log record was written. The calls run on a goroutine of
+	// the node's own, so a slow OnEvent never holds the node up: events wait for it in a queue.
+	// OnEvent may call RecentEvents. A panic in OnEvent is not recovered.
+	OnEvent func(Event)
+}
+    Config configures a node for Start.
+
+    Write Config values with keyed fields: later versions add fields.
+
+type Event struct {
+	// Seq is the event's number on its node: 1 for the first event, then one more for each
+	// event, without gaps.
+	Seq uint64
+
+	// Time is the wall-clock time, in UTC, at which the node emitted the event.
+	Time time.Time
+
+	// Kind says what the event reports.
+	Kind EventKind
+
+	// Space is the space of the shard or store call the event is about, or "" when unused.
+	Space string
+
+	// Shard is the index of the shard in Space, or -1 when unused.
+	Shard int
+
+	// Term is the shard's term, or 0 when unused.
+	Term core.Term
+
+	// Slot is the slot the event is about, or -1 when unused.
+	Slot int
+
+	// Reason says why, or which call: a stop reason such as "moved", a method name such as
+	// "Release", or "" when unused.
+	Reason string
+
+	// Holder is a holder string other than the node's current one: the holder that has a shard,
+	// or the previous holder of the node. It is "" when unused.
+	Holder string
+
+	// Duration is a length of time, such as a wait before a retry or the time a handoff took,
+	// or 0 when unused.
+	Duration time.Duration
+
+	// Version is the version of the membership view, or 0 when unused.
+	Version uint64
+
+	// Count is a number, such as the number of members, of failed renewals or of slots, or 0
+	// when unused.
+	Count int
+
+	// Configured is the slot count of Config.Slots, or 0 when unused.
+	Configured int
+
+	// Err is the error the event reports, or nil.
+	Err error
+}
+    Event is one thing that happened on a node, such as a change of the view,
+    the session or a shard's ownership, as Config.OnEvent receives it. Each kind
+    fills the fields its doc comment lists; a field the kind does not use holds
+    its unused value: "" for Space, -1 for Shard and Slot, and the zero value
+    for the others.
+
+type EventKind uint8
+    EventKind says what an Event reports. Its String method returns the kind's
+    name, such as "shard.acquired", which is also the kind's name in log
+    records. Each kind's doc comment lists the Event fields it fills besides
+    Seq, Time and Kind; the node sets the fields a kind does not use to their
+    unused values (see Event).
+
+const EventMembershipFailed EventKind = 28
+    EventMembershipFailed ("membership.failed") is emitted when a Watch,
+    SetDraining or Leave call of the Membership fails, or when the watch channel
+    closes before Close calls Leave: Reason is the name of the Membership
+    method, such as "Watch", and Err is the error. A failed Join is Start's
+    error and emits no event.
+
+const EventNodeClosed EventKind = 31
+    EventNodeClosed ("node.closed") is the last event of a node, emitted when
+    Close finishes: Reason is "drained" when the drain completed or "deadline"
+    when Close's context ended first.
+
+const EventNodeDrained EventKind = 30
+    EventNodeDrained ("node.drained") is emitted when the drain has completed:
+    Duration is the time since EventNodeDraining.
+
+const EventNodeDraining EventKind = 29
+    EventNodeDraining ("node.draining") is emitted when the first Drain or Close
+    starts the node's drain.
+
+const EventRunReturned EventKind = 26
+    EventRunReturned ("run.returned") is emitted when a shard's Run returns
+    while the node still owns the shard: Space, Shard and Term name the shard
+    and its term, Count is the number of consecutive returns, Duration is how
+    long the node waits before it starts Run again, and Err is the error Run
+    returned, or nil.
+
+const EventSessionClosed EventKind = 8
+    EventSessionClosed ("session.closed") is emitted when the node has closed
+    its session, after it released its shards on Drain or Close.
+
+const EventSessionExpired EventKind = 6
+    EventSessionExpired ("session.expired") is emitted once per session
+    deadline, when the node steps an input at or after that deadline without an
+    accepted renewal, unless the session was lost or is closing by then.
+
+const EventSessionLost EventKind = 7
+    EventSessionLost ("session.lost") is emitted at the first sign that a
+    session incarnation has ended for good: Err is the error of the call that
+    reported it.
+
+const EventSessionOpened EventKind = 2
+    EventSessionOpened ("session.opened") is emitted when the store first
+    accepts a renewal of a session incarnation, which makes the session live.
+
+const EventSessionRecovered EventKind = 5
+    EventSessionRecovered ("session.recovered") is emitted right after
+    EventSessionRenewedLate: Count is the number of failed renewals since the
+    last accepted one.
+
+const EventSessionRenewFailed EventKind = 3
+    EventSessionRenewFailed ("session.renew_failed") is emitted when a renewal
+    of the session fails: Err is the error of the KeepAlive call.
+
+const EventSessionRenewedLate EventKind = 4
+    EventSessionRenewedLate ("session.renewed_late") is emitted when a renewal
+    is accepted after the session deadline passed: Duration is how long after
+    the deadline the node took the renewal.
+
+const EventSessionRestarted EventKind = 32
+    EventSessionRestarted ("session.restarted") is emitted when the node starts
+    a new session incarnation after the previous one was lost, before the new
+    incarnation's other events: Holder is the previous incarnation's holder.
+
+const EventShardAcquireFailed EventKind = 10
+    EventShardAcquireFailed ("shard.acquire_failed") is emitted when an attempt
+    to acquire a shard fails, either because another holder has it (a HeldError)
+    or because the Acquire call failed with another error, as when the store is
+    unreachable: Space and Shard name the shard, Holder is the holder that has
+    it ("" when not known, as after a failed call), Duration is the wait before
+    the next attempt that the failure asks for, the HeldError's RetryAfter
+    or else the RetryPeriod of Config.Timing, and Err is the call's error,
+    or nil when the shard is held by another holder. A node that drains makes
+    no next attempt. A call that fails with ErrSessionLost emits this event,
+    then EventSessionLost.
+
+const EventShardAcquired EventKind = 11
+    EventShardAcquired ("shard.acquired") is emitted when the node has acquired
+    a shard and starts its Run: Space and Shard name the shard and Term is the
+    acquired term.
+
+const EventShardAcquiring EventKind = 9
+    EventShardAcquiring ("shard.acquiring") is emitted when the node starts an
+    attempt to acquire a shard: Space and Shard name the shard.
+
+const EventShardDegraded EventKind = 12
+    EventShardDegraded ("shard.degraded") is emitted when the session deadline
+    passes in a space with fencing: the shard's Run keeps running on its term.
+    Space, Shard and Term name the shard and its term.
+
+const EventShardExpired EventKind = 14
+    EventShardExpired ("shard.expired") is emitted when the node stops a shard's
+    Run because the session deadline passed in a space without fencing. Space,
+    Shard and Term name the shard and its term.
+
+const EventShardHandoffCompleted EventKind = 20
+    EventShardHandoffCompleted ("shard.handoff_completed") is emitted
+    right after EventShardReleased when the run was stopped because the
+    shard moved or the node drains: Space, Shard, Term and Reason are
+    those of EventShardReleased, and Duration is the time from the run's
+    EventShardStopping to the release.
+
+const EventShardLost EventKind = 15
+    EventShardLost ("shard.lost") is emitted when the node stops a shard's Run
+    because it no longer holds the shard: another holder has the shard, another
+    holder took the slot the shard belongs to, the node gave up a held slot that
+    the views showed vacant too long, or the session has ended for good. Space,
+    Shard and Term name the shard and its term.
+
+const EventShardRecovered EventKind = 13
+    EventShardRecovered ("shard.recovered") is emitted when the store confirms
+    a degraded shard's term after the session recovered. Space, Shard and Term
+    name the shard and its unchanged term.
+
+const EventShardReleased EventKind = 19
+    EventShardReleased ("shard.released") is emitted when the node has released
+    a shard's term, or has let go of it without a release once its stopped Run
+    returned because the store no longer names the node for it or the session
+    was lost: Space, Shard and Term name the shard and the term, and Reason is
+    the reason the run that held the term was stopped, or "" when no run held
+    it.
+
+const EventShardReleasing EventKind = 18
+    EventShardReleasing ("shard.releasing") is emitted once per term when the
+    node starts to release a shard's term in the store: Space, Shard and Term
+    name the shard and the term.
+
+const EventShardStopping EventKind = 16
+    EventShardStopping ("shard.stopping") is emitted when the node stops a
+    shard's Run to hand the shard over, or because Close gives up on the drain:
+    Space, Shard and Term name the shard and its term, and Reason is "moved"
+    (the assignment gives the shard to another member), "draining" (the node
+    drains) or "closed" (Close's context ended before the drain completed;
+    the node then stops without releasing the shard).
+
+const EventShardStuck EventKind = 17
+    EventShardStuck ("shard.stuck") is emitted once per run when a stopped Run
+    has not returned in time: Space, Shard and Term name the shard and its term,
+    and Reason is the reason the run was stopped.
+
+const EventSlotClaimed EventKind = 21
+    EventSlotClaimed ("slot.claimed") is emitted when the node starts to hold a
+    slot: Slot is the slot.
+
+const EventSlotCountChanged EventKind = 24
+    EventSlotCountChanged ("slot.count_changed") is emitted right after
+    EventViewChanged when the view's slot count differs from the previous
+    view's, taken as 0 before the first view: Count is the new count.
+
+const EventSlotCountMismatch EventKind = 25
+    EventSlotCountMismatch ("slot.count_mismatch") is emitted by Start when
+    Config.Slots is above 0 and the store already holds another slot count,
+    which the node keeps: Count is the stored count and Configured is
+    Config.Slots.
+
+const EventSlotReleased EventKind = 22
+    EventSlotReleased ("slot.released") is emitted when the node stops holding
+    a slot: Slot is the slot, and Reason is "draining" (the node drains),
+    "retired" (the slot count no longer includes the slot) or "lost" (the node
+    lost the slot without releasing it, as when another holder took it or the
+    session was lost).
+
+const EventSlotStandby EventKind = 23
+    EventSlotStandby ("slot.standby") is emitted when the node finds no free
+    slot for the first time since Start or since it last held a slot, and waits
+    as a standby.
+
+const EventStoreFailed EventKind = 27
+    EventStoreFailed ("store.failed") is emitted when a call the node makes to
+    the Store on its own fails, or when the store's watch ends: Reason is the
+    name of the Store method, such as "Release" or "WatchHolders", Err is the
+    error, and Space, Shard and Slot are the call's space, shard and slot when
+    the call has them. Failed Acquire and KeepAlive calls have their own events,
+    a ClaimSlot that finds no free slot is not a failure, and an error that
+    Start or Node.SetSlots returns emits no event.
+
+const EventViewChanged EventKind = 1
+    EventViewChanged ("view.changed") is emitted when the node takes a new
+    merged view of the membership: Version is the view's version and Count its
+    number of members.
+
+func (k EventKind) String() string
+    String returns the kind's name, such as "shard.acquired", or text such as
+    "EventKind(0)" for a value that is not a kind.
+
+type HeldError struct {
+	// Holder is the holder the record names.
+	Holder string
+
+	// RetryAfter is how long the acquirer should wait before it tries again.
+	RetryAfter time.Duration
+}
+    HeldError is the error Acquire returns when another holder has the shard.
+
+func (e *HeldError) Error() string
+    Error returns "tenure: held by <Holder>, retry after <RetryAfter>", with
+    RetryAfter in time.Duration's String form.
+
+type Holding struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Holder is the holder the record names; "" means the record has no holder.
+	Holder string
+
+	// Term is the record's latest term. Clearing the holder keeps it.
+	Term core.Term
+
+	// Version orders the record's writes. Each write to a shard record, such as a grant, a clear
+	// or a deletion, takes a version larger than that of every earlier write to any shard record
+	// of the store. 0 means there is no record.
+	Version uint64
+}
+    Holding is a shard record as a Store reports it.
+
+type LeaveScheduler interface {
+	// LeaveAt sets LeaveAt of the member that joined to t, or clears it when t is the zero time.
+	// It returns an error that wraps core.ErrInvalidMember when t is not after the member's
+	// JoinAt, and an error when the Membership has not joined. Setting the value it already has
+	// makes no new view. Like the methods of Membership, it returns ctx.Err() itself when ctx is
+	// done, and ErrClosed once Leave has returned nil.
+	LeaveAt(ctx context.Context, t time.Time) error
+}
+    LeaveScheduler is implemented by a Membership that can announce a planned
+    leave. Each member stops counting the leaving member once its own wall clock
+    reaches the announced time.
+
+type Member = core.Member
+    Member is a member of a group, as core.Member describes it. The alias lets a
+    program that uses tenure name members without importing core.
+
+type Membership interface {
+	// Join adds self to the group, or replaces the member with the same ID. It returns an error
+	// that wraps core.ErrInvalidMember when self is not valid, and an error when the Membership
+	// has joined already. The Membership keeps its own copy of self.Meta: no view shares the map
+	// passed in.
+	Join(ctx context.Context, self core.Member) error
+
+	// Watch returns a channel that holds the current view and receives each later one. A view
+	// lists the members sorted by ID. A new view, with the next Version, comes only when member
+	// data changes: a change of Slot alone, or a Meta with the same content, makes none. The
+	// channel holds one view, and a newer view replaces one not yet received. The channel is
+	// closed when ctx is done and when Leave returns nil.
+	Watch(ctx context.Context) (<-chan core.View, error)
+
+	// SetDraining sets Draining of the member that joined. A draining member stays in the views.
+	// Setting the value it already has makes no new view. It returns an error when the
+	// Membership has not joined.
+	SetDraining(ctx context.Context, draining bool) error
+
+	// Leave removes the member that joined from the group, delivers the view without it, and
+	// then closes every channel that Watch returned. Calling it before Join or again returns
+	// nil.
+	Leave(ctx context.Context) error
+}
+    Membership tells a member which members its group has. A member announces
+    itself with Join, follows the group with Watch, marks itself as draining
+    with SetDraining and leaves with Leave.
+
+    Every method returns ctx.Err() itself when ctx is done, and then changes
+    nothing. Once Leave has returned nil, Join, SetDraining and Watch return
+    ErrClosed.
+
+type NameChecker interface {
+	// CheckNames returns an error when the backend cannot hold one of the space names, given in
+	// Config.Spaces order and nil when there are none, or the member ID. A backend that keeps
+	// no spaces ignores spaces.
+	CheckNames(spaces []string, member string) error
+}
+    NameChecker is implemented by a Store or a Membership that cannot hold
+    every name tenure accepts. Once the rest of the Config is valid, Start
+    calls CheckNames before any other method of the store or the membership,
+    and fails with an error that wraps the one CheckNames returns.
+
+type Node struct {
+	// Has unexported fields.
+}
+    Node is a running member of a group, as Start returns it. Its methods are
+    safe for concurrent use.
+
+    When the store reports the member's session lost, the node stops every
+    shard it owns with a "lost" error, waits for every Run to return,
+    and then goes on with a new incarnation: a new holder and a new session,
+    under which it acquires its shards again. It stays in the group meanwhile,
+    and keeps its watches.
+
+func Start(ctx context.Context, cfg Config) (*Node, error)
+    Start starts a node for cfg and returns it once the member has joined the
+    group, the node holds a valid view of it and, with a Store, the member's
+    session is open. It fails with an error that starts with "tenure: invalid
+    config: " when cfg is not valid, and otherwise with the step that failed,
+    such as "tenure: join: " and the error of Join, or "tenure: open session:
+    " and the error of the store's KeepAlive. A failed Start closes the session
+    again if it opened one, leaves the group again if it joined, and leaves
+    no goroutine behind. Before it returns, it waits until Config.OnEvent
+    has returned for each event the node emitted, or ctx ends; it emits no
+    EventNodeClosed, and calls OnEvent no more once it has returned.
+
+    ctx bounds Start only: Start's own calls of the membership and the store
+    use it, and the node keeps running after ctx ends, until Close. Start does
+    not wait for the shards of Spaces: the node acquires and runs them in the
+    background, never under ctx.
+
+func (n *Node) Close(ctx context.Context) error
+    Close drains the node as Drain does, leaves the group, and stops every
+    goroutine of the node. It returns nil once all of that is done. Later calls
+    return ErrClosed, and so do Route, Local, Drain, SetSlots, Watch and the
+    lookups of every Resolver the node returned; a Shard the node handed to
+    Run keeps returning its stop error. Close closes every channel that Watch
+    returned.
+
+    When ctx ends before the drain completes, or is done already when Close is
+    called, Close neither closes the member's session nor leaves the group:
+    the store expires the session, so no other member takes one of the shards
+    while a Run of this member may still act on it. A ctx done at the call does
+    not start the drain at all. Close then stops every shard the member still
+    owns, with a stop error ending in "closed", cancels the shard's Run with
+    that error, stops the node and returns an error that wraps ctx's error
+    and says what the drain had left, as Drain does, such as "tenure: close:
+    context deadline exceeded (not released: orders/3)". It does not wait for
+    a Run that has not returned: that Run's supervisor ends when it returns,
+    and makes no call of its own then.
+
+    No call of the membership or the store starts after Close has returned.
+    Close waits for the calls in flight, whose context it cancels, so a call
+    that does not return once its context is done holds Close up.
+
+    The node's last event is EventNodeClosed, with Reason "drained" when the
+    drain completed and "deadline" when ctx ended first. After a completed
+    drain, Close returns once Config.OnEvent has returned for that event,
+    or when ctx ends first. The node emits no event after Close has returned,
+    and OnEvent gets none of the events it had not been called with by then:
+    no call of OnEvent starts after Close has returned, though one in progress
+    may go on.
+
+func (n *Node) Drain(ctx context.Context) error
+    Drain hands the member's work over: it marks the member as draining in
+    the group and, with a Store, stops the Run of every shard the member owns,
+    releases each shard once its Run has returned, and closes the member's
+    session. It returns nil once all of that is done. When the session is lost
+    during the drain, there is nothing left to release or close: Drain returns
+    nil once every Run has returned, and the node starts no new incarnation.
+    The first call of Drain or Close starts the drain; later and concurrent
+    calls wait for the same drain.
+
+    When ctx ends first, Drain returns an error that wraps ctx's error and says
+    what is left, and the drain goes on: a later Drain waits for it again. The
+    error names the shards not released yet, those whose Run has not returned or
+    whose release is still out, by space and then shard, as in "tenure: drain:
+    context deadline exceeded (not released: orders/3, orders/5)". When every
+    shard is released but the session is not closed yet, it ends in "(session
+    not closed)".
+
+    Drain returns ErrClosed after Close, during a Close whose ctx was done when
+    it was called and that so skipped the drain, and when a Close stops the node
+    before the drain completes.
+
+func (n *Node) Local(space, key string) (*Shard, error)
+    Local returns this member's Shard for key in space while the member owns it,
+    that is while the Shard's Check returns nil. The shard of key is the one
+    Route takes. Otherwise Local returns a *NotOwnerError for the shard, whose
+    Route is the member Route names for key, or the zero Member when Route finds
+    none. After Close, for an unknown space and for a ShardOf result outside
+    the space's shards, Local fails as Route does. Local takes no lock and never
+    waits for the node.
+
+func (n *Node) RecentEvents() []Event
+    RecentEvents returns a copy of the node's newest events, at most 256,
+    oldest first. It holds events the node emitted but did not deliver to
+    Config.OnEvent, such as those Close dropped. It may be called at any time,
+    from OnEvent too, and after Close.
+
+func (n *Node) Resolver(namespace string) *Resolver
+    Resolver returns a Resolver that ranks keys in namespace over the node's
+    views, the same views the node itself follows, with no watch of its own.
+    It holds the node's current view at once, and places keys with
+    core.NewRendezvous. Close of the node closes it; after Close, Resolver
+    returns a closed Resolver, whose lookups return ErrClosed.
+
+func (n *Node) Route(space, key string) (Member, error)
+    Route returns the member that serves key in space: the member to which
+    the node's latest view assigns key's shard. The shard is the space's
+    ShardOf(key), or core.KeyShard(key, Shards) when ShardOf is nil. Route
+    answers from the state the node has published and never waits for the node,
+    so right after a view change it may still answer from the view before.
+    The Meta map of the result is shared with the node's view and must not be
+    modified.
+
+    After Close, Route returns ErrClosed. It fails for a space the node does
+    not have, such as `tenure: unknown space "carts"`, and for a ShardOf result
+    outside the space's shards, such as `tenure: orders: ShardOf("k") = 9 is
+    outside [0, 8)`. When no member can serve the shard, it returns an error
+    that matches ErrNoMembers and names the shard, such as "tenure: no members:
+    orders/3: no placement keys" when no member of the view is eligible.
+
+    When the group has slots, shards are placed on slots: the member that
+    serves a slot is the one whose ID is the ID part of the slot's holder,
+    and the Slot of the result is that slot. A node routes the slot it holds to
+    itself from the moment it has claimed it, before its view shows the claim.
+    A vacant slot gives "tenure: no members: orders/3: slot-1 is vacant", and a
+    holder whose member is not in the view gives "tenure: no members: orders/3:
+    n4 is not in the view".
+
+func (n *Node) SetSlots(ctx context.Context, count int) error
+    SetSlots sets the slot count of the group, which the Store keeps, to count,
+    and returns once this node follows it: once the node has read the slots
+    again after the write and steps, and routes by, a view that holds what it
+    read. Raising the count adds vacant slots, which standby members claim.
+    Lowering it retires the highest slots: their holders hand their shards over
+    to the members of the remaining slots and become standbys. SetSlots does not
+    wait for that hand-over, and it does not need this member to hold a slot.
+    A count of 0 turns slots off.
+
+    SetSlots returns ErrClosed once Close has been called, and ErrDraining
+    once Drain has been called. A negative count fails with "tenure: SetSlots:
+    negative count -1", and a Store that does not implement SlotStore with
+    "tenure: SetSlots: store does not implement SlotStore". Errors of the
+    store's SetSlots, and of the read of the slots after it, start with "tenure:
+    SetSlots: " and wrap the store's error. When ctx ends first, SetSlots
+    returns an error that wraps ctx's error; the count may have been written by
+    then.
+
+    The wait goes on while the node steps no view, for example while it waits
+    for a new session after losing one, until ctx ends or Close stops the node.
+    When Close stops the node first, SetSlots returns ErrClosed.
+
+func (n *Node) Table() Table
+    Table returns the node's ownership table: a snapshot of the node,
+    its session, its view and every shard of its spaces, which the node updates
+    while it carries out each step. Table never waits for a step to be carried
+    out. It may be called at any time, from Config.OnEvent too, and after Close.
+
+func (n *Node) Watch(ctx context.Context) (<-chan core.View, error)
+    Watch returns a channel of the node's published views: the views it
+    follows and routes by, with the slot data of its SlotStore merged in.
+    The channel holds the current view at once when the node has published one,
+    and otherwise receives the first. It then receives each later view; it holds
+    one view, and a newer view replaces one not yet received. The channel is
+    closed when ctx is done and when the node closes.
+
+    Watch returns ctx's error when ctx is done, and ErrClosed once Close has
+    been called.
+
+type NotOwnerError struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Route is the member that serves the shard, or the zero Member when none is known.
+	Route Member
+}
+    NotOwnerError reports that this member does not own a shard, and names the
+    member a request for the shard should go to instead.
+
+func (e *NotOwnerError) Error() string
+    Error returns text such as "tenure: not owner of orders/3: route to n2
+    (10.0.0.7:8080)". The address is left out when Route has none, and the text
+    ends in "no route" when Route has no ID.
+
+func (e *NotOwnerError) Is(target error) bool
+    Is reports whether target is ErrNotOwner, so that errors.Is(err,
+    ErrNotOwner) holds for a *NotOwnerError.
+
+type PropagationEstimator interface {
+	// Propagation returns how long a change of one member takes to appear in the views of every
+	// member; 0 means at once.
+	Propagation() time.Duration
+}
+    PropagationEstimator is implemented by a Membership that can tell how long a
+    change takes to reach every member.
+
+type Resolver struct {
+	// Has unexported fields.
+}
+    Resolver places keys on the members of a group, by rendezvous rank unless
+    WithPlacement says otherwise, with no leases: any number of keys, each
+    served by the members ranked first for it. It ranks the eligible members of
+    the latest view, as core.Eligible gives them at the current wall-clock time:
+    members that are not draining, inside their JoinAt and LeaveAt window,
+    and not standbys. It builds one core.Placement for each new list of eligible
+    members and keeps it until that list changes; when a member's JoinAt or
+    LeaveAt comes, it updates the list at that instant.
+
+    NewResolver returns a Resolver that follows a Membership itself;
+    Node.Resolver returns one that follows the node's views. A Resolver's
+    methods are safe for concurrent use. Lookup, LookupN and Members never wait
+    for a view or for another call.
+
+func NewResolver(m Membership, opts ...ResolverOption) (*Resolver, error)
+    NewResolver returns a Resolver that follows the views of m. It calls m.Watch
+    once and returns its error, as "tenure: NewResolver: watch: " and the error,
+    but never calls Join: m serves only to watch the group, and the Resolver
+    ranks whatever members its views hold. NewResolver does not wait for the
+    first view; until it comes, Lookup returns ErrNoMembers.
+
+    When the channel of Watch closes, or a later Watch fails, the Resolver calls
+    Watch again core.DefaultTiming.RetryPeriod later, until Close or until Watch
+    returns ErrClosed; after ErrClosed it keeps its last list. Views that are
+    not valid are ignored.
+
+func (r *Resolver) Close() error
+    Close stops the Resolver: lookups return ErrClosed, every channel of
+    Subscribe is closed, and every goroutine of the Resolver has returned when
+    Close returns. Later calls return ErrClosed, also only once those goroutines
+    have returned.
+
+func (r *Resolver) Lookup(key string) (Member, error)
+    Lookup returns the member ranked first for key. It returns ErrNoMembers when
+    no member is eligible, and ErrClosed after Close.
+
+func (r *Resolver) LookupN(key string, n int) ([]Member, error)
+    LookupN returns the first n members for key, best first, as a new slice:
+    all the eligible members when fewer than n are. The first member is the one
+    Lookup returns, and for a <= b, LookupN(key, a) is a prefix of LookupN(key,
+    b). It returns ErrClosed after Close, an error when n is below 1, and
+    ErrNoMembers when no member is eligible.
+
+func (r *Resolver) Members() []Member
+    Members returns the eligible members in ID order, as a new slice; nil when
+    none is eligible, before the first view and after Close.
+
+func (r *Resolver) Subscribe() <-chan []Member
+    Subscribe returns a channel that receives the list of eligible members,
+    as Members returns it, each time the list changes. It holds the current
+    list at once when a view has come. The channel holds one list, and a newer
+    list replaces one not yet received, so a slow receiver gets the latest.
+    Close closes the channel; after Close, Subscribe returns a closed channel.
+
+type ResolverOption func(*resolverOptions)
+    A ResolverOption changes how NewResolver builds a Resolver.
+
+func WithNamespace(namespace string) ResolverOption
+    WithNamespace makes the Resolver rank keys in namespace, so that the same
+    key in different namespaces lands on different members. The default is "".
+
+func WithPlacement(place func(members []Member) core.Placement) ResolverOption
+    WithPlacement makes the Resolver build its placements with place instead
+    of core.NewRendezvous. The Resolver calls place once for each new non-empty
+    list of eligible members, in ID order, and asks the returned Placement,
+    which must not be nil, for every lookup until the list changes. A nil place
+    keeps the default.
+
+type RouteSpace struct {
+	// Has unexported fields.
+}
+    RouteSpace is a handle on one space of a Router. Its lookups skip the space
+    lookup of Router.Route and read the Router's latest snapshot. A RouteSpace
+    stays valid for the Router's lifetime and is safe for concurrent use.
+
+func (h *RouteSpace) Name() string
+    Name returns the space's name.
+
+func (h *RouteSpace) Route(key string) (Member, error)
+    Route returns the member that serves key in the space, as Router.Route does.
+
+func (h *RouteSpace) RouteShard(shard int) (Member, error)
+    RouteShard returns the member that serves shard, as Router.RouteShard does.
+
+func (h *RouteSpace) Shard(key string) (int, error)
+    Shard returns key's shard: ShardOf(key), or core.KeyShard(key, Shards)
+    when ShardOf is nil. A ShardOf result outside [0, Shards) gives the error
+    Router.Route gives. Shard allocates nothing.
+
+func (h *RouteSpace) Shards() int
+    Shards returns the space's shard count.
+
+type Router struct {
+	// Has unexported fields.
+}
+    Router finds the member that serves a key from outside the group: it follows
+    a Membership without joining it, computes each space's assignment from the
+    views as the members do, and answers lookups from an immutable snapshot of
+    that assignment.
+
+    A lookup, Route, RouteShard or a RouteSpace's methods, loads the snapshot,
+    hashes the key and reads two arrays: it takes no lock, makes no call and
+    allocates nothing, also when it returns an error, and writes no memory that
+    other lookups read, so lookups from any number of goroutines do not slow
+    each other down. A Router's methods are safe for concurrent use.
+
+    The table equals each member's own Node.Route once the Router and the member
+    have applied the same view. Like a member, the Router changes the table when
+    a vacant slot's grace ends and when a member's JoinAt or LeaveAt comes,
+    without waiting for a new view. In a group with slots, shards are placed
+    on slots, so the Router needs views that carry the slot data, as a member's
+    merged view does; a Membership whose views have no slots gives a table by
+    member ID.
+
+func NewRouter(m Membership, spaces []Space, opts ...RouterOption) (*Router, error)
+    NewRouter returns a Router for the spaces of a group whose members announce
+    themselves through m. It reads only the Name, Shards and ShardOf of each
+    space, so the members' own []Space serves, and checks them as Start checks
+    a Config: each Name is non-empty, contains neither "/" nor a zero byte,
+    is distinct and is not reserved, and each Shards is at least 1. A failure is
+    returned as "tenure: NewRouter: " followed by the reason, such as `tenure:
+    NewRouter: Spaces[1].Name: duplicate name "orders"`.
+
+    NewRouter calls m.Watch once and returns its error as "tenure: NewRouter:
+    watch: " and the error; it never calls Join, SetDraining or Leave.
+    The Router's one goroutine then applies the latest view of the channel,
+    so a burst of views costs at most two builds, and lookups read the previous
+    snapshot while it builds. When the placement keys stay the same, as with
+    slots while the slot count does, it maps them to the new members without
+    recomputing the assignment. When the channel closes or a later Watch fails,
+    the Router keeps its last table, reports Stale, and calls Watch again the
+    timing's RetryPeriod later, until Close or until Watch returns ErrClosed.
+
+    Until the Router has applied its first view, lookups fail with an error that
+    matches ErrNoMembers and says "no view yet".
+
+func (r *Router) Close() error
+    Close stops the Router: lookups return ErrClosed from then on, Ready returns
+    ErrClosed, the builder and its timers stop, and every channel of Subscribe
+    is closed. Then it emits router.closed, the last event, and waits until
+    every event has been delivered. It returns once every goroutine of the
+    Router has returned, and returns nil; later calls do the same.
+
+func (r *Router) Correct(space string, shard int, addr string) bool
+    Correct records that addr serves shard of space, as a member's redirect
+    says when the Router's view lags the members'. Until the Router takes a
+    new snapshot, and for at most the correction TTL (see WithCorrectionTTL),
+    lookups of that shard return the member of the current snapshot's view whose
+    Addr is addr. Correct returns false, and records nothing, when no member
+    of the snapshot's view has addr, for a space the Router does not have,
+    for a shard outside the space, for a space whose shard count a member
+    disagrees with, before the first view and after Close; the caller then
+    follows the redirect for that request only. A correction leaves lookups
+    without allocation.
+
+func (r *Router) Ready(ctx context.Context) error
+    Ready waits until the Router has applied its first view. It returns nil
+    then, ErrClosed once the Router is closed, also after a view, or ctx.Err()
+    if ctx is done first.
+
+func (r *Router) Route(space, key string) (Member, error)
+    Route returns the member that serves key in space: the member to which
+    the Router's latest snapshot assigns key's shard. The shard is the space's
+    ShardOf(key), or core.KeyShard(key, Shards) when ShardOf is nil. The Meta
+    map of the result is shared with the snapshot and must not be modified.
+    Route allocates nothing.
+
+    After Close, Route returns ErrClosed. For a space the Router does not have
+    it returns an error whose text is "tenure: unknown space", and for a ShardOf
+    result outside the space one such as "tenure: orders: ShardOf result is
+    outside [0, 8)"; neither names the caller's input, so that they allocate
+    nothing either. When no member can serve the shard, it returns an error that
+    matches ErrNoMembers and names the shard, with the same text as Node.Route,
+    such as "tenure: no members: orders/3: slot-1 is vacant", or "tenure:
+    no members: orders/3: no view yet" before the Router has applied a view.
+
+func (r *Router) RouteShard(space string, shard int) (Member, error)
+    RouteShard returns the member that serves shard of space, with Route's
+    errors; a shard outside [0, Shards) gives an error such as "tenure: orders:
+    shard is outside [0, 8)". RouteShard allocates nothing.
+
+func (r *Router) Space(name string) (*RouteSpace, error)
+    Space returns a handle on the named space, or an error such as `tenure:
+    unknown space "carts"` for a space the Router does not have, or ErrClosed
+    after Close.
+
+func (r *Router) Stale() bool
+    Stale reports whether the Router's table may be out of date: its watch
+    of the Membership has ended or failed and no view has come since,
+    or the Membership reports itself stale through a method Stale() bool.
+    A stale Router keeps routing with its last table.
+
+func (r *Router) Subscribe() <-chan uint64
+    Subscribe returns a channel that receives the version of each new snapshot:
+    right away the current one, once there has been a view, and then each later
+    one. The channel holds one version, and a newer one replaces one not yet
+    received, so a slow reader sees the latest. Close closes it; after Close,
+    Subscribe returns a closed channel.
+
+func (r *Router) Table() RouterTable
+    Table returns a consistent copy of the Router's snapshot: its version,
+    whether the Router is stale or closed, the members of its view, and for
+    each space the route of each shard and its live correction. The copy shares
+    nothing with the Router. Table does not wait for the builder.
+
+func (r *Router) Version() uint64
+    Version returns the version of the Router's latest snapshot: 0 before the
+    first view, then one more for each new snapshot.
+
+type RouterEvent struct {
+	// Seq is the event's number on its Router: 1 for the first event, then one more for each
+	// event, without gaps.
+	Seq uint64
+
+	// Time is the wall-clock time, in UTC, at which the Router emitted the event.
+	Time time.Time
+
+	// Kind says what the event reports.
+	Kind RouterEventKind
+
+	// Version is the version of the Router's snapshot, or 0 when unused.
+	Version uint64
+
+	// ViewVersion is the version of the view, or 0 when unused.
+	ViewVersion uint64
+
+	// Space is the space the event is about, or "".
+	Space string
+
+	// Shard is the shard the event is about, or -1.
+	Shard int
+
+	// Addr is a member's address, or "".
+	Addr string
+
+	// Count is a number, such as members or shards moved, or 0.
+	Count int
+
+	// Balanced reports that the assignment was recomputed.
+	Balanced bool
+
+	// Duration is a length of time, or 0.
+	Duration time.Duration
+
+	// Err is the error the event reports, or nil.
+	Err error
+}
+    RouterEvent is one thing that happened on a Router, as WithRouterEvents
+    receives it. Each kind fills the fields its doc comment lists; a field the
+    kind does not use holds its unused value: -1 for Shard, and the zero value
+    for the others.
+
+type RouterEventKind uint8
+    RouterEventKind says what a RouterEvent reports. Its String method returns
+    the kind's name, such as "router.view", which is also the kind's name
+    in log records. Each kind's doc comment lists the RouterEvent fields it
+    fills besides Seq, Time and Kind; the others hold their unused values (see
+    RouterEvent).
+
+const RouterEventClosed RouterEventKind = 8
+    RouterEventClosed ("router.closed") is the last event of a Router, emitted
+    by Close.
+
+const RouterEventCorrected RouterEventKind = 5
+    RouterEventCorrected ("router.corrected") is emitted when Router.Correct
+    records a correction: Version is the snapshot's version, Space and Shard the
+    shard, and Addr the address.
+
+const RouterEventFresh RouterEventKind = 4
+    RouterEventFresh ("router.fresh") is emitted when a stale Router is no
+    longer stale: it has applied a view of a new watch, and its Membership,
+    if it reports staleness, last reported itself fresh. Version is the current
+    snapshot's version.
+
+const RouterEventMatched RouterEventKind = 7
+    RouterEventMatched ("router.matched") is emitted when a snapshot clears the
+    mark of a space: Version is the snapshot's and Space the space.
+
+const RouterEventMismatch RouterEventKind = 6
+    RouterEventMismatch ("router.mismatch") is emitted when a snapshot
+    marks a space whose shard count a member disagrees with, and it was not
+    marked before: Version is the snapshot's, Space the space, and Err the
+    *SpaceMismatchError its lookups return.
+
+const RouterEventRebuilt RouterEventKind = 2
+    RouterEventRebuilt ("router.rebuilt") is emitted for each space of each
+    new snapshot: Version is the snapshot's, Space the space, Count the number
+    of its shards that route to another member than in the previous snapshot,
+    Balanced whether the assignment was recomputed, because the placement keys
+    changed, rather than only mapped to new members, and Duration how long
+    building the snapshot took.
+
+const RouterEventStale RouterEventKind = 3
+    RouterEventStale ("router.stale") is emitted when the Router becomes stale:
+    the channel of its watch of its Membership closes, with Err "tenure: watch
+    channel closed", or the Membership reports itself stale through a method
+    Stale() bool, which the Router reads every RetryPeriod and after each view,
+    with Err "tenure: membership reports stale". The Router stays stale while
+    the Watch calls that follow fail or the Membership reports itself stale, and
+    emits no second router.stale meanwhile. Router.Stale reports both at once.
+
+const RouterEventView RouterEventKind = 1
+    RouterEventView ("router.view") is emitted when the Router applies a view:
+    Version is the new snapshot's version, ViewVersion the view's and Count its
+    number of members.
+
+func (k RouterEventKind) String() string
+    String returns the kind's name, such as "router.view", or text such as
+    "RouterEventKind(0)" for a value that is not a kind.
+
+type RouterOption func(*routerOptions)
+    A RouterOption changes how NewRouter builds a Router.
+
+func WithClock(now func() time.Time) RouterOption
+    WithClock makes the Router read the time from now instead of time.Now,
+    for tests. The Router measures the time between two readings of now, so now
+    should carry a monotonic reading or never go backwards. nil keeps time.Now.
+
+func WithCorrectionTTL(d time.Duration) RouterOption
+    WithCorrectionTTL sets how long a correction made with Router.Correct
+    lasts at most. The default, and the value used for a duration that is not
+    positive, is the timing's LeaseDuration.
+
+func WithRouterEvents(f func(RouterEvent)) RouterOption
+    WithRouterEvents makes the Router pass each of its events to f, on a
+    goroutine of its own and in order, as Config.OnEvent receives a node's
+    events. nil, the default, passes none.
+
+func WithRouterLogger(logger *slog.Logger) RouterOption
+    WithRouterLogger makes the Router log each of its events to logger. nil logs
+    nothing, the default.
+
+func WithRouterTiming(t core.Timing) RouterOption
+    WithRouterTiming sets the timing of the group the Router follows: SlotGrace
+    decides when a vacant slot drops out of the table, as on the members,
+    and RetryPeriod how long the Router waits before it watches again after
+    its watch ended. It must be the members' timing. The zero value means
+    core.DefaultTiming, and a zero SlotGrace means DefaultSlotGrace, as in
+    Config.
+
+type RouterRoute struct {
+	// Member is the ID of the member the snapshot routes the shard to, or "" for none, Addr its
+	// address and Slot its slot, -1 without one.
+	Member string
+	Addr   string
+	Slot   int
+
+	// Err is the text of the error a lookup of the shard returns without a correction, or "".
+	Err string
+
+	// Corrected is the address of the shard's live correction, or "" for none.
+	Corrected string
+}
+    RouterRoute is one shard's route in a RouterTable.
+
+type RouterSpaceTable struct {
+	// Name and Shards are the space's.
+	Name   string
+	Shards int
+
+	// Mismatch is the text of the space's *SpaceMismatchError, or "" when no member disagrees.
+	Mismatch string
+
+	// Routes holds each shard's route, by shard.
+	Routes []RouterRoute
+}
+    RouterSpaceTable is one space of a RouterTable.
+
+type RouterTable struct {
+	// Taken is the wall-clock time, in UTC, at which the copy was taken.
+	Taken time.Time
+
+	// Version is the snapshot's version, 0 before the first view.
+	Version uint64
+
+	// Stale and Closed report what Router.Stale reported and whether Close had been called.
+	Stale  bool
+	Closed bool
+
+	// ViewVersion is the version of the view the snapshot comes from, Members its members, Slots
+	// its slot count and SlotHolders its slot holders; all zero before the first view.
+	ViewVersion uint64
+	Members     []Member
+	Slots       int
+	SlotHolders []string
+
+	// Spaces holds each space's table, in the order NewRouter was given the spaces.
+	Spaces []RouterSpaceTable
+}
+    RouterTable is a consistent copy of a Router's snapshot, as Router.Table
+    returns it.
+
+type Shard struct {
+	// Space is the name of the shard's space.
+	Space string
+
+	// ID is the shard's number in its space, from 0 to the space's Shards minus 1.
+	ID int
+
+	// Term is the term of this ownership. It grows with every acquisition of the shard, so a
+	// downstream fence that keeps the highest term seen rejects the writes of an older owner.
+	Term core.Term
+
+	// Has unexported fields.
+}
+    Shard is one ownership of a shard by this member: the node hands it to a
+    space's Run when the member takes the shard, and Run checks it before every
+    side effect. A Shard stays valid until the member stops owning the shard
+    under its Term; a later ownership of the same shard gets a new Shard.
+
+    A Shard is safe for concurrent use, and a copy of a Shard checks the same
+    ownership. A Shard that the node did not make, such as the zero Shard,
+    is never owned.
+
+func (s *Shard) Check() error
+    Check returns nil while this member owns the shard. Otherwise it returns
+    an error that matches ErrNotOwner and says why, for example "tenure:
+    not owner of orders/3 (term 42): moved". Once the shard has stopped, every
+    call returns the same error, which is also the cause of Run's context. In a
+    space without fencing the shard is owned only until the session deadline:
+    from that instant Check returns an error ending in "expired", even before
+    the node stops the shard. A Shard the node did not make returns ErrNotOwner.
+    Check does not allocate.
+
+func (s *Shard) Valid() bool
+    Valid reports whether this member owns the shard: it is Check() == nil.
+    Valid does not allocate.
+
+type SlotStore interface {
+	// ClaimSlot returns the lowest slot that holder holds below the count, without writing. When
+	// holder holds no slot below the count but one at or above it, or no slot below the count is
+	// free, it returns -1 and ErrNoSlot. Otherwise it claims the lowest free slot: one with no
+	// record, no holder, or a holder whose session is not live. ClaimSlot needs the live session
+	// of holder; otherwise it returns ErrSessionLost.
+	ClaimSlot(ctx context.Context, holder string) (int, error)
+
+	// ReleaseSlot clears the slot's holder when the slot record names holder. Any other record,
+	// or none, is left as it is, and ReleaseSlot still returns nil. It does not look at the
+	// session of holder.
+	ReleaseSlot(ctx context.Context, holder string, slot int) error
+
+	// Slots returns the slot count and one entry per slot below it: the holder of the slot while
+	// its session is live, else "". When the count is 0 it returns 0, nil, nil.
+	Slots(ctx context.Context) (count int, holders []string, err error)
+
+	// SetSlots sets the slot count. It changes no slot record, so the holder of a slot at or above
+	// the new count keeps it until the slot is released or the holder's session is closed.
+	SetSlots(ctx context.Context, count int) error
+}
+    SlotStore is implemented by a Store that keeps slots. A slot record names
+    the holder of one slot; the holder counts only while its session is live.
+    The slot count belongs to the whole group.
+
+type Space struct {
+	// Name identifies the space in the store and in routing. It is non-empty, contains neither
+	// "/" nor a zero byte, differs from the Name of every other space of the Config, and is none
+	// of the names tenure reserves: "generation", "member", "slot", "slots" and "request".
+	Name string
+
+	// Shards is the number of shards in the space, at least 1.
+	Shards int
+
+	// Fenced reports that a downstream fence checks the term of every write to the space's
+	// state. A fenced shard's Run keeps going, degraded, while the session is not live; an
+	// unfenced shard stops at the session deadline.
+	Fenced bool
+
+	// Run serves one shard while this member owns it. The node calls it with the shard's
+	// Shard and cancels ctx when the ownership ends. When Run returns while the member still
+	// owns the shard, the node calls it again after a backoff. It is required.
+	Run func(ctx context.Context, s *Shard) error
+
+	// ShardOf maps a key to its shard for Node.Route and Node.Local. It must return a shard
+	// from 0 to Shards minus 1, the same one for the same key on every member, and be safe for
+	// concurrent use; Route and Local fail for a key it maps outside. Route and Local call it
+	// on their caller's goroutine, so a panic in it reaches that caller and leaves the node
+	// running. nil means core.KeyShard(key, Shards).
+	ShardOf func(key string) int
+}
+    Space is a set of shards that the members of a group divide among
+    themselves.
+
+    Write Space values with keyed fields: later versions add fields.
+
+type SpaceMismatchError struct {
+	// Space is the space's name.
+	Space string
+
+	// Shards is the Router's shard count for the space.
+	Shards int
+
+	// Member is the ID of a member that advertises another count, and MemberShards that count.
+	Member       string
+	MemberShards int
+}
+    SpaceMismatchError is the error of a Router's lookups in a space whose
+    shard count differs from the count that a member the Router routes to
+    advertises for it. Its table would send requests to the wrong members,
+    so the Router fails the space's lookups until no such member disagrees.
+    It wraps ErrSpaceMismatch.
+
+    A member advertises the shard counts of its spaces in its member record
+    when its node starts; members that advertise nothing, such as those of older
+    versions, are not checked. Nor can ShardOf be: a Router's ShardOf must be
+    the members' own.
+
+func (e *SpaceMismatchError) Error() string
+    Error returns text such as "tenure: space mismatch: orders has 8 shards here
+    and 16 on member n2".
+
+func (e *SpaceMismatchError) Unwrap() error
+    Unwrap returns ErrSpaceMismatch.
+
+type Store interface {
+	// KeepAlive opens a session for a holder that has never had one, or renews the live session
+	// of holder and stores timing as its new Timing. It returns ErrSessionLost when the session
+	// of holder has ended, also when the renewal arrives at or after its expiry, and when
+	// CloseSession named holder before it ever had a session. A renewal never grants a term.
+	KeepAlive(ctx context.Context, holder string, timing core.Timing) error
+
+	// Acquire grants the shard to holder and returns the new term, when the record is absent,
+	// has no holder, names a holder whose session is not live, or names holder itself. The new
+	// term is core.NextTerm of the record's term (0 when there is no record) and the current wall
+	// time, so it is larger than every earlier term of the shard unless the store lost the
+	// record. Otherwise Acquire returns 0 and a *HeldError that names the record's holder, with
+	// the RetryPeriod of holder's own Timing as RetryAfter. A grant is atomic with the read it
+	// rests on, so of racing calls by different holders at most one is granted a term. Acquire
+	// needs the live session of holder; otherwise it returns ErrSessionLost.
+	Acquire(ctx context.Context, holder, space string, shard int) (core.Term, error)
+
+	// Release clears the record's holder when the record names holder at term, and keeps the
+	// term. Any other record, or none, is left as it is, and Release still returns nil. It does
+	// not look at the session of holder.
+	Release(ctx context.Context, holder, space string, shard int, term core.Term) error
+
+	// Confirm returns the shard's record, which shows every write committed before the call and
+	// every grant to another holder that did not see the latest successful renewal of holder: no
+	// such grant commits after Confirm returns. A store that decides expiry on its own clock gets
+	// this from a read; one that lets acquirers decide it may need a write, which makes such a
+	// grant still in flight fail. Either way Confirm changes neither the holder nor the term of
+	// the record. An absent record reads as Holding{Space: space, Shard: shard}. term is the term
+	// the caller holds the shard at; Confirm does not compare it with the record. Confirm needs
+	// the live session of holder; otherwise it returns ErrSessionLost.
+	Confirm(ctx context.Context, holder, space string, shard int, term core.Term) (Holding, error)
+
+	// CloseSession ends the session of holder for good, also for a holder that is unknown or
+	// already ended, and clears the holder of every shard record and slot record that names it,
+	// keeping the terms. It never returns ErrSessionLost.
+	CloseSession(ctx context.Context, holder string) error
+
+	// Holdings returns every record of space, also those with no holder, sorted by shard. It does
+	// not look at sessions: Holder is the holder a record names, whether or not its session is
+	// live. The slice is the caller's own.
+	Holdings(ctx context.Context, space string) ([]Holding, error)
+}
+    Store keeps the shard records of every space and the sessions of their
+    holders. A record names the holder of one shard, or no holder, and the
+    shard's latest term. A Store is safe for concurrent use, also when several
+    clients share one backend.
+
+    A holder string names one session. Its member ID is the text before the
+    first "/", or the whole string when it has none. A session is live from
+    its first successful KeepAlive until it ends for good: when it expires,
+    LeaseDuration of its own Timing after its last renewal; when a session of
+    the same member ID opens; or when CloseSession names it. An ended session's
+    records stay as they are, and any live holder may take them at once.
+
+    The store decides expiry on a clock of its own, or lets the acquirer decide
+    it: then an acquirer may take a record once it has observed the holder's
+    session unchanged for that LeaseDuration on its own monotonic clock.
+    A renewal that lands while such a takeover is in flight can keep the session
+    live although the shard is taken; Confirm shows such a takeover.
+
+    Every method here and in SlotStore and Watcher returns ctx.Err() itself,
+    and changes nothing, when ctx is already done at the call. It then checks
+    its arguments in parameter order, with errors of the store's own; then,
+    if it needs the live session of holder, returns ErrSessionLost when that
+    session is not live; and only then returns a *HeldError or ErrNoSlot.
+    The argument checks reject at least an empty holder or space, a holder or
+    space that contains a zero byte, a space that contains "/", a negative shard
+    or slot, a term of 0 and a negative slot count; a store may reject more,
+    such as names its backend cannot hold. A call that fails an argument check,
+    or returns ErrSessionLost, a *HeldError or ErrNoSlot, changes nothing.
+    Any other error, such as a failed request or a context that ends during the
+    call, leaves the outcome unknown: the call may have taken effect.
+
+type Table struct {
+	// Taken is when the snapshot was taken.
+	Taken time.Time
+
+	// Member is this member as the node's latest view lists it, or Config.Self while the view
+	// does not list it.
+	Member Member
+
+	// Holder is the node's holder: the member ID, "/" and the incarnation in lowercase hex. It
+	// changes when the node starts a new incarnation after a lost session.
+	Holder string
+
+	// Draining reports that the member is handing its work over: Drain or Close has started the
+	// drain. It stays true after Close.
+	Draining bool
+
+	// Closed reports that Close has stopped the node.
+	Closed bool
+
+	// SessionLive reports that the member's session is live: a renewal was accepted and its
+	// deadline has not passed. It is false without a Store, while the session opens, once the
+	// deadline has passed, once the session is lost or closed, and after Close.
+	SessionLive bool
+
+	// LastRenewal is the wall-clock time at which the node sent the last renewal of its session
+	// that the store accepted, zero before the first.
+	LastRenewal time.Time
+
+	// SessionDeadline is when the session ends unless a renewal is accepted first, zero before
+	// the first accepted renewal of the incarnation and without a Store. It is Taken plus the
+	// time to the deadline on the node's monotonic clock, so a step of the wall clock does not
+	// move it away from Taken.
+	SessionDeadline time.Time
+
+	// ViewVersion is the Version of the node's latest view, 0 before the first.
+	ViewVersion uint64
+
+	// Members are the members of the node's latest view, sorted by ID.
+	Members []Member
+
+	// Slots is the group's slot count in the node's latest view, 0 without slots.
+	Slots int
+
+	// Slot is the slot this member holds, -1 for none.
+	Slot int
+
+	// SlotHolders holds the holder of each slot in the node's latest view, "" for a vacant
+	// slot.
+	SlotHolders []string
+
+	// Spaces holds the node's spaces sorted by name.
+	Spaces []TableSpace
+}
+    Table is the ownership table of a node, as Node.Table returns it:
+    one consistent snapshot of what the node believes about itself, its session,
+    its view and every shard of its spaces. All of it describes the node at one
+    instant between two steps of its loop. It shares no memory with the node.
+    Its times are in UTC, and a zero time means none.
+
+type TableRow struct {
+	// Shard is the shard's number in its space.
+	Shard int
+
+	// Route is the ID of the member that Node.Route names for the shard's keys, "" when Route
+	// finds none. After Close it is the last such member.
+	Route string
+
+	// Slot is the slot the shard is placed on in a group with slots, -1 without slots or when
+	// the shard has no placement.
+	Slot int
+
+	// State is where the shard stands on this member, the name of a core.ShardState: "idle",
+	// "acquiring", "owned", "degraded", "stopping", "expired", "lost" or "releasing". Every row
+	// is "idle" after Close.
+	State string
+
+	// Holder and Term are the holder the shard's record names, as far as the node knows, and the
+	// record's term: this member's holder from the start of its run, another member's when the
+	// node reads the record, and "" once the record names no holder. Holder is "" and Term 0
+	// before the node knows anything of the record.
+	Holder string
+	Term   core.Term
+
+	// Since is when State last changed.
+	Since time.Time
+
+	// Running reports that a Run of the shard's latest ownership by this member is in progress
+	// or about to restart, from the shard's acquisition until its Run has returned for the last
+	// time. After Close it reports a Run that has not returned yet.
+	Running bool
+
+	// Stuck reports that the Run was told to stop longer than the renewal deadline ago and has
+	// not returned yet.
+	Stuck bool
+
+	// Restarts is the number of consecutive returns of Run that the node restarted it after, 0
+	// from each acquisition of the shard until Run first returns. A Run that lasted the lease
+	// duration starts the count again.
+	Restarts int
+
+	// Stop is why the node told the shard's latest Run to stop: "moved", "draining", "expired",
+	// "lost" or "closed", "" from each acquisition until it is told to stop. It stays once the
+	// shard is released.
+	Stop string
+}
+    TableRow is one shard of a TableSpace: where the node routes it and what the
+    node knows about it and its Run.
+
+type TableSpace struct {
+	// Name, Shards and Fenced are the space's from Config.Spaces.
+	Name   string
+	Shards int
+	Fenced bool
+
+	// Rows holds one row per shard, indexed by shard number.
+	Rows []TableRow
+}
+    TableSpace is one space of a Table.
+
+type TimingChecker interface {
+	// CheckTiming returns an error when the backend cannot work with t, the timing the node
+	// will use, its defaults applied.
+	CheckTiming(t core.Timing) error
+}
+    TimingChecker is implemented by a Store or a Membership that cannot work
+    with every valid Timing. Start calls CheckTiming after CheckNames and before
+    any other method of the store or the membership, and fails with an error
+    that wraps the one CheckTiming returns.
+
+type Watcher interface {
+	// WatchHolders returns a channel that receives, in commit order, every write to a shard record
+	// of any space committed after WatchHolders returns, each as the record after the write. A
+	// deletion arrives as a Holding with only Space, Shard and Version set, Version being the
+	// deletion's. When the store cannot deliver every such write, it closes the channel instead.
+	// The channel is closed once ctx is done.
+	WatchHolders(ctx context.Context) (<-chan Holding, error)
+}
+    Watcher is implemented by a Store that reports changes to its shard records.
+

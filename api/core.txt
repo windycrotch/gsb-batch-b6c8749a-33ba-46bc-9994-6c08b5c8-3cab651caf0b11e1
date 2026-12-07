@@ -1,0 +1,966 @@
+package core // import "github.com/hmdsefi/tenure/core"
+
+Package core holds every decision tenure makes as pure, deterministic code: key
+hashing, assignment, ranking, the ownership machine, timing and partition trees.
+
+VARIABLES
+
+var (
+	ErrInvalidMember = errors.New("core: invalid member")
+	ErrInvalidView   = errors.New("core: invalid view")
+	ErrInvalidTiming = errors.New("core: invalid timing")
+)
+    Errors wrapped by the Validate methods. The text of each returned error
+    starts with the text of the error it wraps.
+
+var DefaultTiming = Timing{
+	LeaseDuration: 15 * time.Second,
+	RenewDeadline: 10 * time.Second,
+	RetryPeriod:   2 * time.Second,
+	SlotGrace:     60 * time.Second,
+}
+    DefaultTiming is client-go's leader-election timing (15 s, 10 s, 2 s) with a
+    60 s SlotGrace. It tolerates clock-rate error strictly below 20%. To change
+    a field, copy DefaultTiming and change the copy.
+
+var ErrInvalidAssigner = errors.New("core: invalid assigner")
+    ErrInvalidAssigner is wrapped by the errors NewAssigner returns, except a
+    timing error, which wraps ErrInvalidTiming.
+
+var ErrInvalidMachineConfig = errors.New("core: invalid machine config")
+    ErrInvalidMachineConfig is wrapped by the errors MachineConfig.Validate
+    returns, except a timing error, which wraps ErrInvalidTiming.
+
+var ErrInvalidTree = errors.New("core: invalid tree")
+    ErrInvalidTree is wrapped by the errors Tree.Validate and
+    Tree.ValidateChange return.
+
+
+FUNCTIONS
+
+func AppendRank(dst []int, namespace, key string, members []Member, n int) []int
+    AppendRank appends to dst the positions in members of Rank(namespace,
+    key, members, n), best first, and returns the extended slice:
+    members[r[len(dst)+i]] is Rank's i-th member, position included, so members
+    with equal IDs keep Rank's order by position. It suits a lookup on every
+    message, such as finding the member that hosts a lockstep grain and the
+    runner-up during a handoff, where Rank's copies would allocate on each call.
+
+    It returns dst unchanged when n <= 0 or members is empty. It never modifies
+    members or the elements of dst before len(dst), and it allocates nothing
+    when cap(dst) - len(dst) is at least min(n, len(members)), so a caller's
+    array serves:
+
+        var buf [2]int
+        r := core.AppendRank(buf[:0], kind, key, members, 2)
+
+    AppendRank takes time O(len(members) · min(n, len(members))) and needs no
+    sort; for n up to 16 it computes Score once per member.
+
+func Balanced(space string, n int, keys []string) []int
+    Balanced assigns the n shards of space to placement keys and returns, for
+    each shard 0…n-1, the index in keys of its key; every entry is -1 when keys
+    is empty. Every key gets ⌊n/m⌋ or ⌈n/m⌉ shards for m keys, and the result
+    depends only on space, n and the set of keys: reordering keys only relabels
+    the indices.
+
+    Each (shard, key) pair is scored with Score(space, strconv.Itoa(shard),
+    key). Pairs are taken greedily by descending score (ties: key ascending,
+    then shard ascending) when the shard is still unassigned and the key is
+    under its cap: ⌈n/m⌉ while fewer than n mod m keys have reached ⌈n/m⌉,
+    and ⌊n/m⌋ after that.
+
+    Balanced takes time O(n·m·log(n·m)) and memory O(n·m); compute it once per
+    view change, not per lookup. It does not modify keys. Balanced panics if n <
+    1 or keys contains a duplicate.
+
+func KeyShard(key string, n int) int
+    KeyShard returns the shard in 0…n-1 that key belongs to: the 64-bit FNV-1a
+    hash of key, passed through MurmurHash3's 64-bit finalizer, modulo n.
+    Doubling n splits shard s into s and s+n. KeyShard panics if n < 1.
+
+func PlacementKeys(v View, at time.Time, expired []bool) (keys []string, slots []int)
+    PlacementKeys returns the placement keys Balanced takes for the view v and,
+    in a view with slots, the slot each key names.
+
+    Without slots, keys are the IDs of Eligible(v, at) in ID order and slots
+    is nil. With slots, keys are "slot-0" … "slot-<k-1>" in slot order,
+    including vacant slots and slots whose holder is draining, except vacant
+    slots whose entry in expired is true; slots[i] is the slot keys[i] names.
+    expired is the caller's observation of which slots have been vacant for at
+    least Timing.SlotGrace; nil means none. at is used only without slots.
+
+    PlacementKeys panics if expired is not nil and its length differs from
+    v.Slots, or if len(v.SlotHolders) differs from v.Slots.
+
+func Score(namespace, key, memberID string) uint64
+    Score returns the rendezvous score of memberID for key in namespace:
+    MurmurHash3's 64-bit finalizer applied to the 64-bit FNV-1a hash of
+    namespace, a zero byte, key, a zero byte and memberID. It is the score
+    lockstep's virtual actors use, with namespace as the actor kind. Score does
+    not allocate.
+
+
+TYPES
+
+type Acquire struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+}
+    Acquire asks the driver to try to acquire a shard.
+
+type AcquireFailed struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Holder is the holder the shard's record names.
+	Holder string
+
+	// RetryAfter is how long the store asks the member to wait before it tries again. The machine
+	// waits at least RetryPeriod and at most LeaseDuration, whatever this says.
+	RetryAfter time.Duration
+}
+    AcquireFailed answers an Acquire action when another holder has the shard.
+
+type Acquired struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term the store granted; 0 means no grant.
+	Term Term
+}
+    Acquired answers an Acquire action.
+
+type Action interface {
+	// Has unexported methods.
+}
+    Action is one thing a Machine asks its driver to do.
+
+type Assigner struct {
+	// Has unexported fields.
+}
+    Assigner computes the assignment of a process that follows a group's views
+    without being a member that holds a slot, such as a router: for each space,
+    the placement key of every shard, as a Machine of the same group that holds
+    no slot and does not drain computes it.
+
+    The rules are the machine's. A view is ignored when it is not valid or its
+    version is older than the applied one; a view of the same version applies.
+    Eligibility is judged at the view's wall-clock time advanced by the readings
+    since the view was applied. A slot that the applied views have shown
+    vacant for Timing.SlotGrace, by the Assigner's readings, drops out of the
+    placement keys until a view shows it held. The assignment is recomputed when
+    a view is applied, when a slot's vacancy expires or ends, and, in a view
+    without slots, at the reading at which a member's JoinAt or LeaveAt comes:
+    the view's reading plus the time from the view's wall-clock time to that
+    instant, when it is after the view's wall-clock time and less than 2^62 ns
+    after it. A reading that passes several of these recomputes once, at that
+    reading.
+
+    An Assigner reads no clock and starts nothing: the caller feeds it views and
+    readings, which never go backwards. It is not safe for concurrent use.
+
+func NewAssigner(spaces []AssignerSpace, timing Timing) (*Assigner, error)
+    NewAssigner returns an Assigner for spaces, with no view applied, every
+    shard's key "" and its clock at reading 0. Every space has a non-empty,
+    distinct Name and at least one shard. The zero Timing means DefaultTiming.
+    NewAssigner returns an error wrapping ErrInvalidAssigner for a bad space,
+    and the error of Timing.Validate, unchanged, for a bad timing. It copies
+    spaces and does not modify it.
+
+func (a *Assigner) ApplyView(v View, reading time.Duration, wall time.Time) bool
+    ApplyView applies v, read at the monotonic reading reading and at the
+    wall-clock time wall, and reports whether the assignment of any space
+    changed. A view that is not valid, or whose version is older than the
+    applied one, changes nothing but the clock. ApplyView panics if reading is
+    before an earlier reading.
+
+func (a *Assigner) Assignment(space string) []string
+    Assignment returns the placement key of each shard of the named space,
+    indexed by shard number, or nil when the Assigner has no such space. The key
+    is "" for a shard with no key, so every key is "" before the first view.
+    Callers must not modify the result. A changed assignment is stored in a new
+    slice, so an earlier result never changes.
+
+func (a *Assigner) Keys() []string
+    Keys returns the placement keys of the current assignments, as PlacementKeys
+    returns them, or nil when there are none. Callers must not modify the
+    result. Changed keys are stored in a new slice, so an earlier result never
+    changes.
+
+func (a *Assigner) NextWake() (time.Duration, bool)
+    NextWake returns the earliest reading at which Tick can change an
+    assignment, and true, or 0 and false when no later reading can: the next
+    expiry of a slot's vacancy, or the next reading at which a member's JoinAt
+    or LeaveAt comes.
+
+func (a *Assigner) Tick(reading time.Duration) bool
+    Tick moves the clock to reading and reports whether the assignment of any
+    space changed: a slot's vacancy may have expired, or a member's JoinAt or
+    LeaveAt come. Tick panics if reading is before an earlier reading.
+
+type AssignerSpace struct {
+	// Name identifies the space. It is non-empty and distinct within an Assigner.
+	Name string
+
+	// Shards is the number of shards in the space, at least 1.
+	Shards int
+}
+    AssignerSpace names one space an Assigner places, with its shard count.
+
+    Write AssignerSpace values with keyed fields: later versions add fields.
+
+type Cause int
+    Cause says how a session renewal failed.
+
+const (
+	// CauseNone means no failure.
+	CauseNone Cause = iota
+
+	// CauseUnreachable means the store could not be reached. The session may still exist.
+	CauseUnreachable
+
+	// CauseLost means the session is gone for good.
+	CauseLost
+)
+func (c Cause) String() string
+    String returns the name of c, or text such as "Cause(7)" for a value without
+    a name.
+
+type ClaimSlot struct{}
+    ClaimSlot asks the driver to try to claim a slot. It goes again every
+    RetryPeriod while the member holds none, the applied view has slots, the
+    session is live and the member does not drain. The driver answers a claim
+    that finds a slot with SlotClaimed.
+
+type CloseSession struct{}
+    CloseSession asks the driver to close the session. Every run has returned
+    by then, and the member holds no slot: closing frees any slot it is still
+    giving back. The driver answers it with SessionClosed once the session is
+    closed, and also when the store reports the session already lost or gone:
+    while the session is closing, a SessionFailed is ignored.
+
+type Confirm struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term of the run.
+	Term Term
+}
+    Confirm asks the driver to read a shard's record back, so that a degraded
+    run can be restored. The answer is a HolderChanged input.
+
+    A Confirm carries no ID. Once one is out, and for as long as the session
+    stays live, any record that names this holder in the run's term restores the
+    run, and the machine cannot tell the answer from a reading taken earlier,
+    before another holder took the shard. So while Status shows the shard
+    degraded, the driver must step such a record only when its read started
+    after the shard's latest Confirm, and hold back any other.
+
+type Degrade struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term of the run.
+	Term Term
+}
+    Degrade tells the driver that a run in a fenced space has lost its live
+    session. The run keeps going.
+
+type Drain struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+}
+    Drain asks the member to hand its work over before it leaves, and then
+    to close its session. It is for good: nothing ends it, and a second Drain
+    changes nothing. It is ignored once the session has ended.
+
+type ExtendDeadline struct {
+	// Deadline is the new session deadline, as a monotonic reading.
+	Deadline time.Duration
+}
+    ExtendDeadline reports that the session deadline has moved later.
+
+type HolderChanged struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Holder is the holder the record names; "" means the record has no holder.
+	Holder string
+
+	// Term is the term of the record.
+	Term Term
+}
+    HolderChanged reports what a shard's record says now.
+
+type Input interface {
+	// Has unexported methods.
+}
+    Input is one event the driver feeds to a Machine through Step. Every input
+    carries Now, the driver's monotonic reading when it made the input.
+
+    Write input values with keyed fields: later versions add fields.
+
+type KeepAlive struct{}
+    KeepAlive asks the driver to send a session renewal.
+
+type Machine struct {
+	// Has unexported fields.
+}
+    Machine is the ownership state machine of one member. It reads no clock,
+    starts nothing and performs no I/O: the driver feeds it inputs through Step
+    and carries out the actions Step returns.
+
+    A Machine is not safe for concurrent use.
+
+func NewMachine(cfg MachineConfig) *Machine
+    NewMachine returns a Machine for cfg, with its spaces sorted by name,
+    its session opening, no slot, every shard idle and no timer armed. It panics
+    with the error of cfg.Validate when cfg is not valid. It copies cfg.Spaces
+    and does not modify it.
+
+func (m *Machine) Assignment(space string) []string
+    Assignment returns the placement key of each shard of the named space,
+    indexed by shard number, or nil when the machine has no such space. The key
+    is "" for a shard with no key, so every key is "" before the first view.
+    In a view with slots the keys are "slot-0", "slot-1" and so on. Callers
+    must not modify the result. A new assignment is stored in a new slice,
+    so an earlier result never changes.
+
+func (m *Machine) NextWake() (time.Duration, bool)
+    NextWake returns the reading of the earliest armed timer and true, or 0 and
+    false when no timer is armed. A new Machine has no timer armed.
+
+func (m *Machine) Status() Status
+    Status returns a snapshot of the machine. The result shares no memory with
+    the machine.
+
+func (m *Machine) Step(in Input) []Action
+    Step applies one input and returns the actions the driver must carry out,
+    or nil when there are none. It panics when in is nil.
+
+    The machine's clock moves to the input's Now and never back, so an input
+    with an older Now runs at the machine's own reading. The clock stops 24
+    hours short of the largest Duration, where the session is never live,
+    so that every timer's reading fits. A value of any other type that satisfies
+    Input, such as a pointer to an input, leaves the clock where it is. An input
+    that does not apply, such as a renewal sent after the clock's reading or
+    an answer to a request the machine did not make, has no effect of its own,
+    but the rest of the step still runs, so whatever is due still happens.
+
+    Actions come in a fixed order: ExtendDeadline and KeepAlive; then StopRun,
+    Degrade and Restore; StartRun; Release, Confirm and Acquire; ReleaseSlot
+    and ClaimSlot; CloseSession; and Wake last. When a timer is armed the
+    result ends with a Wake for the reading NextWake returns, which is after the
+    machine's clock, and contains no other Wake.
+
+    The step that accepts a lost session returns a StopRun for each run not yet
+    told to stop. Later steps return no action but a Wake, until every shard is
+    idle and Status reports Done.
+
+    In a view with slots the machine claims a slot every RetryPeriod while it
+    holds none, and runs only the shards of the slot it holds. It holds at most
+    one: it adopts the lowest slot a view lists for its holder and gives back
+    any other it finds it holds, with a ReleaseSlot repeated every RetryPeriod
+    until a SlotReleased answers it. A view that gives the held slot to another
+    holder ends it, and the slot's runs stop as lost and are released once
+    they return. A slot the view retires, or the slot of a draining member,
+    is released once every shard is idle or has a stuck run.
+
+    A slot the views have shown vacant for SlotGrace, by the machine's own
+    readings, gives no shard until a view shows it held or the machine claims
+    it, so its shards go to the other slots. A held slot the views have shown
+    vacant for LeaseDuration while the machine held it is given up in the
+    first step the session is live from then on: its runs stop as lost and
+    are released once they return, as when another holder takes it, and no
+    ReleaseSlot goes out for it. Neither happens once the session is lost or
+    closing.
+
+    After a Drain the machine wants no shard, so it stops every run and hands
+    each shard over, and then its slot. Once every shard is idle, every run
+    having returned, a stuck one included, and it holds no slot, it returns
+    CloseSession, and again every RetryPeriod until a SessionClosed. While the
+    session is closing, every input but a Tick and a SessionClosed is ignored,
+    and a step returns nothing but CloseSession and Wake. A lost session is
+    never closed, and after a loss the machine holds no slot and returns no slot
+    action.
+
+    Once Status reports Done, Step returns nil. Once the session is closed,
+    the clock stops too.
+
+type MachineConfig struct {
+	// Holder is the session holder string, the name a shard's record uses for this member's
+	// session. It is non-empty.
+	Holder string
+
+	// Member is this member's ID, which is also its placement key in a view without slots.
+	// It is non-empty and contains neither '/' nor a zero byte.
+	Member string
+
+	// Spaces lists the spaces the member takes part in. It may be empty: the machine then runs
+	// only the session and the slot.
+	Spaces []SpaceSpec
+
+	// Timing holds the session timings. The zero value means DefaultTiming.
+	Timing Timing
+}
+    MachineConfig configures a Machine.
+
+    Write MachineConfig values with keyed fields: later versions add fields.
+
+func (c MachineConfig) Validate() error
+    Validate reports whether c can configure a Machine: Holder is non-empty,
+    Member is non-empty and contains neither '/' nor a zero byte,
+    every space has a non-empty, distinct Name and at least one shard,
+    and Timing is valid. It checks in that order and returns the first failure,
+    which wraps ErrInvalidMachineConfig. A failure of Timing is the error of
+    Timing.Validate, unchanged, so it wraps ErrInvalidTiming instead. A config
+    with no spaces is valid.
+
+type Member struct {
+	// ID identifies the member across restarts, for example its pod name. It is non-empty
+	// and contains neither '/' nor a zero byte.
+	ID string
+
+	// Addr is where callers reach the member, for example "10.0.0.7:8080". core does not
+	// interpret it.
+	Addr string
+
+	// Meta holds string labels. core does not interpret or modify it; a Member copied by a
+	// core function shares the map.
+	Meta map[string]string
+
+	// Draining reports that the member is handing its work over before it leaves.
+	Draining bool
+
+	// Slot is the slot the member holds in a view with slots, or -1 for none. In a view
+	// without slots it has no meaning. The runtime sets it when it merges slot data into a
+	// view.
+	Slot int
+
+	// JoinAt and LeaveAt bound, in wall-clock time, when the member takes part in
+	// placement: from JoinAt, inclusive, to LeaveAt, exclusive. A zero time is no bound.
+	JoinAt  time.Time
+	LeaveAt time.Time
+}
+    Member is one process taking part in a group.
+
+    Write Member values with keyed fields: later versions add fields.
+
+func Eligible(v View, at time.Time) []Member
+    Eligible returns the members of v that may be given shards or keys at the
+    wall-clock time at: members that are not draining, whose [JoinAt, LeaveAt)
+    window contains at (a zero bound is open), and that are not standbys
+    (members without a slot in a view with slots). The result is a new slice in
+    ID order, nil when no member is eligible.
+
+func Rank(namespace, key string, members []Member, n int) []Member
+    Rank returns the first n members of members for key in namespace,
+    best first: by Score descending, then by ID ascending, then by position
+    in members. It ranks every member it is given, whatever its other fields;
+    callers filter first. The result is a new slice of min(n, len(members))
+    copies, nil when n <= 0 or members is empty. Rank does not modify members.
+
+func (m Member) Validate() error
+    Validate reports whether m can take part in a group: ID is non-empty and
+    contains neither '/' nor a zero byte, Slot is -1 or greater, and LeaveAt is
+    after JoinAt when both are set. The error wraps ErrInvalidMember.
+
+type Placement interface {
+	// Rank returns the first min(n, p) members for key in namespace, best first, as a new
+	// slice, where p is the number of members the placement places (an implementation that
+	// gives several members one place documents it); nil when n <= 0 or p is 0. For a <= b,
+	// Rank(namespace, key, a) is a prefix of Rank(namespace, key, b), so the first choice
+	// never depends on n.
+	Rank(namespace, key string, n int) []Member
+}
+    Placement places keys on one fixed list of members. Build one per member
+    list, for example once per view, and reuse it for every lookup. A Placement
+    is immutable and safe for concurrent use.
+
+func NewRendezvous(members []Member) Placement
+    NewRendezvous returns the Placement over members that ranks with Rank:
+    its Rank method returns Rank(namespace, key, members, n). It copies members,
+    so later changes to the slice do not affect it. NewRendezvous panics if two
+    members share an ID.
+
+type Release struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term to release.
+	Term Term
+}
+    Release asks the driver to release a shard's record at a term.
+
+type ReleaseSlot struct {
+	// Slot is the slot to release.
+	Slot int
+}
+    ReleaseSlot asks the driver to release a slot: the held slot, once the
+    member drains or the view retires it and every shard is idle or has a
+    stuck run, or another slot the member holds and gives back. It goes again
+    every RetryPeriod until a SlotReleased for the slot answers it. The driver
+    releases the slot only if the member still holds it.
+
+type Released struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term that was released.
+	Term Term
+}
+    Released answers a Release action.
+
+type Restore struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term of the run.
+	Term Term
+}
+    Restore tells the driver that a degraded run is owned again.
+
+type RunStopped struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term of the run that ended.
+	Term Term
+}
+    RunStopped reports that the run of a shard has ended.
+
+type SessionClosed struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+}
+    SessionClosed reports that the session has been closed. It answers a
+    CloseSession action, and it is ignored before the machine has returned one.
+
+type SessionFailed struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Cause says how the renewal failed.
+	Cause Cause
+}
+    SessionFailed reports a failed session renewal.
+
+type SessionRenewed struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// SentAt is the driver's monotonic reading when it sent the renewal.
+	SentAt time.Duration
+}
+    SessionRenewed reports a successful session renewal.
+
+type SessionState int
+    SessionState is where the member's session stands.
+
+const (
+	// SessionStateOpening means no renewal has been accepted yet.
+	SessionStateOpening SessionState = iota
+
+	// SessionStateLive means the session deadline has not passed.
+	SessionStateLive
+
+	// SessionStateLate means the session deadline has passed. A renewal can make the session
+	// live again.
+	SessionStateLate
+
+	// SessionStateLost means the session is gone for good.
+	SessionStateLost
+
+	// SessionStateClosing means the member is closing the session.
+	SessionStateClosing
+
+	// SessionStateClosed means the session is closed.
+	SessionStateClosed
+)
+func (s SessionState) String() string
+    String returns the name of s, or text such as "SessionState(9)" for a value
+    without a name.
+
+type ShardState int
+    ShardState is where a shard stands on one member.
+
+const (
+	// ShardStateIdle means the member has neither a run of the shard nor a request for it.
+	ShardStateIdle ShardState = iota
+
+	// ShardStateAcquiring means an Acquire action waits for its answer.
+	ShardStateAcquiring
+
+	// ShardStateOwned means the shard's run is going under a live session.
+	ShardStateOwned
+
+	// ShardStateDegraded means the run of a fenced space keeps going, not yet confirmed
+	// after the session stopped being live.
+	ShardStateDegraded
+
+	// ShardStateStopping means the run was told to stop because the shard is no longer
+	// wanted.
+	ShardStateStopping
+
+	// ShardStateExpired means the run was told to stop because the session deadline passed.
+	ShardStateExpired
+
+	// ShardStateLost means the run was told to stop because the member no longer holds the
+	// shard.
+	ShardStateLost
+
+	// ShardStateReleasing means the shard has no run and a Release action waits for its answer.
+	ShardStateReleasing
+)
+func (s ShardState) String() string
+    String returns the name of s, or text such as "ShardState(9)" for a value
+    without a name.
+
+type ShardStatus struct {
+	// State is where the shard stands.
+	State ShardState
+
+	// Since is the machine's reading at the last change of State.
+	Since time.Duration
+
+	// Term is the term of the shard's run, or the term being released.
+	Term Term
+
+	// Reason says why the run was stopped, or is StopNone when it was not.
+	Reason StopReason
+
+	// Holder is the last known holder of the shard's record.
+	Holder string
+
+	// Wanted reports that the assignment gives the shard to this member and the member is not
+	// draining. In a view with slots the assignment gives the member the shards of the slot it holds,
+	// unless the view has retired that slot; without slots, it gives a member that still holds a slot
+	// none.
+	Wanted bool
+
+	// Stuck reports that the run has outlived RenewDeadline since its StopRun action.
+	Stuck bool
+
+	// RetryAt is the earliest reading for the next Acquire action, or 0 for none.
+	RetryAt time.Duration
+}
+    ShardStatus is the state of one shard in a SpaceStatus.
+
+type SlotClaimed struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Slot is the slot the member claimed.
+	Slot int
+}
+    SlotClaimed reports that the member now holds a slot: the answer to a
+    ClaimSlot that found one. A claim that finds no free slot has no answer.
+    A member that holds another slot, drains, or whose applied view has no such
+    slot gives it back with a ReleaseSlot.
+
+type SlotReleased struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// Slot is the slot the member released.
+	Slot int
+}
+    SlotReleased reports that the member no longer holds a slot: the answer to a
+    ReleaseSlot, whether or not the store found the slot held by the member.
+
+type SpaceSpec struct {
+	// Name identifies the space. It is non-empty and distinct within a MachineConfig.
+	Name string
+
+	// Shards is the number of shards in the space, at least 1.
+	Shards int
+
+	// Fenced reports that the space's runs keep going, degraded, when the session is not
+	// live, instead of being told to stop.
+	Fenced bool
+}
+    SpaceSpec describes one space of shards.
+
+    Write SpaceSpec values with keyed fields: later versions add fields.
+
+type SpaceStatus struct {
+	// Name and Fenced are the values of the space's SpaceSpec.
+	Name   string
+	Fenced bool
+
+	// Shards holds one entry per shard, indexed by shard number.
+	Shards []ShardStatus
+}
+    SpaceStatus is the state of one space in a Status.
+
+type StartRun struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term of the run.
+	Term Term
+
+	// Deadline is the session deadline when the run starts, as a monotonic reading.
+	Deadline time.Duration
+}
+    StartRun asks the driver to start the run of a shard.
+
+type Status struct {
+	// Now is the machine's monotonic reading.
+	Now time.Duration
+
+	// Session is where the session stands.
+	Session SessionState
+
+	// Deadline is the session deadline, or 0 until the first accepted renewal.
+	Deadline time.Duration
+
+	// LastFailure is the cause of the last renewal failure, or CauseNone when no renewal has
+	// failed since the last accepted one.
+	LastFailure Cause
+
+	// Done reports that the machine has nothing left to do: its session is closed, or its session is
+	// lost and every shard is idle.
+	Done bool
+
+	// Draining reports that the member is handing its work over before it leaves.
+	Draining bool
+
+	// Slot is the slot the member holds, or -1 for none. The member holds at most one slot, and in a
+	// view with slots it runs only the shards of that slot.
+	Slot int
+
+	// ViewVersion is the version of the last applied view.
+	ViewVersion uint64
+
+	// Spaces holds the spaces sorted by name.
+	Spaces []SpaceStatus
+}
+    Status is a snapshot of a Machine.
+
+type StopReason int
+    StopReason says why a run was stopped.
+
+const (
+	// StopNone means the run was not stopped.
+	StopNone StopReason = iota
+
+	// StopMoved means the assignment no longer gives the shard to this member.
+	StopMoved
+
+	// StopDraining means the member is handing its work over before it leaves.
+	StopDraining
+
+	// StopExpired means the session deadline passed in a space without fencing.
+	StopExpired
+
+	// StopLost means another holder has the shard, or the session is gone for good.
+	StopLost
+)
+func (r StopReason) String() string
+    String returns the name of r, or text such as "StopReason(7)" for a value
+    without a name.
+
+type StopRun struct {
+	// Space and Shard name the shard.
+	Space string
+	Shard int
+
+	// Term is the term of the run.
+	Term Term
+
+	// Reason says why the run must stop.
+	Reason StopReason
+}
+    StopRun asks the driver to stop the run of a shard.
+
+type Term uint64
+    Term numbers one acquisition of a shard. A store grants a new, larger term
+    on every acquisition and never on renewal. Term 0 is never granted and means
+    no term.
+
+func NextTerm(prev Term, wall time.Time) Term
+    NextTerm returns the term a store grants on an acquisition: the larger of
+    prev+1 and wall in Unix milliseconds, where a time before 1970 counts as 0.
+    prev is the shard record's previous term, or 0 when the store has no record.
+    NextTerm panics if prev is the largest Term.
+
+type Tick struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+}
+    Tick reports that time has passed and nothing else has happened.
+
+type Timing struct {
+	// LeaseDuration is how long another holder must observe a session unchanged before it
+	// may take that session's shards.
+	LeaseDuration time.Duration
+
+	// RenewDeadline sets the session deadline: the send time of the last successful
+	// renewal plus RenewDeadline.
+	RenewDeadline time.Duration
+
+	// RetryPeriod is the interval of session renewals and acquisition retries.
+	RetryPeriod time.Duration
+
+	// SlotGrace is how long a member must observe a slot vacant before the slot drops out
+	// of the assignment, until it is claimed again.
+	SlotGrace time.Duration
+}
+    Timing holds the session timings. Each member measures them on its own
+    monotonic clock.
+
+func (t Timing) DriftBound() float64
+    DriftBound returns the clock-rate error t tolerates, (LeaseDuration -
+    RenewDeadline) / (LeaseDuration + RenewDeadline), or 0 when that is negative
+    or either duration is not positive. The owner stops before another holder
+    may take over when every member's monotonic clock runs at a rate within 1 ±
+    ρ for some ρ strictly below DriftBound, and no process pauses.
+
+func (t Timing) Validate() error
+    Validate reports whether t is usable: every field is positive and at most
+    24 hours, RenewDeadline exceeds 1.2 times RetryPeriod (client-go's rule),
+    LeaseDuration is at least 21/19 times RenewDeadline (a clock-rate tolerance
+    of at least 5%), and SlotGrace is at least LeaseDuration. The error wraps
+    ErrInvalidTiming.
+
+type Tree struct {
+	// Name is the key being split, and partition 0's key. It is non-empty and does not
+	// end in "/" followed by a decimal number without leading zeros, so that keys of
+	// different trees never collide.
+	Name string
+
+	// Read is the number of partitions readers poll: 0…Read-1. Read >= Write.
+	Read int
+
+	// Write is the number of partitions writers pick from: 0…Write-1. Write >= 1.
+	Write int
+
+	// Degree is the number of children per partition. Degree >= 1.
+	Degree int
+}
+    Tree is the topology of one hot key split into partitions. Partition 0
+    is the root and its key is Name, so a Tree with Read = Write = 1 behaves
+    exactly like the unpartitioned key Name. Partition i > 0 has key Name + "/"
+    + i and parent (i-1)/Degree, the formula Temporal's matching service uses
+    for task queue partitions.
+
+    Writers pick a partition in 0…Write-1 and readers poll 0…Read-1. To remove
+    partitions, lower Write first, wait until every member uses the new value
+    and the dropped partitions are empty, then lower Read. ValidateChange checks
+    each step.
+
+    A partition with no local match forwards its work to Parent(i); the root
+    keeps it. What counts as a match is up to the caller.
+
+func (t Tree) Children(i int) []int
+    Children returns, in ascending order, the partitions in 0…Read-1 whose
+    parent is i, or nil if there are none. It panics if i < 0 or Degree < 1.
+
+func (t Tree) IsRoot(i int) bool
+    IsRoot reports whether i is the root, partition 0. It panics if i < 0.
+
+func (t Tree) Key(i int) string
+    Key returns partition i's key: Name for the root and Name + "/" + i
+    otherwise. It does not check i against Read, so a member with an older Tree
+    value can still name a partition. Key panics if i < 0.
+
+func (t Tree) Parent(i int) int
+    Parent returns the partition that partition i forwards to, (i-1)/Degree.
+    Parent(i) < i, so forwarding always reaches the root, and any range 0…P-1
+    contains the parent of each of its partitions. Parent panics if i < 1 or
+    Degree < 1.
+
+func (t Tree) Pick(r uint64) int
+    Pick returns the write partition for the random number r: r modulo Write.
+    Callers pass a uniformly random r. Pick panics if Write < 1.
+
+func (t Tree) PickRead(r uint64) int
+    PickRead returns the read partition to poll for the random number r:
+    r modulo Read. PickRead panics if Read < 1.
+
+func (t Tree) Validate() error
+    Validate reports whether t is usable: Name is non-empty and does not end
+    in "/" followed by a decimal number without leading zeros, Write >= 1,
+    Read >= Write and Degree >= 1. The error wraps ErrInvalidTree.
+
+func (t Tree) ValidateChange(next Tree) error
+    ValidateChange reports whether members may move from t to next:
+    both are valid, the names are equal, and next.Read is at least t.Write,
+    so no partition stops being polled while a member that has not yet applied
+    next may still write to it. Partitions dropped from the read set must be
+    empty before the change; ValidateChange cannot check that. The error wraps
+    ErrInvalidTree.
+
+type View struct {
+	// Version increases with every new snapshot on the same member. core functions other
+	// than the ownership machine ignore it.
+	Version uint64
+
+	// Members holds the members sorted by ID, with distinct IDs. Callers must not modify
+	// it.
+	Members []Member
+
+	// Slots is the group's slot count; 0 means the group has no slots.
+	Slots int
+
+	// SlotHolders has one entry per slot: the holder string of the slot's holder, or ""
+	// when the slot is vacant.
+	SlotHolders []string
+}
+    View is a membership snapshot as one member sees it.
+
+func (v View) Validate() error
+    Validate reports whether v is well formed: every member is valid, members
+    are sorted by ID with distinct IDs, Slots is not negative, SlotHolders has
+    Slots entries, and in a view with slots every member's Slot is -1 or a held
+    slot that no other member claims. The error wraps ErrInvalidView.
+
+type ViewChanged struct {
+	// Now is the driver's monotonic reading.
+	Now time.Duration
+
+	// View is the new snapshot.
+	View View
+
+	// Wall is the wall-clock time at Now.
+	Wall time.Time
+}
+    ViewChanged delivers a new membership snapshot. The machine ignores a
+    snapshot that is not valid or whose version is older than the last one it
+    applied. A snapshot of the same version applies.
+
+type Wake struct {
+	// At is the reading, the one NextWake returns.
+	At time.Duration
+}
+    Wake asks the driver to call Step again once its monotonic clock reaches a
+    reading.
+
