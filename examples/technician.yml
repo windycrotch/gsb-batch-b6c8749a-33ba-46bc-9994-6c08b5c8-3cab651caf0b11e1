@@ -64,6 +64,15 @@ persistence:
   enabled: false
   retention: 720h   # 30d (default when enabled)
 
+# SIGTERM drain window. A check that is in flight (including one waiting between
+# retry attempts) may keep running for up to `grace` so it can finish its retry
+# sequence and publish one final result. Anything still unfinished when the
+# window closes is cancelled and its half-finished result is discarded — it is
+# never pushed to the status page, budget evaluation, or webhooks. During the
+# window /health keeps reporting whether status-store writes are healthy.
+shutdown:
+  grace: 10s   # default 10s
+
 artifacts:
   # The local driver is for dev/inspection. /tmp is ephemeral (not on the
   # technician_data volume in Docker), so artifacts here do not survive a

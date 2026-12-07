@@ -663,6 +663,51 @@ func TestEmptyPathStoreAlwaysHealthy(t *testing.T) {
 	}
 }
 
+// TestHealthStatusDrainingKeepsWriteCheck verifies /health during shutdown
+// reports the drain state without masking a failing store: a draining store
+// with healthy writes reports draining+healthy, and a draining store whose
+// writes fail reports unhealthy.
+func TestHealthStatusDrainingKeepsWriteCheck(t *testing.T) {
+	s := NewStore("test", nil, "")
+
+	healthy, draining, failures := s.HealthStatus()
+	if !healthy || draining || failures != 0 {
+		t.Fatalf("fresh store: healthy=%v draining=%v failures=%d, want true/false/0", healthy, draining, failures)
+	}
+
+	s.BeginDrain()
+	healthy, draining, failures = s.HealthStatus()
+	if !healthy || !draining || failures != 0 {
+		t.Fatalf("draining store: healthy=%v draining=%v failures=%d, want true/true/0", healthy, draining, failures)
+	}
+
+	// Simulate five failed saves while draining: the drain must not hide it.
+	dir := t.TempDir()
+	s.path = filepath.Join(dir, "status.json")
+	for i := 0; i < writeFailureThreshold; i++ {
+		if err := s.Save(); err != nil {
+			t.Fatalf("save %d: %v", i, err)
+		}
+	}
+	// Point at a path that always fails to force the failure counter up.
+	s.path = "/nonexistent-dir-that-cannot-be-created/\x00invalid/status.json"
+	for i := 0; i < writeFailureThreshold; i++ {
+		_ = s.Save()
+	}
+	healthy, draining, failures = s.HealthStatus()
+	if healthy {
+		t.Fatalf("draining store with %d write failures should be unhealthy", failures)
+	}
+	if !draining {
+		t.Fatal("expected store to still report draining")
+	}
+
+	s.EndDrain()
+	if _, draining, _ = s.HealthStatus(); draining {
+		t.Fatal("expected draining to clear after EndDrain")
+	}
+}
+
 func TestFmtDuration(t *testing.T) {
 	tests := []struct {
 		d    time.Duration

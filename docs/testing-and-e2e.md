@@ -74,6 +74,7 @@ golangci-lint run ./...   # same linters as CI; installed by scripts/init.sh, al
 | `internal/budget`  | Threshold evaluation, wildcards |
 | `internal/metrics` | HAR parsing, recording |
 | `internal/scheduler` | Stagger, cron, retry logic |
+| `cmd` | CLI wiring; end-to-end result pipeline (`cmd/worker_e2e_test.go` covers retry→success, retry exhaustion, and shutdown-mid-retry against an in-process target + webhook receiver) |
 | `internal/artifact` | Store interfaces |
 | `internal/exporter` | Blackbox handler |
 | `internal/notify`  | Webhook delivery, state transitions |

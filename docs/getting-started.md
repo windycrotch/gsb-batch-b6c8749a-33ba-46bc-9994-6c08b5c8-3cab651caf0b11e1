@@ -173,6 +173,28 @@ externally managed ConfigMap, triggering the rollout is the owner's responsibili
 
 **Bare binary.** Restart the process.
 
+### Shutdown and draining
+
+The worker drains gracefully on `SIGTERM`/`SIGINT`. Only the *final* result of a check run
+reaches the outside world: retries happen entirely inside one run, so an intermediate failed
+attempt is never written to the status page and never fires a webhook. A run that fails once and
+succeeds on a retry produces exactly one success; a run that exhausts its retries produces
+exactly one failure.
+
+The `shutdown.grace` window (default `10s`) bounds how long a check that is already in flight —
+including one waiting between retry attempts — may keep running after the signal arrives. Finish
+within the window and the run publishes its one final result; still unfinished when the window
+closes and the run is cancelled and its half-finished result is discarded (no duplicate, no
+partial verdict). Every result that *is* published has already completed its status-page write
+and budget evaluation before the file is saved, and webhook sends are given a few seconds to
+flush.
+
+During the drain, `/health` keeps answering and continues to report whether status-store writes
+are healthy (it adds a `draining` marker to a healthy response, and still returns 503 when writes
+are failing), so an orchestrator never mistakes a shutdown for a dead worker or a broken volume.
+The HTTP listener closes only once the drain completes. See
+[Alerting § Retries and down-detection](alerting.md#down-detection-sensitivity).
+
 ### Generated check files: the checks directory
 
 `checks.yml` and a `checks/` directory are both accepted. A single file wins if it is present;

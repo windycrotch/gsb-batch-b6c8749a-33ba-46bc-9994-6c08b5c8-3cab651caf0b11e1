@@ -112,7 +112,14 @@ func runValidate(cmd *cobra.Command, args []string) error {
 			continue
 		}
 
-		result := scheduler.RunWithRetry(ctx, checker, pc, origin)
+		result, final := scheduler.RunWithRetry(ctx, checker, pc, origin)
+		if !final {
+			// Cancelled mid-retry: no verdict. validate runs with a background
+			// context so this is only reachable if the process is interrupted;
+			// skip rather than score a half-finished run.
+			slog.Warn("Check run cancelled before a final result", "name", pc.Name, "type", pc.Type)
+			continue
+		}
 		metrics.RecordResult(result)
 
 		if result.InfraError {

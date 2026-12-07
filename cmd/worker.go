@@ -140,14 +140,27 @@ func runWorker(cmd *cobra.Command, args []string) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", metrics.Handler())
 	mux.Handle("/probe", exporter.NewBlackboxHandler()) // Blackbox Exporter API contract
+	// Keep /health responsive while draining: it reports the storage write state
+	// the whole time, and adds a draining marker so an orchestrator can tell a
+	// shutdown in progress from a wedged worker. The process only closes the
+	// listener after the drain completes.
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if !store.WriteHealthy() {
+		healthy, draining, failures := store.HealthStatus()
+		if !healthy {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			fmt.Fprintf(w, "status store writes failing: %d consecutive failures\n", store.ConsecutiveWriteFailures())
+			fmt.Fprintf(w, "status store writes failing: %d consecutive failures", failures)
+			if draining {
+				fmt.Fprint(w, " (draining)")
+			}
+			fmt.Fprint(w, "\n")
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+		if draining {
+			w.Write([]byte("draining\n"))
+			return
+		}
 		w.Write([]byte("ok"))
 	})
 	mux.Handle("/api/", status.Handler(store))
@@ -172,54 +185,18 @@ func runWorker(cmd *cobra.Command, args []string) error {
 	// Webhook notifications (nil if none configured)
 	notifier := notify.NewManager(cfg.Webhooks)
 
-	// Drain results: store + budget evaluation + notifications + log
+	// Drain results: store + budget evaluation + notifications + log.
+	// drainDone closes once every published result has been through the store
+	// (and budget evaluation), so a shutdown can wait for that handoff before
+	// saving the file. Notifications are dispatched asynchronously and tracked
+	// separately by notifier.Wait.
+	drainDone := make(chan struct{})
 	origin := cfg.ResolveOrigin(originID)
+	drain := &resultDrain{ctx: ctx, store: store, notifier: notifier, budgets: budgets, origin: origin}
 	go func() {
+		defer close(drainDone)
 		for result := range sched.Results() {
-			store.Push(result)
-			traceID, spanID := metrics.TraceCheckResult(ctx, result)
-			notifier.HandleResult(ctx, result)
-			notifier.HandleCertResult(ctx, result)
-
-			if len(budgets) > 0 && !result.InfraError {
-				for _, c := range budget.EvaluateAll(result, budgets) {
-					metrics.RecordBudgetViolation(c.Check, c.Metric, c.Violated, origin)
-					crossedThreshold := store.RecordBudgetCheck(c.Check, c.Metric, c.Violated)
-					// Only send webhook when crossing the fail threshold
-					if crossedThreshold {
-						notifier.HandleBudgetViolation(ctx, c.Check, c.Metric, true)
-					}
-					if c.Violated {
-						slog.Warn("Budget violation",
-							"check", c.Check,
-							"metric", c.Metric,
-							"actual", c.Actual,
-							"threshold", c.Threshold,
-						)
-					}
-				}
-			}
-
-			level := slog.LevelInfo
-			if !result.Success || result.Degraded {
-				level = slog.LevelWarn
-			}
-			attrs := []any{
-				"name", result.Name,
-				"type", result.Type,
-				"success", result.Success,
-				"duration", result.Duration,
-				"region", origin.ID,
-				"degraded", result.Degraded,
-				"retries", result.Retries,
-				"error", result.Error,
-			}
-			// Stamp trace/span IDs when OTLP tracing is enabled so Loki logs
-			// link to their trace (Loki↔Tempo correlation).
-			if traceID != "" {
-				attrs = append(attrs, "trace_id", traceID, "span_id", spanID)
-			}
-			slog.Log(ctx, level, "Check result", attrs...)
+			drain.process(result)
 		}
 	}()
 
@@ -247,11 +224,38 @@ func runWorker(cmd *cobra.Command, args []string) error {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	<-sigCh
 
-	slog.Info("Shutting down")
-	notifier.Wait()
+	grace := cfg.Shutdown.Grace
+	slog.Info("Shutting down", "grace", grace)
+
+	// Mark the drain so /health keeps distinguishing a storage-write failure
+	// from the worker simply going away for the whole window.
+	store.BeginDrain()
+
+	// Stop scheduling new runs. A check mid-retry may finish inside the grace
+	// window and publish its one final result; anything still unfinished when
+	// the window closes is cancelled and its half-finished result is discarded.
+	// Stop closes the results channel once every check goroutine has exited.
+	sched.Stop(grace)
+
+	// Every result the scheduler published has now passed through the drain
+	// loop (store.Push + budget evaluation). Wait for that handoff to complete
+	// before saving, so the file on disk matches what the status page showed.
+	<-drainDone
+
+	// Let webhook sends for those results finish, but don't hang shutdown on a
+	// slow endpoint.
+	if !notifier.WaitTimeout(5 * time.Second) {
+		slog.Warn("Webhook sends still in flight at shutdown deadline")
+	}
+
+	// Persist the drained state, then clear /health's draining marker. The
+	// listener stays up until after this, so the drain window reports storage
+	// health rather than a dead port.
 	if err := store.Save(); err != nil {
 		metrics.RecordStatusStoreWriteError()
 	}
+	store.EndDrain()
+
 	cancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)

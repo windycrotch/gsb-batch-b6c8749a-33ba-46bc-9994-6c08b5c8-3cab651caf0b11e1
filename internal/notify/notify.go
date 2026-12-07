@@ -303,6 +303,27 @@ func (m *Manager) Wait() {
 	m.wg.Wait()
 }
 
+// WaitTimeout blocks until all in-flight webhook sends have completed or the
+// timeout expires. Returns false when the deadline was hit (sends still
+// running), so a shutdown can bound how long it waits on a slow endpoint.
+// Safe to call on a nil Manager.
+func (m *Manager) WaitTimeout(d time.Duration) bool {
+	if m == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
 func (m *Manager) dispatch(_ context.Context, event Event) {
 	now := time.Now()
 	for i, wh := range m.webhooks {

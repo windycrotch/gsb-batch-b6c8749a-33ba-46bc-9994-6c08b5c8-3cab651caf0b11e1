@@ -17,6 +17,13 @@ import (
 // label explosion caused by a runaway config.
 const DefaultMaxCheckCardinality = 500
 
+// DefaultShutdownGrace is how long in-flight checks may keep running (including
+// waits between retry attempts) after SIGTERM before they are cancelled. It is
+// long enough for the retry policies in the example configs to finish a
+// sequence, so a check that is between attempts at shutdown still publishes
+// one final result instead of vanishing.
+const DefaultShutdownGrace = 10 * time.Second
+
 type Config struct {
 	Service     string            `yaml:"service"`
 	Hostname    string            `yaml:"hostname"`
@@ -28,6 +35,16 @@ type Config struct {
 	CheckFilter CheckFilter       `yaml:"check_filter"`
 	Logging     LoggingConfig     `yaml:"logging"`
 	Persistence PersistenceConfig `yaml:"persistence"`
+	Shutdown    ShutdownConfig    `yaml:"shutdown"`
+}
+
+// ShutdownConfig controls the SIGTERM drain window.
+type ShutdownConfig struct {
+	// Grace bounds how long a check already in flight may keep retrying after
+	// shutdown begins. A run that finishes inside the window publishes its one
+	// final result; a run still waiting when the window closes is cancelled and
+	// its half-finished result is discarded. <= 0 selects DefaultShutdownGrace.
+	Grace time.Duration `yaml:"grace"`
 }
 
 // PersistenceConfig controls the optional SQLite store for long-term check
@@ -134,6 +151,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Persistence.Enabled && cfg.Persistence.Retention <= 0 {
 		cfg.Persistence.Retention = 30 * 24 * time.Hour
+	}
+	if cfg.Shutdown.Grace <= 0 {
+		cfg.Shutdown.Grace = DefaultShutdownGrace
 	}
 
 	if err := validateWebhooks(cfg.Webhooks); err != nil {

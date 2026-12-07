@@ -152,6 +152,9 @@ type Store struct {
 	writeMu              sync.Mutex
 	consecutiveWriteFail int
 
+	drainMu  sync.RWMutex
+	draining bool
+
 	history Recorder // optional long-term history sink; set once before Push runs
 }
 
@@ -756,6 +759,40 @@ func (s *Store) WriteHealthy() bool {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	return s.consecutiveWriteFail < writeFailureThreshold
+}
+
+// BeginDrain marks the store as shutting down. /health keeps reporting the
+// storage write state while draining, so a restart cannot mask a broken volume;
+// the drain flag is additive, not a substitute for the write check.
+func (s *Store) BeginDrain() {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+	s.draining = true
+}
+
+// EndDrain clears the drain flag once the final Save has been attempted and
+// the process is about to close, restoring the normal health semantics.
+func (s *Store) EndDrain() {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+	s.draining = false
+}
+
+// HealthStatus summarizes what /health should report: whether status-store
+// writes are healthy, whether shutdown is draining, and the consecutive
+// write-failure count. A drain with healthy writes reports draining; a drain
+// with failing writes additionally reports the failures, so the two states are
+// never conflated.
+func (s *Store) HealthStatus() (healthy bool, draining bool, failures int) {
+	s.drainMu.RLock()
+	draining = s.draining
+	s.drainMu.RUnlock()
+
+	s.writeMu.Lock()
+	failures = s.consecutiveWriteFail
+	s.writeMu.Unlock()
+
+	return failures < writeFailureThreshold, draining, failures
 }
 
 // ConsecutiveWriteFailures returns the number of Save() calls that

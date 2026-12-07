@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoad(t *testing.T) {
@@ -84,6 +85,30 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Metrics.Prometheus.MaxCheckCardinality != DefaultMaxCheckCardinality {
 		t.Errorf("expected default max_check_cardinality=%d, got %d",
 			DefaultMaxCheckCardinality, cfg.Metrics.Prometheus.MaxCheckCardinality)
+	}
+	if cfg.Shutdown.Grace != DefaultShutdownGrace {
+		t.Errorf("expected default shutdown grace=%v, got %v", DefaultShutdownGrace, cfg.Shutdown.Grace)
+	}
+}
+
+func TestLoadShutdownGrace(t *testing.T) {
+	content := `
+service: test
+shutdown:
+  grace: 3s
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "technician.yml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Shutdown.Grace != 3*time.Second {
+		t.Errorf("expected shutdown grace=3s, got %v", cfg.Shutdown.Grace)
 	}
 }
 
