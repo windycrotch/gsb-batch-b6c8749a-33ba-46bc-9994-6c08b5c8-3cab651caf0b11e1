@@ -41,7 +41,7 @@ func (m *module) Controllers() []micro.Controller {
 		blog.NewController(m.AuthenticationProvider(), m.AuthorizationProvider(), m.BlogService),
 		blogs.NewController(m.AuthenticationProvider(), m.AuthorizationProvider(), blogs.NewService(m.DB, m.Store)),
 		author.NewController(m.AuthenticationProvider(), m.AuthorizationProvider(), author.NewService(m.DB, m.BlogService)),
-		editor.NewController(m.AuthenticationProvider(), m.AuthorizationProvider(), editor.NewService(m.DB, m.AuthService)),
+		editor.NewController(m.AuthenticationProvider(), m.AuthorizationProvider(), editor.NewService(m.DB, m.AuthService, m.BlogService)),
 	}
 }
 

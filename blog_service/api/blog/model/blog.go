@@ -31,6 +31,10 @@ type Blog struct {
 	Drafted     bool               `bson:"drafted"`
 	Published   bool               `bson:"published"`
 	Status      bool               `bson:"status"`
+	// Revision is the monotonic version of the document, incremented on every
+	// successful write. It fences the read cache so that stale cache fills can
+	// never regress a pointer to an older committed version.
+	Revision    int64              `bson:"revision"`
 	PublishedAt *time.Time         `bson:"publishedAt,omitempty"`
 	CreatedBy   uuid.UUID          `bson:"createdBy" validate:"required"`
 	UpdatedBy   uuid.UUID          `bson:"updatedBy" validate:"required"`
@@ -52,6 +56,7 @@ func NewBlog(slug, title, description, draftText string, tags []string, author *
 		Drafted:     true,
 		Published:   false,
 		Status:      true,
+		Revision:    1,
 		CreatedBy:   author.ID,
 		UpdatedBy:   author.ID,
 		CreatedAt:   now,

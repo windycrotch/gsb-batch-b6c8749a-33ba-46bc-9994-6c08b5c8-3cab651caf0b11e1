@@ -1,0 +1,105 @@
+# Reproducible verification stack for the blog cache-consistency fix.
+#
+# This is intentionally separate from the production docker-compose.yml:
+# it uses only locally available images, publishes host ports on the
+# 27019/5433/6381/6382/4223/4224 range (so it never clashes with the
+# default stack), and the two Go services are started by verification/run.sh
+# directly on the host (real HTTP server + real auth/NATS/Mongo/Redis chain).
+#
+#   bash verification/run.sh
+#
+name: cacheverify
+
+services:
+  verify-mongo:
+    image: mongo:7
+    container_name: verify-mongo
+    ports:
+      - "27019:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: changeit
+    command: ["mongod", "--bind_ip_all"]
+    volumes:
+      - cacheverify-mongo-data:/data/db
+      - ./mongo-init.js:/docker-entrypoint-initdb.d/02-blog-e2e.js:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet -u root -p changeit --authenticationDatabase admin --eval \"db.runCommand({ping:1}).ok\" | grep -q 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 10s
+    networks: [cacheverify-net]
+
+  verify-postgres:
+    image: postgres:18-alpine
+    container_name: verify-postgres
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: changeit
+      POSTGRES_DB: auth_e2e
+    volumes:
+      # Same schema + roles seed as the real auth stack (creates roles
+      # LEARNER/AUTHOR/EDITOR/ADMIN and the tables the auth service needs).
+      - ../auth_service/.setup/auth-init-pg-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - cacheverify-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d auth_e2e"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+    networks: [cacheverify-net]
+
+  verify-redis-auth:
+    image: redis:8.6-alpine
+    container_name: verify-redis-auth
+    ports:
+      - "6381:6379"
+    # No persistence: this Redis only backs the auth service startup ping.
+    command: ["redis-server", "--bind", "0.0.0.0", "--requirepass", "changeit", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a changeit --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 5s
+    networks: [cacheverify-net]
+
+  verify-redis-blog:
+    image: redis:8.6-alpine
+    container_name: verify-redis-blog
+    ports:
+      - "6382:6379"
+    # No persistence so a stop/start recovery exercise starts from an empty
+    # cache; the blog service's reconnect reconciler also FLUSHes on recovery.
+    command: ["redis-server", "--bind", "0.0.0.0", "--requirepass", "changeit", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a changeit --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 5s
+    networks: [cacheverify-net]
+
+  verify-nats:
+    image: docker.m.daocloud.io/library/nats:2.12.3
+    container_name: verify-nats
+    ports:
+      - "4223:4222"
+      - "4224:8222"
+    # The image ENTRYPOINT is /nats-server and the default CMD is
+    # ["--config","nats-server.conf"]; pass flags only (do NOT repeat the
+    # binary name or nats-server treats it as an unknown subcommand).
+    command: ["--http_port", "8222"]
+    networks: [cacheverify-net]
+
+volumes:
+  cacheverify-mongo-data:
+  cacheverify-pg-data:
+
+networks:
+  cacheverify-net:
+    driver: bridge

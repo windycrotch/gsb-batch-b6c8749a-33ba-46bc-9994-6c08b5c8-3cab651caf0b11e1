@@ -37,20 +37,15 @@ func (c *controller) getBlogByIdHandler(ctx *gin.Context) {
 		return
 	}
 
-	blog, err := c.service.GetBlogDtoCacheById(mongoId.ID)
-	if err == nil {
-		network.SendSuccessDataResponse(ctx, "success", blog)
-		return
-	}
-
-	blog, err = c.service.GetPublisedBlogById(mongoId.ID)
+	// Cache-first read with version fencing and database fallback; the service
+	// repopulates the cache on a authoritative database hit.
+	blog, err := c.service.GetCachedBlogById(mongoId.ID)
 	if err != nil {
 		network.SendMixedError(ctx, err)
 		return
 	}
 
 	network.SendSuccessDataResponse(ctx, "success", blog)
-	c.service.SetBlogDtoCacheById(blog)
 }
 
 func (c *controller) getBlogBySlugHandler(ctx *gin.Context) {
@@ -60,18 +55,13 @@ func (c *controller) getBlogBySlugHandler(ctx *gin.Context) {
 		return
 	}
 
-	blog, err := c.service.GetBlogDtoCacheBySlug(slug.Slug)
-	if err == nil {
-		network.SendSuccessDataResponse(ctx, "success", blog)
-		return
-	}
-
-	blog, err = c.service.GetPublishedBlogBySlug(slug.Slug)
+	// Same fenced protocol as the id path, so the two read paths always
+	// present the same committed revision.
+	blog, err := c.service.GetCachedBlogBySlug(slug.Slug)
 	if err != nil {
 		network.SendMixedError(ctx, err)
 		return
 	}
 
 	network.SendSuccessDataResponse(ctx, "success", blog)
-	c.service.SetBlogDtoCacheBySlug(blog)
 }

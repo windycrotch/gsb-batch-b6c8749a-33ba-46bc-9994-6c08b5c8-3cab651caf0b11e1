@@ -6,6 +6,7 @@ import (
 	"github.com/afteracademy/gomicro/blog-service/api/auth"
 	"github.com/afteracademy/gomicro/blog-service/api/auth/message"
 	authorDto "github.com/afteracademy/gomicro/blog-service/api/author/dto"
+	blogservice "github.com/afteracademy/gomicro/blog-service/api/blog"
 	"github.com/afteracademy/gomicro/blog-service/api/blog/dto"
 	"github.com/afteracademy/gomicro/blog-service/api/blog/model"
 	coredto "github.com/afteracademy/goserve/v2/dto"
@@ -26,12 +27,14 @@ type Service interface {
 type service struct {
 	blogQueryBuilder mongo.QueryBuilder[model.Blog]
 	authService      auth.Service
+	blogService      blogservice.Service
 }
 
-func NewService(db mongo.Database, authService auth.Service) Service {
+func NewService(db mongo.Database, authService auth.Service, blogService blogservice.Service) Service {
 	return &service{
 		blogQueryBuilder: mongo.NewQueryBuilder[model.Blog](db, model.CollectionName),
 		authService:      authService,
+		blogService:      blogService,
 	}
 }
 
@@ -70,7 +73,10 @@ func (s *service) BlogPublication(blogId primitive.ObjectID, editor *message.Use
 	update["updatedBy"] = editor.ID
 	update["updatedAt"] = time.Now()
 
-	updated := bson.M{"$set": update}
+	updated := bson.M{
+		"$set": update,
+		"$inc": bson.M{"revision": 1},
+	}
 	result, err := s.blogQueryBuilder.SingleQuery().UpdateOne(filter, updated)
 	if err != nil {
 		return err
@@ -79,6 +85,10 @@ func (s *service) BlogPublication(blogId primitive.ObjectID, editor *message.Use
 	if result.MatchedCount == 0 {
 		return network.NewNotFoundError("blog not found", nil)
 	}
+
+	// Publish makes the blog visible on the reader paths; unpublish removes
+	// it. Either way the fenced cache must converge to the committed revision.
+	s.blogService.SyncBlogCacheAfterWrite(blogId, "")
 
 	return nil
 }

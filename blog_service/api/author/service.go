@@ -59,6 +59,11 @@ func (s *service) CreateBlog(b *dto.CreateBlog, author *message.User) (*dto.Priv
 		return nil, err
 	}
 
+	// A new blog is a draft and therefore not reader-visible, but reconcile
+	// the cache anyway so any key tied to the new id/slug starts from the
+	// committed revision instead of an unrelated stale entry.
+	s.blogService.SyncBlogCacheAfterWrite(created.ID, "")
+
 	return dto.NewPrivateBlog(created, author)
 }
 
@@ -105,18 +110,30 @@ func (s *service) UpdateBlog(b *dto.UpdateBlog, author *message.User) (*dto.Priv
 	updates["updatedBy"] = author.ID
 	updates["updatedAt"] = time.Now()
 
-	set := bson.M{"$set": updates}
-	_, err = s.blogQueryBuilder.SingleQuery().UpdateOne(filter, set)
+	// revision is fenced into the reader cache; increment it atomically with
+	// the content change so every committed version has a unique token.
+	update := bson.M{
+		"$set": bson.M(updates),
+		"$inc": bson.M{"revision": 1},
+	}
+	_, err = s.blogQueryBuilder.SingleQuery().UpdateOne(filter, update)
 	if err != nil {
 		return nil, err
 	}
+
+	// Reconcile both reader cache paths to the committed document. Pass the
+	// pre-update slug so a renamed slug's old pointer is retired as well.
+	s.blogService.SyncBlogCacheAfterWrite(blog.ID, blog.Slug)
 
 	return s.GetBlogById(blog.ID, author)
 }
 
 func (s *service) DeactivateBlog(blogId primitive.ObjectID, author *message.User) error {
 	filter := bson.M{"_id": blogId, "author": author.ID, "status": true}
-	update := bson.M{"$set": bson.M{"status": false, "updatedBy": author.ID, "updatedAt": time.Now()}}
+	update := bson.M{
+		"$set": bson.M{"status": false, "updatedBy": author.ID, "updatedAt": time.Now()},
+		"$inc": bson.M{"revision": 1},
+	}
 	result, err := s.blogQueryBuilder.SingleQuery().UpdateOne(filter, update)
 	if err != nil {
 		return err
@@ -125,13 +142,28 @@ func (s *service) DeactivateBlog(blogId primitive.ObjectID, author *message.User
 	if result.MatchedCount == 0 {
 		return network.NewNotFoundError("blog not found", nil)
 	}
+
+	// status=false makes the blog invisible on both reader paths; fence the
+	// id and slug pointers as tombstones and purge legacy cache keys.
+	s.blogService.SyncBlogCacheAfterWrite(blogId, "")
 
 	return nil
 }
 
 func (s *service) BlogSubmission(blogId primitive.ObjectID, author *message.User, submit bool) error {
 	filter := bson.M{"_id": blogId, "author": author.ID, "status": true}
-	update := bson.M{"$set": bson.M{"submitted": submit, "updatedBy": author.ID, "updatedAt": time.Now()}}
+	// Submit moves the blog out of the drafts list into the submitted list;
+	// withdraw moves it back. Keeping the two flags coherent makes the
+	// author-facing list queries reflect the operation just performed.
+	update := bson.M{
+		"$set": bson.M{
+			"submitted": submit,
+			"drafted":   !submit,
+			"updatedBy": author.ID,
+			"updatedAt": time.Now(),
+		},
+		"$inc": bson.M{"revision": 1},
+	}
 	result, err := s.blogQueryBuilder.SingleQuery().UpdateOne(filter, update)
 	if err != nil {
 		return err
@@ -140,6 +172,11 @@ func (s *service) BlogSubmission(blogId primitive.ObjectID, author *message.User
 	if result.MatchedCount == 0 {
 		return network.NewNotFoundError("blog not found", nil)
 	}
+
+	// Submission state changes must be visible immediately on every reader
+	// path: reconcile the cache to the committed revision (tombstone/fence
+	// when the document is not publicly readable).
+	s.blogService.SyncBlogCacheAfterWrite(blogId, "")
 
 	return nil
 }

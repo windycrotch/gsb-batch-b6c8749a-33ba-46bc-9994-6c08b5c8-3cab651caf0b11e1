@@ -21,6 +21,10 @@ type PublicBlog struct {
 	Score       *float64           `json:"score,omitempty" validate:"omitempty,min=0,max=1"`
 	Tags        *[]string          `json:"tags,omitempty" validate:"omitempty,dive,uppercase"`
 	PublishedAt *time.Time         `json:"publishedAt,omitempty"`
+	// Revision is the committed document version this DTO was built from. It is
+	// used internally by the version-fenced cache and is not part of the HTTP
+	// contract, so it is never serialized.
+	Revision    int64              `json:"-"`
 }
 
 func EmptyInfoPublicBlog() *PublicBlog {
