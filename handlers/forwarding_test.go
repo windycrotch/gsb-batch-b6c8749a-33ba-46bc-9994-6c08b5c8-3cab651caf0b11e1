@@ -483,8 +483,11 @@ func TestToken_Forwarding_IdPTokenTooShortLived(t *testing.T) {
 	}
 }
 
-// releaseFailingStore claims normally but cannot release.
-type releaseFailingStore struct{ *replay.MemoryStore }
+// releaseFailingStore delegates to the wrapped Store but cannot release,
+// standing in for a replay store that went down exactly when a transient
+// IdP failure needed its claim back. Embedding the interface (not a concrete
+// *MemoryStore) lets it wrap either backend.
+type releaseFailingStore struct{ replay.Store }
 
 func (s releaseFailingStore) Release(context.Context, string) error {
 	return errors.New("redis: connection reset")

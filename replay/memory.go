@@ -174,16 +174,30 @@ func (s *MemoryStore) ClaimOrCheckFamily(_ context.Context, familyKey, claimKey 
 		// atomically here so the invariant "alreadyClaimed ⇒ family
 		// revoked" holds without relying on a second handler-driven
 		// write.
-		if _, exists := s.entries[familyKey]; !exists && !s.hasRoomLocked(now) {
-			// Cannot satisfy the alreadyClaimed-implies-family-
-			// revoked contract under cap pressure. Surface as an
-			// error and report alreadyClaimed=false so a future
-			// caller that reads the bools first (instead of err
-			// first) cannot conclude the family is revoked when it
-			// isn't. The handler treats err != nil as a 503 anyway,
-			// so no token is issued — the contract gap is the
-			// observable risk, not a token leak.
-			return false, false, false, ErrStoreFull
+		//
+		// Under cap pressure the map may have no room for a NEW family
+		// marker. Fail-closed (ErrStoreFull) is safe against a token leak
+		// — the handler answers 503 and issues nothing — but it leaves the
+		// family unrevoked, so a later sibling could still rotate: exactly
+		// the "should have been revoked, wasn't" failure. The colliding
+		// claimKey is dead weight the moment the family is revoked (every
+		// future claim of it is refused by the family check above), so
+		// dropping it frees precisely one slot for the marker with no net
+		// growth. Only if even that cannot make room (impossible in practice,
+		// since the branch implies the claim key exists) do we surface
+		// ErrStoreFull.
+		if _, exists := s.entries[familyKey]; !exists {
+			if !s.hasRoomLocked(now) {
+				delete(s.entries, claimKey)
+			}
+			if !s.hasRoomLocked(now) {
+				// Still full: report alreadyClaimed=false alongside the
+				// error so a caller reading the bools first cannot
+				// conclude the family is revoked when it isn't. The
+				// handler treats err != nil as a 503, so no token leaks;
+				// the contract gap is the only observable risk.
+				return false, false, false, ErrStoreFull
+			}
 		}
 		s.entries[familyKey] = memoryEntry{expiresAt: now.Add(familyTTL), setAt: now}
 		return false, false, true, nil

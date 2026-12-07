@@ -64,7 +64,8 @@ type Config struct {
 	// (parallel-tab refresh, slow-network double-submit) and surfaces
 	// as 429 `refresh_concurrent_submit` without revoking the family.
 	// Outside the window the strict "every collision revokes" behavior
-	// applies. Default 2s; clamped to [0, 10s] at Load. Set to 0 to
+	// applies. Default 2s; values outside [0, 10s] are REJECTED at Load
+	// (startup fails), not silently clamped. Set to 0 to
 	// keep the strict pre-grace behavior. env: REFRESH_RACE_GRACE_SEC.
 	RefreshRaceGrace time.Duration
 	// IdPExchangeRatePerSec caps the proxy → IdP token-endpoint

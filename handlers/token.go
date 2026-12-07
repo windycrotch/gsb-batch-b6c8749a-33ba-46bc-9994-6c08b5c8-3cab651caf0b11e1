@@ -576,19 +576,22 @@ func handleRefreshToken(w http.ResponseWriter, r *http.Request, tm *token.Manage
 				zap.String("subject", refresh.Subject),
 				zap.String("client_id", client.ID),
 			)
-			// Retry-After matches the default grace window so a
-			// well-behaved client retries roughly when the legit
-			// peer's new refresh has had time to land in shared
-			// storage. The exact value is conservative; clients
-			// MAY retry sooner if they observe the new refresh.
+			// Retry-After must keep a well-behaved client's retry INSIDE the
+			// grace window *or* let it pick up the winner's new refresh —
+			// never land it just past the window still holding the old token,
+			// which the store would then read as reuse and revoke the family
+			// for. A fixed "2" collided with the default 2s grace exactly:
+			// the racing client retried at +2s, the window had closed, and
+			// the legitimate session was killed. Pace to just under the
+			// remaining grace instead (see racingRetryAfterSeconds), so a
+			// same-token retry is still benign.
 			//
-			// Fixed, unlike the jittered replay-store and IdP-exchange
-			// helpers: this rejection is scoped to one token family's
-			// two racing peers, not to a population every replica is
-			// rejecting at once, so there is no herd to desynchronise —
-			// and spreading it past the grace window would only delay
-			// the retry that is meant to land just after it.
-			w.Header().Set("Retry-After", "2")
+			// Fixed, not jittered (unlike the replay-store and IdP-exchange
+			// helpers): this answer is scoped to one token family's two
+			// racing peers, not to a population every replica rejects at
+			// once, so there is no herd to desynchronise — and spreading it
+			// past the grace window would only re-create the same kill.
+			w.Header().Set("Retry-After", strconv.Itoa(racingRetryAfterSeconds(cfg.RefreshRaceGrace)))
 			writeOAuthError(w, r, http.StatusTooManyRequests, "invalid_grant", "refresh token concurrent submit; the legitimate peer is rotating, retry after the new refresh lands", codeRefreshConcurrent)
 			return
 		}
@@ -812,6 +815,22 @@ func expiresIn(claims *token.Claims, forward bool) int {
 
 // idpRetryAfterMax caps a Retry-After taken from the IdP.
 const idpRetryAfterMax = 120 * time.Second
+
+// racingRetryAfterSeconds is the Retry-After advertised on the benign
+// concurrent-submit 429. It must keep a client that honours it (and still
+// holds only the OLD token) inside the grace window, so that retry is read
+// as benign rather than as replay. We pace to ~80% of the grace so the
+// boundary is not raced, and floor at 1s because Retry-After is whole
+// seconds: a sub-second window would otherwise advertise "0" and invite an
+// immediate, still-colliding retry. graceTime <= 0 (grace disabled) cannot
+// reach the racing branch, so its value only has to be non-negative.
+func racingRetryAfterSeconds(graceTime time.Duration) int {
+	if graceTime <= 0 {
+		return 1
+	}
+	secs := int((graceTime * 4 / 5) / time.Second)
+	return max(secs, 1)
+}
 
 // redeemIdPRefresh redeems an IdP refresh token and, on failure, writes
 // the response itself. With forwarding off it does nothing: (nil, true). It must run AFTER the single-use claim named by

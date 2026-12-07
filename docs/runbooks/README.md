@@ -9,6 +9,7 @@ Operational procedures for running `mcp-auth-proxy` in production.
 | [`redis-outage.md`](./redis-outage.md) | Redis down or degraded — includes the `REDIS_REQUIRED=false` emergency escape |
 | [`idp-outage.md`](./idp-outage.md) | OIDC IdP unavailable or misbehaving — existing refresh flows keep working, new `/authorize` fails |
 | [`consent-denials.md`](./consent-denials.md) | Spike on `mcp_auth_consent_decisions_total{decision="denied"}` — phishing-blocked vs UX-confusion vs CI rig vs ingress-mangled-form triage |
+| [`refresh-rotation-resilience.md`](./refresh-rotation-resilience.md) | Reproduce locally the refresh-race / transient-IdP-release / family-marker-TTL behaviours (in-process fake IdP + miniredis, no Docker) |
 
 See also [`../redis-production.md`](../redis-production.md) for the
 steady-state Redis posture the runbooks assume.

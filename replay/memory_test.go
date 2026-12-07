@@ -281,3 +281,58 @@ func TestMemoryStore_Release_ReopensClaim(t *testing.T) {
 		t.Errorf("releasing an absent key: %v, want nil", err)
 	}
 }
+
+// TestMemoryStore_ClaimOrCheckFamily_ReuseAtCapStillRevokesFamily pins the
+// "should have been revoked, wasn't" failure under cap pressure. When the
+// map is full and a stale replay is detected, the store must still persist
+// the family marker (evicting the dead colliding claim frees a slot) so a
+// sibling cannot keep rotating. The claim key is consumed by the eviction,
+// which is correct: once the family is revoked every future claim of it is
+// refused anyway.
+func TestMemoryStore_ClaimOrCheckFamily_ReuseAtCapStillRevokesFamily(t *testing.T) {
+	s := NewMemoryStore()
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+
+	// Drive the map to the cap, then set up one family+claim colliding pair
+	// as the most recent entries. Simpler: fill to cap, then remove one key
+	// and add the pair, so the map sits one under cap when the collision is
+	// evaluated (leaving room for exactly the marker).
+	for i := range memoryMaxEntries - 2 {
+		if err := s.ClaimOnce(ctx, fmt.Sprintf("filler%d", i), time.Hour); err != nil {
+			t.Fatalf("fill %d: %v", i, err)
+		}
+	}
+	// First claim of the refresh token: leaves the map one under cap (the
+	// family key is not created on a fresh claim).
+	grace := 20 * time.Millisecond
+	if _, _, _, err := s.ClaimOrCheckFamily(ctx, "fam:X", "refresh:A", time.Hour, time.Hour, grace); err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	// Fill the one remaining slot so the map is exactly at cap.
+	if err := s.ClaimOnce(ctx, "last", time.Hour); err != nil {
+		t.Fatalf("last fill: %v", err)
+	}
+	if len(s.entries) != memoryMaxEntries {
+		t.Fatalf("expected map at cap %d, got %d", memoryMaxEntries, len(s.entries))
+	}
+
+	// Wait past the grace window, then replay the same token. The map is full
+	// and a new family marker is needed: the store must free the dead claim
+	// and still revoke the family rather than fail closed unrevoked.
+	time.Sleep(grace + 30*time.Millisecond)
+	revoked, racing, claimed, err := s.ClaimOrCheckFamily(ctx, "fam:X", "refresh:A", time.Hour, time.Hour, grace)
+	if err != nil {
+		t.Fatalf("reuse at cap returned error %v, want the family revoked", err)
+	}
+	if !claimed || racing || revoked {
+		t.Fatalf("reuse at cap: want claimed=true only, got revoked=%v racing=%v claimed=%v", revoked, racing, claimed)
+	}
+	if exists, _ := s.Exists(ctx, "fam:X"); !exists {
+		t.Fatal("reuse at cap must persist the family marker so siblings are refused")
+	}
+	// A sibling is now refused by the family check.
+	if rev, _, _, err := s.ClaimOrCheckFamily(ctx, "fam:X", "refresh:B", time.Hour, time.Hour, grace); err != nil || !rev {
+		t.Fatalf("sibling after cap-time revoke: revoked=%v err=%v, want revoked=true", rev, err)
+	}
+}

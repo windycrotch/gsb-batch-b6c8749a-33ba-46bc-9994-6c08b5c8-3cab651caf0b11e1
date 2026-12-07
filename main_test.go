@@ -986,8 +986,11 @@ func TestDocs_DoNotClaimUnsafeInlineStyles(t *testing.T) {
 			return nil
 		}
 		scanned++
+		// filepath.Rel yields OS-native separators (backslashes on Windows);
+		// normalise to slash form so the must-scan list below is platform
+		// independent, exactly as the paths are written in it.
 		if rel, e := filepath.Rel(root, path); e == nil {
-			seen[rel] = true
+			seen[filepath.ToSlash(rel)] = true
 		}
 		body, err := os.ReadFile(path)
 		if err != nil {
