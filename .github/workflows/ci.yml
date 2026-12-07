@@ -1,0 +1,402 @@
+name: ci
+
+# `v1` carries v1 once `v2` replaces `main` at `v2.0.0` (docs/ci.md on the `v2`
+# branch); naming it now means it keeps CI and releases after that.
+on:
+  pull_request:
+    branches:
+      - main
+      - v1
+  push:
+    branches:
+      - main
+      - v1
+  # Required by the merge queue. A queued pull request is tested on a temporary
+  # `gh-readonly-queue/main/...` branch holding it plus everything ahead of it,
+  # which is the whole point: it catches the pair of changes that each pass
+  # alone and break together. A required check that does not trigger here never
+  # reports on that branch, and GitHub fails the merge rather than merging
+  # unverified -- so every check named in the ruleset's required list must be a
+  # job in this file. See the note in the merge-queue section of docs/ci.md.
+  merge_group:
+    types:
+      - checks_requested
+
+# A merge group and its pull request are independent units of work, so they get
+# independent concurrency groups. Superseded pull-request runs are cancelled to
+# keep the queue's throughput usable; merge-group and push runs are never
+# cancelled, because cancelling the former reports a failed check back to the
+# queue and cancelling the latter can abort a release-please run mid-flight.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum', '**/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      - name: Install dependencies
+        run: go mod download
+      - name: Run tests
+        run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
+      # F-23: three packages shipped at 0.0 % coverage. The floors in
+      # .coverage-floor are a ratchet -- a package may climb, never slide back.
+      # The gate reads the file rather than hardcoding, so raising a floor after
+      # new tests land is a data change.
+      #
+      # It fails closed in three directions, because a gate that can only report
+      # "ok" is not a gate: a package BELOW its floor fails, a package with NO
+      # floor recorded fails (an ungated package is indistinguishable from one at
+      # 0 %), and a floor whose package produced no coverage rows at all fails --
+      # that is what a suite silently dropping out of the build looks like.
+      - name: Enforce per-package coverage floor
+        run: |
+          cat > /tmp/coverage-floor.awk <<'AWK'
+          FNR == NR {
+            if ($0 ~ /^[[:space:]]*(#|$)/) next
+            floor[$1] = $2 + 0
+            order[++nfloor] = $1
+            next
+          }
+          /^mode:/ { next }
+          {
+            path = $1
+            sub(/:[0-9]+\.[0-9]+,[0-9]+\.[0-9]+$/, "", path)
+            sub("^" module "/", "", path)
+            slash = 0
+            for (i = length(path); i > 0; i--) {
+              if (substr(path, i, 1) == "/") { slash = i; break }
+            }
+            pkg = (slash > 0) ? substr(path, 1, slash - 1) : "."
+            total[pkg] += $2
+            if ($3 > 0) covered[pkg] += $2
+            seen[pkg] = 1
+          }
+          END {
+            fail = 0
+            for (i = 1; i <= nfloor; i++) {
+              pkg = order[i]
+              if (!(pkg in seen)) {
+                printf "FAIL  %-18s   ----   recorded in .coverage-floor but absent from the profile: the package was renamed or removed, or its tests stopped being built\n", pkg
+                fail = 1
+                continue
+              }
+              pct = (total[pkg] > 0) ? covered[pkg] * 100.0 / total[pkg] : 0.0
+              if (pct + 0.05 < floor[pkg]) {
+                printf "FAIL  %-18s %6.1f%%  below floor %d%%\n", pkg, pct, floor[pkg]
+                fail = 1
+              } else {
+                printf "ok    %-18s %6.1f%%  floor %d%%\n", pkg, pct, floor[pkg]
+              }
+            }
+            for (pkg in seen) {
+              if (!(pkg in floor)) {
+                pct = (total[pkg] > 0) ? covered[pkg] * 100.0 / total[pkg] : 0.0
+                printf "FAIL  %-18s %6.1f%%  no floor recorded; add it to .coverage-floor\n", pkg, pct
+                fail = 1
+              }
+            }
+            exit fail
+          }
+          AWK
+          if ! awk -v module="$(go list -m)" -f /tmp/coverage-floor.awk \
+            .coverage-floor coverage.txt; then
+            echo "::error::the per-package coverage gate failed; see the FAIL lines above and .coverage-floor"
+            exit 1
+          fi
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7
+        with:
+          files: ./coverage.txt
+          flags: unittests
+          name: codecov-umbrella
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  checks:
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum', '**/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      # Formatting is enforced here rather than on pre-commit.ci, whose sandbox
+      # has no bun to run it with. Pinned so a prettier release cannot turn a
+      # green branch red on its own; bump it alongside the pre-commit hook.
+      - name: Check formatting of docs and workflows
+        run: npx --yes prettier@3.9.6 --check .
+      - name: Run go vet
+        run: go vet ./...
+      - name: Run go fmt
+        run: |
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "Go files must be formatted with gofmt. Please run:"
+            echo "  gofmt -w ."
+            exit 1
+          fi
+      # Pinned to the version .golangci.yml was verified against with
+      # `golangci-lint config verify`; older v2 minors do not know every setting
+      # the config uses, and an unparsable config is a linter that does nothing.
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.11
+          args: --timeout=5m
+
+  build:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum', '**/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      - name: Build library
+        run: go build -v ./...
+
+  # F-23: govulncheck was absent from CI, so a known-vulnerable transitive
+  # dependency could ship in a release of a security library.
+  govulncheck:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Deliberately NOT go.mod. The standard-library half of the report is only
+      # meaningful against a current toolchain: scanning with an old Go reports
+      # every stdlib advisory fixed since, which is noise about the scanner
+      # rather than signal about this code.
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: stable
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-govulncheck-${{ hashFiles('**/go.sum', '**/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-govulncheck-
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Run govulncheck
+        run: govulncheck ./...
+      # The examples live in a separate module with their own go.sum, so the
+      # scan above never reaches their dependency graph.
+      - name: Run govulncheck on the examples module
+        working-directory: examples/complete
+        run: govulncheck ./...
+
+  # docs/security-hardening.md §6: the fuzz targets cover the WebAuthn ceremony
+  # decoders, which are the parsers reachable with attacker-controlled bytes
+  # before any credential is verified. A short bounded budget per target keeps
+  # this a regression gate on the checked-in corpus rather than a discovery run.
+  fuzz:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum', '**/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      - name: Fuzz every target for a bounded budget
+        run: |
+          set -euo pipefail
+          found=0
+          for pkg in $(go list ./...); do
+            # -list compiles the package, so a broken test build still fails the
+            # job; a package with no fuzz target simply yields no matches.
+            targets="$(go test -list='^Fuzz' "$pkg" | { grep '^Fuzz' || true; })"
+            for target in $targets; do
+              found=$((found + 1))
+              echo "::group::fuzz $pkg $target"
+              # go test refuses -fuzz when the pattern matches more than one
+              # target, so each is anchored and run on its own.
+              go test -run='^$' -fuzz="^${target}$" -fuzztime=30s "$pkg"
+              echo "::endgroup::"
+            done
+          done
+          # Without this the job passes when there is nothing to fuzz, so
+          # deleting every target -- or a refactor that renames the file they
+          # live in -- would read as a green fuzz gate. docs/security-hardening.md
+          # §6 requires a target on every parser that reads untrusted input, and
+          # zero is never the right answer for this repository.
+          if [ "$found" -eq 0 ]; then
+            echo "::error::no fuzz targets were found; the fuzz gate certified nothing"
+            exit 1
+          fi
+          echo "fuzzed $found target(s)"
+
+  # F-23: examples/complete is a separate module with a `replace` back to the
+  # repo root, so it is not covered by the root build and an API change rots it
+  # silently. `go mod tidy` first: this module tracks the parent through the
+  # replace, and the signal worth failing on is the compile, not version drift.
+  build-examples:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum', '**/go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-
+      - name: Build examples/complete
+        working-directory: examples/complete
+        run: |
+          set -euo pipefail
+          go mod tidy
+          go build -v ./...
+          go vet ./...
+      - name: Report dependency drift in examples/complete
+        working-directory: examples/complete
+        run: |
+          if ! git diff --quiet -- go.mod go.sum; then
+            echo "::notice::examples/complete go.mod/go.sum are stale; run 'go mod tidy' there and commit the result"
+            git --no-pager diff -- go.mod go.sum
+          fi
+
+  release-please:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v1')
+    runs-on: ubuntu-latest
+    outputs:
+      releases_created: ${{ steps.release-please.outputs.releases_created }}
+      tag_name: ${{ steps.release-please.outputs.tag_name }}
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - id: release-please
+        name: Release please
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          # The release PR and its tag belong to the branch that was pushed.
+          target-branch: ${{ github.ref_name }}
+
+  # The one check the branch ruleset requires. Requiring each job by name meant
+  # every new job was an edit to the ruleset as well as to this file, and a job
+  # missing from the ruleset gated nothing while looking like it did. This job
+  # passes only when every job it needs succeeded -- a skipped or cancelled job
+  # is a failure here, not a pass -- and it refuses to pass when a job in this
+  # file is missing from `needs`, so a new job cannot ship ungated. The ruleset
+  # also covers `v2`, whose own copy of this file carries the same job.
+  ci-gate:
+    if: always()
+    needs:
+      - test
+      - checks
+      - build
+      - govulncheck
+      - fuzz
+      - build-examples
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Every job in this workflow is gated
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          # Read first, so a yq that fails or reads nothing fails this step
+          # instead of yielding an empty list that gates nothing.
+          jobs=$(yq -r '.jobs | keys | .[]' .github/workflows/ci.yml)
+          if [ -z "$jobs" ]; then
+            echo "::error::ci-gate: could not read the job list of ci.yml"
+            exit 1
+          fi
+          # release-please runs only after a merge, and this job is the gate.
+          missing=$(comm -23 \
+            <(grep -vxE 'ci-gate|release-please' <<<"$jobs" | sort) \
+            <(jq -r 'keys[]' <<<"$NEEDS" | sort))
+          if [ -n "$missing" ]; then
+            echo "::error::ci-gate: add these jobs to ci-gate's needs: ${missing//$'\n'/ }"
+            exit 1
+          fi
+      - name: Every needed job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | "\(.key)=\(.value.result)"' <<<"$NEEDS"
+          bad=$(jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"' <<<"$NEEDS")
+          if [ -n "$bad" ]; then
+            echo "::error::ci-gate: ${bad//$'\n'/ }"
+            exit 1
+          fi
