@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/zitadel/logging"
 
@@ -151,7 +152,9 @@ func (p *IdentityProvider) ssoHandleFunc(w http.ResponseWriter, r *http.Request)
 		},
 	)
 
-	// verify signature if necessary
+	// verify signature if necessary. The request is then taken from the
+	// verified element only, so attributes the signature does not cover cannot
+	// influence the ACS, binding or request ID used for the response.
 	checkerInstance.WithConditionalLogicStep(
 		signaturePostVerificationNecessary(
 			func() *md.IDPSSODescriptorType { return metadata },
@@ -159,11 +162,22 @@ func (p *IdentityProvider) ssoHandleFunc(w http.ResponseWriter, r *http.Request)
 			func() *xml_dsig.SignatureType { return authNRequest.Signature },
 			func() string { return authRequestForm.Binding },
 		),
-		verifyPostSignature(
-			func() string { return authRequestForm.AuthRequest },
-			func() *serviceprovider.ServiceProvider { return sp },
-			func(errF error) { err = errF },
-		),
+		func() error {
+			verified, err := verifyPostSignatureDecoded(
+				func() string { return authRequestForm.AuthRequest },
+				func() *serviceprovider.ServiceProvider { return sp },
+				func(errF error) { err = errF },
+			)
+			if err != nil {
+				return err
+			}
+			if verified.Issuer == nil || verified.Issuer.Text != sp.GetEntityID() {
+				return fmt.Errorf("signed issuer does not match the service provider")
+			}
+			authNRequest = verified
+			response.RequestID = verified.Id
+			return nil
+		},
 		func() {
 			response.sendBackResponse(r, w, response.makeFailedResponse(StatusCodeRequestDenied, fmt.Errorf("failed to verify signature: %w", err).Error(), p.TimeFormat))
 		},
@@ -216,9 +230,31 @@ func (p *IdentityProvider) ssoHandleFunc(w http.ResponseWriter, r *http.Request)
 		},
 	)
 
+	// Reserve the AuthnRequest before persisting it. A replay of a request that
+	// already issued an assertion is rejected here; a duplicate that is still
+	// pending reuses the persisted request instead of creating a dangling one.
+	var existingRequestID string
+	var samlKey string
+	checkerInstance.WithLogicStep(
+		func() error {
+			// Only reached once the earlier steps (including the service
+			// provider lookup and signature verification) succeeded, so the
+			// signed issuer is safe to use as the registry namespace.
+			samlKey = samlRequestKey(sp.GetEntityID(), authNRequest.Id)
+			existingRequestID, err = p.authRequests.begin(samlKey, time.Now(), p.Expiration)
+			return err
+		},
+		func() {
+			response.sendBackResponse(r, w, response.makeFailedResponse(StatusCodeRequestDenied, fmt.Errorf("request cannot be processed: %w", err).Error(), p.TimeFormat))
+		},
+	)
+
 	// persist authrequest
 	checkerInstance.WithLogicStep(
 		func() error {
+			if existingRequestID != "" {
+				return nil
+			}
 			authRequest, err = p.storage.CreateAuthRequest(
 				r.Context(),
 				authNRequest,
@@ -230,6 +266,7 @@ func (p *IdentityProvider) ssoHandleFunc(w http.ResponseWriter, r *http.Request)
 			return err
 		},
 		func() {
+			p.authRequests.abort(samlKey)
 			response.sendBackResponse(r, w, response.makeFailedResponse(StatusCodeResponder, fmt.Errorf("failed to persist request: %w", err).Error(), p.TimeFormat))
 		},
 	)
@@ -239,9 +276,18 @@ func (p *IdentityProvider) ssoHandleFunc(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Track the persisted request so it can be answered at most once and not
+	// after its expiration. Signature verification failures abort above, so a
+	// request that was rejected is never persisted or tracked here.
+	loginID := existingRequestID
+	if authRequest != nil {
+		loginID = authRequest.GetID()
+		p.authRequests.track(authRequest.GetID(), samlKey, time.Now().Add(p.Expiration))
+	}
+
 	switch response.ProtocolBinding {
 	case RedirectBinding, PostBinding:
-		http.Redirect(w, r, sp.LoginURL(authRequest.GetID()), http.StatusSeeOther)
+		http.Redirect(w, r, sp.LoginURL(loginID), http.StatusSeeOther)
 	default:
 		logging.Error(err)
 		response.sendBackResponse(r, w, response.makeFailedResponse(StatusCodeUnsupportedBinding, fmt.Errorf("unsupported binding: %s", response.ProtocolBinding).Error(), p.TimeFormat))

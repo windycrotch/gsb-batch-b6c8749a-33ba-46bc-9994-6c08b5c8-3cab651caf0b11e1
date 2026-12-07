@@ -145,12 +145,9 @@ func (p *IdentityProvider) verifyAttributeQuery(ctx context.Context, body []byte
 	if err != nil {
 		return nil, nil, err
 	}
-	sp, err := p.GetServiceProvider(ctx, issuer)
+	sp, err := p.serviceProviderForIssuer(ctx, issuer)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to find registered serviceprovider: %w", err)
-	}
-	if sp == nil {
-		return nil, nil, fmt.Errorf("no registered serviceprovider for issuer")
 	}
 
 	verified, err := sp.VerifySignedElement(queryEl)

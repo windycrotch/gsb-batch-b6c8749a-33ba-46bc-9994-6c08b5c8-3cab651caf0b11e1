@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/zitadel/logging"
 
@@ -38,7 +39,13 @@ func (p *IdentityProvider) callbackHandleFunc(w http.ResponseWriter, r *http.Req
 	authRequest, err := p.storage.AuthRequestByID(r.Context(), requestID)
 	if err != nil {
 		logging.Error(err)
-		response.sendBackResponse(r, w, p.errorResponse(response, StatusCodeRequestDenied, fmt.Errorf("failed to get request: %w", err).Error()))
+		response.sendBackResponse(r, w, p.errorResponse(response, callbackErrorStatus(err), fmt.Errorf("failed to get request: %w", err).Error()))
+		return
+	}
+	if authRequest == nil {
+		// A storage that reports no error but no request still has nothing this
+		// callback may answer.
+		response.sendBackResponse(r, w, p.errorResponse(response, StatusCodeRequestDenied, "request not found"))
 		return
 	}
 	response.RequestID = authRequest.GetAuthRequestID()
@@ -46,19 +53,47 @@ func (p *IdentityProvider) callbackHandleFunc(w http.ResponseWriter, r *http.Req
 	response.ProtocolBinding = authRequest.GetBindingType()
 	response.AcsUrl = authRequest.GetAccessConsumerServiceURL()
 
+	// A request that is expired or was already answered must not be issued
+	// again, so reject it before touching user data or creating a response.
+	if err := p.checkAuthRequestState(requestID, authRequest, time.Now()); err != nil {
+		logging.Error(err)
+		response.sendBackResponse(r, w, response.makeFailedResponse(callbackErrorStatus(err), err.Error(), p.TimeFormat))
+		return
+	}
+
 	entityID, err := p.storage.GetEntityIDByAppID(r.Context(), authRequest.GetApplicationID())
 	if err != nil {
 		logging.Error(err)
 		http.Error(w, fmt.Errorf("failed to get entityID: %w", err).Error(), http.StatusInternalServerError)
 		return
 	}
+	// The persisted issuer identifies the service provider whose request is
+	// answered. Resolve it with the same lookup the attribute query uses, so
+	// both entries agree on which SP a request belongs to.
+	if persistedIssuer := authRequest.GetIssuer(); persistedIssuer != "" {
+		if _, err := p.serviceProviderForIssuer(r.Context(), persistedIssuer); err != nil {
+			logging.Error(err)
+			response.sendBackResponse(r, w, response.makeFailedResponse(StatusCodeRequestDenied, fmt.Errorf("failed to find registered serviceprovider: %w", err).Error(), p.TimeFormat))
+			return
+		}
+	}
 	response.Audience = entityID
+
+	// Claim the request atomically so concurrent callbacks cannot both issue an
+	// assertion; exactly one of them proceeds past this point.
+	if err := p.claimAuthRequest(r.Context(), requestID, authRequest, time.Now()); err != nil {
+		logging.Error(err)
+		response.sendBackResponse(r, w, response.makeFailedResponse(callbackErrorStatus(err), err.Error(), p.TimeFormat))
+		return
+	}
 
 	samlResponse, err := p.loginResponse(r.Context(), authRequest, response)
 	if err != nil {
+		p.releaseAuthRequest(requestID, authRequest)
 		response.sendBackResponse(r, w, response.makeFailedResponse(err.Error(), "failed to create response", p.TimeFormat))
 		return
 	}
+	p.trackIssuedRequest(r.Context(), requestID, authRequest)
 
 	response.sendBackResponse(r, w, samlResponse)
 	return
@@ -92,4 +127,20 @@ func (p *IdentityProvider) loginResponse(ctx context.Context, authRequest models
 
 func (p *IdentityProvider) errorResponse(response *Response, reason string, description string) *samlp.ResponseType {
 	return response.makeFailedResponse(reason, description, p.TimeFormat)
+}
+
+// callbackErrorStatus maps a lifecycle error to the SAML status value the SP
+// receives, so a missing, expired and already answered request are
+// distinguishable by the status alone.
+func callbackErrorStatus(err error) string {
+	switch {
+	case errors.Is(err, ErrAuthRequestIssued):
+		return StatusCodeAuthNFailed
+	case errors.Is(err, ErrAuthRequestExpired):
+		return StatusCodeRequestUnsupported
+	case errors.Is(err, ErrAuthRequestNotFound):
+		return StatusCodeRequestDenied
+	default:
+		return StatusCodeRequestDenied
+	}
 }

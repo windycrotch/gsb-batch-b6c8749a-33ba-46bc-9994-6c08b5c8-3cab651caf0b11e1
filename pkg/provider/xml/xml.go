@@ -93,6 +93,16 @@ func DecodeAuthNRequest(encoding string, message string) (*samlp.AuthnRequestTyp
 	return req, nil
 }
 
+// DecodeAuthNRequestElement decodes a bare AuthnRequest element, as returned
+// by signature verification, without any transport encoding.
+func DecodeAuthNRequestElement(request string) (*samlp.AuthnRequestType, error) {
+	req := &samlp.AuthnRequestType{}
+	if err := xml.Unmarshal([]byte(request), req); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
 func DecodeSignature(encoding string, b64 bool, message string) (*xml_dsig.SignatureType, error) {
 	data, err := InflateAndDecode(encoding, b64, message)
 	if err != nil {

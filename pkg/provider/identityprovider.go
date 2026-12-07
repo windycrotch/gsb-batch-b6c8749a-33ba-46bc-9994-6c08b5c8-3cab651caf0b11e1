@@ -82,6 +82,10 @@ type IdentityProvider struct {
 	metadataEndpoint *Endpoint
 	endpoints        *Endpoints
 
+	// authRequests tracks the lifecycle of requests persisted by this
+	// identity provider so a request is answered at most once.
+	authRequests *authRequestRegistry
+
 	TimeFormat string
 	Expiration time.Duration
 }
@@ -107,6 +111,7 @@ func NewIdentityProvider(metadata Endpoint, conf *IdentityProviderConfig, storag
 		postTemplate:     conf.PostTemplate,
 		logoutTemplate:   conf.LogoutTemplate,
 		endpoints:        endpointConfigToEndpoints(conf.Endpoints),
+		authRequests:     newAuthRequestRegistry(),
 		TimeFormat:       DefaultTimeFormat,
 		Expiration:       DefaultExpiration,
 	}
@@ -202,6 +207,25 @@ func (p *IdentityProvider) GetRoutes() []*Route {
 
 func (p *IdentityProvider) GetServiceProvider(ctx context.Context, entityID string) (*serviceprovider.ServiceProvider, error) {
 	return p.storage.GetEntityByID(ctx, entityID)
+}
+
+// serviceProviderForIssuer resolves the service provider named by an Issuer
+// value. The login callback and the attribute query both determine the service
+// provider this way, so the same provider is identified consistently across
+// entries. Callers must still check that the signed or persisted issuer equals
+// the returned provider's entity ID.
+func (p *IdentityProvider) serviceProviderForIssuer(ctx context.Context, issuer string) (*serviceprovider.ServiceProvider, error) {
+	if issuer == "" {
+		return nil, fmt.Errorf("issuer is missing")
+	}
+	sp, err := p.GetServiceProvider(ctx, issuer)
+	if err != nil {
+		return nil, err
+	}
+	if sp == nil {
+		return nil, fmt.Errorf("no registered serviceprovider for issuer")
+	}
+	return sp, nil
 }
 
 func verifyRequestDestinationOfAuthRequest(metadata *md.IDPSSODescriptorType, request *samlp.AuthnRequestType) error {
