@@ -47,9 +47,26 @@ func newPKS(pl *peerLookup) *peerKnowledgeSet {
 // invalid or the info was otherwise rejected (e.g. an older expiration than
 // what we already knew the peer knows).
 func (pks *peerKnowledgeSet) received(rf *ReceivedFact) bool {
+	recorded, _, _ := pks.receivedEvent(rf)
+	return recorded
+}
+
+// receivedEvent is the full form of received. In addition to whether the
+// knowledge record was updated, it returns the mapped source peer and whether
+// this observation was a genuine peer restart: an alive fact carrying a boot
+// id that differs from the last boot id previously recorded for that peer.
+//
+// The first alive fact ever seen for a peer is treated conservatively for
+// send-suppression bookkeeping (its data is pruned as well), but it is not a
+// *restart* event: we had no prior incarnation whose sourced facts to discard.
+func (pks *peerKnowledgeSet) receivedEvent(rf *ReceivedFact) (
+	recorded bool,
+	peer wgtypes.Key,
+	rebooted bool,
+) {
 	peer, ok := pks.pl.GetPeer(rf.source.IP)
 	if !ok {
-		return false
+		return false, wgtypes.Key{}, false
 	}
 	k := keyOf(rf.fact, peer)
 
@@ -64,7 +81,8 @@ func (pks *peerKnowledgeSet) received(rf *ReceivedFact) bool {
 		// we prune on the first receive in addition to any changes,
 		// since it likely didn't hear things we sent before
 		// note that this is intentionally different from how the alive logging elsewhere works
-		if !oldIDOk || !uvOk || oldID != uv.UUID {
+		bootChanged := !oldIDOk || !uvOk || oldID != uv.UUID
+		if bootChanged {
 			// TODO: use peername here
 			log.Debug("Detected bootID change from %v, pruning knowledge", k.peer)
 			// boot id changed, prune everything we think this peer knows
@@ -74,6 +92,8 @@ func (pks *peerKnowledgeSet) received(rf *ReceivedFact) bool {
 				}
 			}
 		}
+		// A real restart requires a previously known boot id and a valid new one.
+		rebooted = oldIDOk && uvOk && oldID != uv.UUID
 		if uvOk {
 			pks.bootIDs[k.peer] = uv.UUID
 		}
@@ -81,9 +101,9 @@ func (pks *peerKnowledgeSet) received(rf *ReceivedFact) bool {
 	t, ok := pks.data[k]
 	if !ok || rf.fact.Expires.After(t) {
 		pks.data[k] = rf.fact.Expires
-		return true
+		return true, peer, rebooted
 	}
-	return false
+	return false, peer, rebooted
 }
 
 // sent records that we sent a fact to a peer, and thus we assume that peer now

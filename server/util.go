@@ -28,7 +28,7 @@ func (s *LinkServer) peerName(peer wgtypes.Key) string {
 		return ret
 	}
 	// TODO: don't rely on signer for this
-	if peer == s.signer.PublicKey {
+	if s.signer != nil && peer == s.signer.PublicKey {
 		return "self"
 	}
 	return peer.String()

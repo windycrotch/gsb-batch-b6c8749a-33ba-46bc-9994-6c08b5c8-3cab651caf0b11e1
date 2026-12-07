@@ -212,13 +212,10 @@ func (s *LinkServer) processOneChunk(
 	chunk []*ReceivedFact,
 	now time.Time,
 ) (uniqueFacts, newLocalFacts []*fact.Fact, err error) {
-	// accumulate all the still valid and newly valid facts
-	newFactsChunk := make([]*fact.Fact, 0, len(currentFacts)+len(chunk))
-	// add all the not-expired facts
-	for _, f := range currentFacts {
-		if now.Before(f.Expires) {
-			newFactsChunk = append(newFactsChunk, f)
-		}
+	// Servers constructed directly in unit tests may not have gone through
+	// Create; make sure the convergence store exists.
+	if s.facts == nil {
+		s.facts = newFactStore()
 	}
 
 	dev, err := s.dev.State()
@@ -229,24 +226,20 @@ func (s *LinkServer) processOneChunk(
 	}
 	s.UpdateRouterState(dev, true)
 
-	newLocalFacts, err = s.collectFacts(dev, now)
-	if err != nil {
-		log.Error("Unable to collect local facts: %v", err)
+	newLocalFacts, collectErr := s.collectFacts(dev, now)
+	if collectErr != nil {
+		log.Error("Unable to collect local facts: %v", collectErr)
 	}
-	// might still have gotten something before the error tho
-	if len(newLocalFacts) != 0 {
-		newFactsChunk = append(newFactsChunk, newLocalFacts...)
-	}
-	// only prune if we retrieved local facts without error
-	if err == nil {
-		// TODO: this may cause us to remove facts received remotely if we used to
-		// also source them locally, but no longer do, even if they are still valid remotely.
-		// unclear how big an issue this is. at the very least, the remote should
-		// eventually re-send them and we'll re-add them, but it might cause
-		// service disruptions
-		newFactsChunk = pruneRemovedLocalFacts(newFactsChunk, lastLocalFacts, newLocalFacts)
+	if collectErr == nil {
+		// The local production path is replaced wholesale every cycle. Facts
+		// this node no longer produces leave the *local* provenance class;
+		// remote facts (including same-key facts still broadcast by other
+		// peers) live in their own source-attributed class and are untouched.
+		s.facts.ReplaceLocal(newLocalFacts)
 	} else {
-		// something went wrong keep original even though we appended the new data to the combined chunk
+		// something went wrong collecting local state: keep the previous local
+		// set in the store and report the previous local facts to the legacy
+		// chunk-state diffing
 		newLocalFacts = lastLocalFacts
 	}
 
@@ -272,10 +265,21 @@ func (s *LinkServer) processOneChunk(
 
 	evaluator := trust.CreateComposite(trust.FirstOnly, evaluators...)
 
-	// add all the new not-expired and _trusted_ facts
+	// add all the new not-expired and _trusted_ facts to the convergence store
 	for _, rf := range chunk {
-		// add to what the peer knows, even if we otherwise discard the information
-		s.peerKnowledge.received(rf)
+		// Record what the peer knows even if we otherwise discard the fact,
+		// and detect a restart via its alive boot id. The knowledge set drives
+		// send suppression; a boot change prunes our record of that peer's
+		// knowledge so the next broadcast re-pushes what it may have forgotten.
+		_, sourcePeer, rebooted := s.peerKnowledge.receivedEvent(rf)
+		if rebooted {
+			// The peer restarted: facts we previously accepted from its old
+			// incarnation are stale. Drop only that source's remote facts;
+			// same-key facts from other peers remain in the set.
+			dropped := s.facts.ResetPeer(sourcePeer)
+			log.Info("Peer %s restarted (boot id changed); cleared %d of its previously sourced facts and its send-knowledge",
+				s.peerName(sourcePeer), dropped)
+		}
 
 		if now.After(rf.fact.Expires) {
 			continue
@@ -289,17 +293,20 @@ func (s *LinkServer) processOneChunk(
 		level := evaluator.TrustLevel(rf.fact, rf.source)
 		known := evaluator.IsKnown(rf.fact.Subject)
 		if trust.ShouldAccept(rf.fact.Attribute, known, level) {
-			newFactsChunk = append(newFactsChunk, rf.fact)
-			// 	log.Debug("Accepting %v", rf)
-			// } else {
-			// 	log.Debug("Rejecting %v", rf)
+			s.facts.ApplyRemote(sourcePeer, rf.fact, now)
 		}
 	}
-	uniqueFacts = fact.MergeList(newFactsChunk)
-	// at this point, ignore any prior error we got
+
+	// drop expired remote bookkeeping so the maps stay bounded
+	s.facts.Expire(now)
+
+	// The converged set is the merge of the current local set and all still
+	// valid remote facts, deduplicated by key with the latest expiration wins.
+	uniqueFacts = s.facts.Snapshot(now)
+	// at this point, ignore any prior collection error we got
 	err = nil
 
-	// compare original vs new facts, act on some changes there
+	// compare the caller's previous view vs the new facts, act on some changes there
 	expiredFacts, newFacts := fact.KeysDifference(currentFacts, uniqueFacts)
 
 	// TODO: these debug logs won't be very useful, as the subject/value are
@@ -311,21 +318,23 @@ func (s *LinkServer) processOneChunk(
 		log.Debug("Got new facts: %v", newFacts)
 	}
 
-	// if we expire certain important kinds of facts which affect connectivity
-	// to peers, we want to get a full refresh to ensure this is not a false
-	// expiration due to packet loss or the like.
+	// Expiration of critical facts is a normal TTL event: the producer keeps
+	// re-broadcasting refreshed facts and the periodic convergence refreshes
+	// the set. It must NOT be interpreted as a peer (or our own) restart:
+	// restart detection is based solely on alive boot-id changes handled
+	// above and in chunkReceived's wall-clock discontinuity check. Cycling the
+	// boot id here would make every peer falsely believe we restarted and
+	// trigger a wasteful full resync.
 	expiredCritical := 0
 	for _, fk := range expiredFacts {
 		switch fk.Attribute {
 		case fact.AttributeAllowedCidrV4, fact.AttributeAllowedCidrV6, fact.AttributeMember, fact.AttributeMemberMetadata:
-			log.Info("Expiring critical fact: %s", fk.FancyString(s.peerNamer))
+			log.Info("Critical fact expired normally: %s (no restart inferred)", fk.FancyString(s.peerNamer))
 			expiredCritical++
 		}
 	}
 	if expiredCritical != 0 {
-		log.Info("Expired %d critical facts, updating bootID", expiredCritical)
-		// if we expire any critical facts, request a refresh by cycling our boot id
-		s.newBootID()
+		log.Debug("Expired %d critical facts; awaiting periodic refreshes rather than signaling restart", expiredCritical)
 	}
 
 	return uniqueFacts, newLocalFacts, err

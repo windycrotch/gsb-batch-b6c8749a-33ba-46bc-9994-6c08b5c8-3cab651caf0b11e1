@@ -42,6 +42,11 @@ type LinkServer struct {
 
 	pl *peerLookup
 
+	// facts is the provenance-aware convergence store for the fact set that
+	// feeds configuration and broadcasting. It is the single state axis shared
+	// by the local-collection and remote-arrival paths.
+	facts *factStore
+
 	// peerKnowledgeSet tracks what is known by each peer to avoid sending them
 	// redundant information
 	peerKnowledge *peerKnowledgeSet
@@ -123,6 +128,7 @@ func Create(
 
 		pl: pl,
 
+		facts:          newFactStore(),
 		peerKnowledge:  newPKS(pl),
 		peerConfig:     newPeerConfigSet(),
 		signer:         signing.New(devState.PrivateKey),
