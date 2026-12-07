@@ -131,11 +131,15 @@ var (
 		},
 	}
 
-	// Device cache instance for caching device data with expiration
-	deviceCacheInstance = &deviceCache{
-		data:    make(map[string]cachedDeviceData), // Initialize empty cache map
-		timeout: DefaultCacheTimeout,               // Set cache expiration duration
-	}
+	// Device cache instance for caching device data with expiration.
+	// Generation-based: each request pins an immutable snapshot so a
+	// concurrent cache flush cannot tear an in-flight write's reads.
+	deviceCacheInstance = newDeviceCache(DefaultCacheTimeout)
+
+	// shutdownManager coordinates SIGTERM draining: new writes get 503 once
+	// drain starts while already-accepted writes finish inside the grace
+	// period. Instantiated here so tests can replace it before runServer.
+	shutdownMgr = newShutdownManager(loadShutdownGracePeriod())
 
 	// Worker pool instance for handling asynchronous tasks
 	taskWorkerPool = &workerPool{

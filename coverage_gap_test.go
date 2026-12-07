@@ -58,10 +58,7 @@ func TestSubmitWLANUpdate_QueueFull(t *testing.T) {
 
 	origCache := deviceCacheInstance
 	defer func() { deviceCacheInstance = origCache }()
-	deviceCacheInstance = &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 	t.Run("First submit fails", func(t *testing.T) {
 		err := SubmitWLANUpdate("device-1", [][]interface{}{{"path", "val", "type"}})
@@ -268,10 +265,7 @@ func TestGetBand_Key7_5GHz(t *testing.T) {
 // --- Cache deep copy tests ---
 
 func TestDeviceCache_GetReturnsDeepCopy(t *testing.T) {
-	cache := &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	cache := newDeviceCache(30 * time.Second)
 
 	// Store data with nested structure
 	cache.set("d1", map[string]interface{}{
@@ -283,7 +277,7 @@ func TestDeviceCache_GetReturnsDeepCopy(t *testing.T) {
 	})
 
 	// Get should return valid deep copy
-	data, ok := cache.get("d1")
+	data, ok := cache.get(context.Background(), "d1")
 	assert.True(t, ok)
 	assert.NotNil(t, data["InternetGatewayDevice"])
 
@@ -293,7 +287,7 @@ func TestDeviceCache_GetReturnsDeepCopy(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = cache.get("d1")
+			_, _ = cache.get(context.Background(), "d1")
 		}()
 	}
 	wg.Wait()
@@ -303,10 +297,7 @@ func TestDeviceCache_GetReturnsDeepCopy(t *testing.T) {
 
 func TestExecuteWLANRetryLoop_AlreadyExpiredContext(t *testing.T) {
 	origCache := deviceCacheInstance
-	deviceCacheInstance = &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	deviceCacheInstance = newDeviceCache(30 * time.Second)
 	defer func() { deviceCacheInstance = origCache }()
 
 	// Create already-canceled context
@@ -339,10 +330,7 @@ func TestExecuteWLANRetryLoop_ContextCancelDuringSleep(t *testing.T) {
 	defer func() { httpClient = origClient }()
 
 	origCache := deviceCacheInstance
-	deviceCacheInstance = &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	deviceCacheInstance = newDeviceCache(30 * time.Second)
 	defer func() { deviceCacheInstance = origCache }()
 
 	// Context expires in 100ms, but retry delay is 5s — forces cancel during sleep

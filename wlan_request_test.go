@@ -50,10 +50,7 @@ func TestValidateWLANAndRespond_Integration(t *testing.T) {
 	geniesBaseURL = mockServer.URL
 	httpClient = mockServer.Client()
 	logger, _ = zap.NewDevelopment()
-	deviceCacheInstance = &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 	defer func() {
 		geniesBaseURL = originalBaseURL

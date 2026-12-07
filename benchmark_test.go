@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -29,10 +30,7 @@ func BenchmarkIsDualBandModel(b *testing.B) {
 
 // BenchmarkDeviceCacheGetSet benchmarks cache get/set operations
 func BenchmarkDeviceCacheGetSet(b *testing.B) {
-	cache := &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	cache := newDeviceCache(30 * time.Second)
 	testData := map[string]interface{}{"key": "value"}
 
 	b.Run("Set", func(b *testing.B) {
@@ -44,7 +42,7 @@ func BenchmarkDeviceCacheGetSet(b *testing.B) {
 	b.Run("Get", func(b *testing.B) {
 		cache.set("device-1", testData)
 		for b.Loop() {
-			cache.get("device-1")
+			cache.get(context.Background(), "device-1")
 		}
 	})
 }

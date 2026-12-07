@@ -395,10 +395,7 @@ func TestGetDeviceCapabilityHandler(t *testing.T) {
 		geniesBaseURL = mockServer.URL
 		httpClient = mockServer.Client()
 		logger, _ = zap.NewDevelopment()
-		deviceCacheInstance = &deviceCache{
-			data:    make(map[string]cachedDeviceData),
-			timeout: 30 * time.Second,
-		}
+		deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 		defer func() {
 			geniesBaseURL = originalBaseURL
@@ -438,10 +435,7 @@ func TestGetDeviceCapabilityHandler(t *testing.T) {
 		geniesBaseURL = mockServer.URL
 		httpClient = mockServer.Client()
 		logger, _ = zap.NewDevelopment()
-		deviceCacheInstance = &deviceCache{
-			data:    make(map[string]cachedDeviceData),
-			timeout: 30 * time.Second,
-		}
+		deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 		defer func() {
 			geniesBaseURL = originalBaseURL
@@ -582,10 +576,7 @@ func TestCreateWLANHandler(t *testing.T) {
 		geniesBaseURL = mockServer.URL
 		httpClient = mockServer.Client()
 		logger, _ = zap.NewDevelopment()
-		deviceCacheInstance = &deviceCache{
-			data:    make(map[string]cachedDeviceData),
-			timeout: 30 * time.Second,
-		}
+		deviceCacheInstance = newDeviceCache(30 * time.Second)
 		taskWorkerPool = &workerPool{
 			workers: 1,
 			queue:   make(chan task, 10),
@@ -1034,10 +1025,7 @@ func TestValidateWLANIDForDeviceEdgeCases(t *testing.T) {
 		geniesBaseURL = mockServer.URL
 		httpClient = mockServer.Client()
 		logger, _ = zap.NewDevelopment()
-		deviceCacheInstance = &deviceCache{
-			data:    make(map[string]cachedDeviceData),
-			timeout: 30 * time.Second,
-		}
+		deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 		cleanup := func() {
 			mockServer.Close()
@@ -1143,10 +1131,7 @@ func TestGetDeviceCapabilityWithUnknownBandType(t *testing.T) {
 	geniesBaseURL = mockServer.URL
 	httpClient = mockServer.Client()
 	logger, _ = zap.NewDevelopment()
-	deviceCacheInstance = &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 	defer func() {
 		geniesBaseURL = originalBaseURL

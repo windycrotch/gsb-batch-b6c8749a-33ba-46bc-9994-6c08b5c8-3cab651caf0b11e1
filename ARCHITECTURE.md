@@ -35,11 +35,12 @@ verified on ZTE F670L.
 | `client.go` | HTTP client to GenieACS NBI |
 | `wlan.go`, `dhcp.go`, `capability.go` | Domain logic |
 | `validation.go` | Input validation (IP, WLAN ID, SSID, password) |
-| `cache.go` | In-process TTL cache for GenieACS responses |
+| `cache.go` | Generation-based TTL cache; per-request immutable snapshots survive `clearAll` |
 | `worker.go` | Async worker pool for long-running tasks |
 | `middleware.go` | API key auth, rate limiter, CORS, security headers |
-| `idempotency.go` | `MemoryStore` TTL cache, `X-Idempotency-Key` on writes |
-| `server.go` | Config loading, router wiring |
+| `idempotency.go` | `MemoryStore` with in-flight coalescing, composite (key+path+method) scopes, failure-retry release |
+| `shutdown.go` | SIGTERM drain coordinator: 503 for new writes, grace-period draining of admitted writes |
+| `server.go` | Config loading, router wiring, phased graceful shutdown |
 | `logger.go`, `reqctx.go`, `loggermw.go`, `audit.go` | Structured logging + audit |
 | `health.go`, `metrics.go`, `apiversion.go` | Health probes, Prometheus, version headers |
 

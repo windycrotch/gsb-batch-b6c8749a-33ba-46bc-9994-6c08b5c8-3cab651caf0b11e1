@@ -6,6 +6,26 @@ All notable changes to genieacs-relay are documented in this file. The format is
 
 ## [Unreleased]
 
+### Added
+
+- **Exactly-once idempotent writes and SIGTERM drain** — write requests
+  carrying `X-Idempotency-Key` are now deduplicated on the composite scope
+  (key + request path + HTTP method), so the same key reused on another
+  device/path or verb cannot replay an unrelated response. Concurrent
+  same-scope requests coalesce onto the first execution and receive the
+  same response; a failed (5xx) execution releases the key so a same-key
+  retry genuinely re-dispatches instead of being pinned forever; expired
+  records make the key reusable as a new request. The device cache is now
+  generation-based and each request pins an immutable snapshot, so
+  `POST /cache/clear` can never expose half-new/half-old data to an
+  in-flight write. On SIGTERM the service stops admitting new writes
+  (503 with the standard error envelope including `error_code` and
+  `request_id`), drains already-accepted writes within
+  `SHUTDOWN_GRACE_PERIOD_SECONDS` (default 25s), and reports a failed
+  drain rather than faking success. Public routes, health checks and the
+  response envelope are unchanged. See
+  [`docs/IDEMPOTENCY_SHUTDOWN.md`](docs/IDEMPOTENCY_SHUTDOWN.md).
+
 ### Security
 
 - **Client IP no longer taken from a client-supplied X-Real-IP** -- the rate

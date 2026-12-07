@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -232,6 +230,10 @@ func runServer(addr string) error {
 	}()
 	defer close(idempEvictDone)
 
+	// Fresh drain coordinator per server run so repeated runServer calls in
+	// tests do not inherit a shutting-down state from a previous run.
+	shutdownMgr = newShutdownManager(loadShutdownGracePeriod())
+
 	// M-BUG-07: Periodic eviction of expired device cache entries (every 5 min)
 	cacheEvictDone := make(chan struct{})
 	go func() {
@@ -268,6 +270,10 @@ func runServer(addr string) error {
 		sentryRecoverer,
 	)
 	r.Use(middleware.Timeout(60 * time.Second))
+	// Pin every request to one immutable device-cache snapshot before any
+	// handler runs, so an admin POST /cache/clear during an in-flight write
+	// cannot expose half-new/half-old data.
+	r.Use(cachePinMiddleware)
 	// Apply rate limiting middleware
 	rl := newRateLimiter(cfg.rateLimitRequests, cfg.rateLimitWindow)
 	rl.StartCleanup() // Start background cleanup to prevent memory leaks
@@ -314,9 +320,17 @@ func runServer(addr string) error {
 			if middlewareAuth {
 				r.Use(apiKeyAuthMiddleware)
 			}
+			// Drain boundary first: once SIGTERM flips shutdownMgr, any
+			// new write is rejected with 503 + the standard error envelope
+			// before it can reach handlers or the idempotency store.
+			// Admitted writes are tracked to completion by the tracker.
+			r.Use(shutdownMiddleware(shutdownMgr))
+			r.Use(inFlightTrackerMiddleware(shutdownMgr))
 			// Idempotency middleware for write operations. Clients (billing-agent saga retries,
 			// NATS redelivery) send X-Idempotency-Key; repeated keys replay the cached response
-			// within the TTL window, preventing duplicate WLAN provisioning jobs.
+			// within the TTL window, preventing duplicate WLAN provisioning jobs. Concurrent
+			// same-key requests coalesce onto the first execution; failed executions release
+			// the key so retries genuinely re-dispatch.
 			r.Use(idempotencyMiddleware(defaultIdempotencyStore))
 			r.Get("/ssid/{ip}", getSSIDByIPHandler)
 			r.Get("/force"+"/ssid/{ip}", getSSIDByIPForceHandler)
@@ -384,9 +398,12 @@ func runServer(addr string) error {
 		}
 	}()
 
-	// graceful shutdown
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	// graceful shutdown. shutdownNotify is a package-level seam so tests can
+	// trigger a deterministic drain without relying on process signals
+	// (self-sent SIGINT/SIGTERM are not deliverable on Windows). Production
+	// behavior is unchanged: it registers on the real OS signal channel.
+	quit, stopNotify := shutdownNotify()
+	defer stopNotify()
 
 	select {
 	case err := <-serverErr:
@@ -394,14 +411,35 @@ func runServer(addr string) error {
 	case <-quit:
 		logger.Info("Shutdown signal received, starting graceful shutdown...")
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// Phase 1 — stop admitting new write work. Reads and health probes
+		// stay available while in-flight writes finish.
+		shutdownMgr.BeginShutdown()
+
+		// Phase 2 — wait for accepted writes to complete, capped by the
+		// grace period. Requests finishing now return their real result.
+		drained := shutdownMgr.Wait()
+		if !drained {
+			logger.Warn("Grace period expired before all writes drained; "+
+				"outstanding requests will be terminated with 503",
+				zap.Int64("active_writes", shutdownMgr.ActiveCount()))
+		}
+
+		// Phase 3 — stop the HTTP listener and drain any remaining
+		// connections. The outer timeout exceeds the grace period on
+		// purpose so Wait(), not Shutdown(), owns the write-drain deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownMgr.gracePeriod+5*time.Second)
 		defer cancel()
 
 		if err := serverShutdown(ctx, server); err != nil {
 			return err
 		}
 
-		logger.Info("Server exited properly")
+		// Phase 4 — let queued asynchronous TR-069 tasks flush. Stop closes
+		// the queue and waits for workers; tasks already dequeued run to
+		// completion (each bounded by WorkerTaskTimeout).
+		taskWorkerPool.Stop()
+
+		logger.Info("Server exited properly", zap.Bool("writes_drained", drained))
 		return nil
 	}
 }

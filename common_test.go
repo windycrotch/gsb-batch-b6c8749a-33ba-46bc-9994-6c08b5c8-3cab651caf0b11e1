@@ -98,10 +98,7 @@ func setupTestServer(t *testing.T, mockHandler http.Handler) (*httptest.Server, 
 	taskWorkerPool.Start()
 	t.Cleanup(taskWorkerPool.Stop)
 
-	deviceCacheInstance = &deviceCache{
-		data:    make(map[string]cachedDeviceData),
-		timeout: 30 * time.Second,
-	}
+	deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 	r := chi.NewRouter()
 	r.Route("/api/v1/genieacs", func(r chi.Router) {
@@ -198,6 +195,25 @@ func (f *failingBodyTransport) RoundTrip(*http.Request) (*http.Response, error) 
 		StatusCode: http.StatusInternalServerError,
 		Status:     "500 Internal Server Error",
 		Body:       &errorReader{},
+	}, nil
+}
+
+// errorBodyTransport returns a response whose body always fails on Read,
+// simulating a dropped connection while reading the NBI response payload.
+type errorBodyTransport struct {
+	statusCode int
+}
+
+func (e *errorBodyTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	code := e.statusCode
+	if code == 0 {
+		code = http.StatusOK
+	}
+	return &http.Response{
+		StatusCode: code,
+		Status:     http.StatusText(code),
+		Body:       &errorReader{},
+		Header:     make(http.Header),
 	}, nil
 }
 

@@ -78,9 +78,13 @@ func TestRunServer_StartFail(t *testing.T) {
 		t.Fatal("Expected server start to fail due to occupied port, but it didn't")
 	}
 
-	// Check error message
-	if !strings.Contains(err.Error(), "address already in use") {
-		t.Errorf("Expected 'address already in use' error, got: %v", err)
+	// Check error message. The bind-failure wording is OS-specific:
+	// Unix reports "address already in use", Windows reports
+	// "Only one usage of each socket address ... is normally permitted".
+	msg := err.Error()
+	if !strings.Contains(msg, "address already in use") &&
+		!strings.Contains(msg, "Only one usage of each socket address") {
+		t.Errorf("Expected a bind/address-in-use error, got: %v", err)
 	}
 }
 
@@ -127,10 +131,11 @@ func TestRunServer_ShutdownFail(t *testing.T) {
 	}()
 
 	// Send SIGINT after short delay
+	triggerShutdown, restoreShutdown := withTestShutdownSignal()
+	defer restoreShutdown()
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(syscall.SIGINT)
+		triggerShutdown(syscall.SIGINT)
 	}()
 
 	// Test server shutdown failure
@@ -142,10 +147,11 @@ func TestRunServer_ShutdownFail(t *testing.T) {
 
 func TestRunServer_NormalOperation(t *testing.T) {
 	// Send SIGINT after short delay
+	triggerShutdown, restoreShutdown := withTestShutdownSignal()
+	defer restoreShutdown()
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(syscall.SIGINT)
+		triggerShutdown(syscall.SIGINT)
 	}()
 
 	// Test normal operation
@@ -188,6 +194,11 @@ func TestRunServerShutdownError(t *testing.T) {
 	}
 	defer func() { serverShutdown = originalShutdown }()
 
+	// Install the shutdown seam BEFORE runServer starts so it captures the
+	// test-controlled channel rather than the real OS signal channel.
+	triggerShutdown, restoreShutdown := withTestShutdownSignal()
+	defer restoreShutdown()
+
 	// Start server in a goroutine
 	serverErr := make(chan error, 1)
 	go func() {
@@ -197,9 +208,7 @@ func TestRunServerShutdownError(t *testing.T) {
 	// Give server time to start
 	time.Sleep(100 * time.Millisecond)
 
-	// Send actual SIGINT signal to the process
-	p, _ := os.FindProcess(os.Getpid())
-	_ = p.Signal(syscall.SIGINT)
+	triggerShutdown(syscall.SIGINT)
 
 	// Wait for result with timeout
 	select {
@@ -246,10 +255,11 @@ func TestRunServer_NBIAuthDisabled(t *testing.T) {
 	t.Setenv("NBI_AUTH", "false")
 
 	// Send SIGINT after short delay
+	triggerShutdown, restoreShutdown := withTestShutdownSignal()
+	defer restoreShutdown()
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(syscall.SIGINT)
+		triggerShutdown(syscall.SIGINT)
 	}()
 
 	// Test should complete without error (NBI auth is disabled, key not required)
@@ -266,10 +276,11 @@ func TestRunServer_NBIAuthEnabledWithKey(t *testing.T) {
 	t.Setenv("NBI_AUTH_KEY", "test-nbi-key")
 
 	// Send SIGINT after short delay
+	triggerShutdown, restoreShutdown := withTestShutdownSignal()
+	defer restoreShutdown()
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(syscall.SIGINT)
+		triggerShutdown(syscall.SIGINT)
 	}()
 
 	// Test should complete without error
@@ -302,10 +313,11 @@ func TestRunServer_WithMiddlewareAuthEnabled(t *testing.T) {
 	t.Setenv("AUTH_KEY", "test-key-for-server")
 
 	// Send SIGINT after short delay
+	triggerShutdown, restoreShutdown := withTestShutdownSignal()
+	defer restoreShutdown()
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		p, _ := os.FindProcess(os.Getpid())
-		_ = p.Signal(syscall.SIGINT)
+		triggerShutdown(syscall.SIGINT)
 	}()
 
 	// Test should complete without error
@@ -457,10 +469,11 @@ func Test_main(t *testing.T) {
 	go func() {
 		defer close(done)
 		// trigger signal setelah 200ms
+		triggerShutdown, restoreShutdown := withTestShutdownSignal()
+		defer restoreShutdown()
 		go func() {
 			time.Sleep(200 * time.Millisecond)
-			p, _ := os.FindProcess(os.Getpid())
-			_ = p.Signal(os.Interrupt)
+			triggerShutdown(os.Interrupt)
 		}()
 		main()
 	}()
@@ -699,10 +712,11 @@ func TestRunServer_EnvVarParsing(t *testing.T) {
 		t.Setenv(EnvCORSAllowedOrigins, "http://localhost:3000,http://example.com")
 
 		// Send SIGINT after short delay
+		triggerShutdown, restoreShutdown := withTestShutdownSignal()
+		defer restoreShutdown()
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			p, _ := os.FindProcess(os.Getpid())
-			_ = p.Signal(syscall.SIGINT)
+			triggerShutdown(syscall.SIGINT)
 		}()
 
 		err := runServer(":0")
@@ -715,10 +729,11 @@ func TestRunServer_EnvVarParsing(t *testing.T) {
 		t.Setenv(EnvRateLimitRequests, "200")
 
 		// Send SIGINT after short delay
+		triggerShutdown, restoreShutdown := withTestShutdownSignal()
+		defer restoreShutdown()
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			p, _ := os.FindProcess(os.Getpid())
-			_ = p.Signal(syscall.SIGINT)
+			triggerShutdown(syscall.SIGINT)
 		}()
 
 		err := runServer(":0")
@@ -731,10 +746,11 @@ func TestRunServer_EnvVarParsing(t *testing.T) {
 		t.Setenv(EnvRateLimitWindow, "120")
 
 		// Send SIGINT after short delay
+		triggerShutdown, restoreShutdown := withTestShutdownSignal()
+		defer restoreShutdown()
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			p, _ := os.FindProcess(os.Getpid())
-			_ = p.Signal(syscall.SIGINT)
+			triggerShutdown(syscall.SIGINT)
 		}()
 
 		err := runServer(":0")
@@ -747,10 +763,11 @@ func TestRunServer_EnvVarParsing(t *testing.T) {
 		t.Setenv(EnvCORSMaxAge, "7200")
 
 		// Send SIGINT after short delay
+		triggerShutdown, restoreShutdown := withTestShutdownSignal()
+		defer restoreShutdown()
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			p, _ := os.FindProcess(os.Getpid())
-			_ = p.Signal(syscall.SIGINT)
+			triggerShutdown(syscall.SIGINT)
 		}()
 
 		err := runServer(":0")
@@ -766,10 +783,11 @@ func TestRunServer_EnvVarParsing(t *testing.T) {
 		t.Setenv(EnvCORSMaxAge, "3600")
 
 		// Send SIGINT after short delay
+		triggerShutdown, restoreShutdown := withTestShutdownSignal()
+		defer restoreShutdown()
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			p, _ := os.FindProcess(os.Getpid())
-			_ = p.Signal(syscall.SIGINT)
+			triggerShutdown(syscall.SIGINT)
 		}()
 
 		err := runServer(":0")

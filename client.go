@@ -59,10 +59,12 @@ type deviceIDQuery struct {
 	ID string `json:"_id"`
 }
 
-// getDeviceData retrieves device data either from cache or from GenieACS API
+// getDeviceData retrieves device data either from the request's pinned
+// cache snapshot or from GenieACS API.
 func getDeviceData(ctx context.Context, deviceID string) (map[string]interface{}, error) {
-	// First try to get data from cache to avoid API call
-	if cachedData, found := deviceCacheInstance.get(deviceID); found {
+	// First try to get data from cache to avoid API call. The context-aware
+	// read stays on the request's immutable snapshot when one is pinned.
+	if cachedData, found := deviceCacheInstance.get(ctx, deviceID); found {
 		return cachedData, nil // Return cached data if available and fresh
 	}
 	return fetchDeviceData(ctx, deviceID)
@@ -116,7 +118,10 @@ func fetchDeviceData(ctx context.Context, deviceID string) (map[string]interface
 		return nil, fmt.Errorf("%w: %s", errDeviceNotFound, deviceID)
 	}
 	deviceData := result[0]                       // Get first (and should be only) device
-	deviceCacheInstance.set(deviceID, deviceData) // Cache the retrieved data
+	deviceCacheInstance.set(deviceID, deviceData) // Cache the retrieved data for future requests
+	// Make the freshly fetched tree visible to later reads within THIS
+	// request as well; the pinned snapshot itself stays immutable.
+	deviceCacheInstance.rememberFetch(ctx, deviceID, deviceData)
 	return deviceData, nil
 }
 

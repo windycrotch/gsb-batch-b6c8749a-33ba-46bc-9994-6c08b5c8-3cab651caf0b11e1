@@ -95,10 +95,7 @@ func TestGetSSIDByIPForceHandler(t *testing.T) {
 		t.Cleanup(taskWorkerPool.Stop)
 
 		// Initialize device cache
-		deviceCacheInstance = &deviceCache{
-			data:    make(map[string]cachedDeviceData),
-			timeout: 30 * time.Second,
-		}
+		deviceCacheInstance = newDeviceCache(30 * time.Second)
 
 		// Reset httpClient to default for consistency
 		httpClient = &http.Client{
