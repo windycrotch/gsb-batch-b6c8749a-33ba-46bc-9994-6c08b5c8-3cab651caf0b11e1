@@ -32,7 +32,13 @@ func NewDefaultFace() ndn.Face {
 	}
 
 	if uri.Scheme == "unix" {
-		return NewUnixFace(uri.Path)
+		// Windows paths cannot appear in the authority part of a URI, so the
+		// opaque form (unix:C:\path) is accepted as well.
+		path := uri.Path
+		if path == "" {
+			path = uri.Opaque
+		}
+		return NewUnixFace(path)
 	}
 
 	if uri.Scheme == "tcp" || uri.Scheme == "tcp4" || uri.Scheme == "tcp6" {

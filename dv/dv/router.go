@@ -39,6 +39,8 @@ type Router struct {
 
 	// channel to stop the DV
 	stop chan bool
+	// ensures Stop only signals once
+	stopOnce sync.Once
 	// heartbeat for outgoing Advertisements
 	heartbeat *time.Ticker
 	// deadcheck for neighbors
@@ -104,6 +106,7 @@ func NewRouter(config *config.Config, engine ndn.Engine) (*Router, error) {
 		client: object.NewClient(engine, store, trust),
 		nfdc:   nfdc.NewNfdMgmtThread(engine),
 		mutex:  sync.Mutex{},
+		stop:   make(chan bool, 1),
 	}
 
 	// Initialize advertisement module
@@ -134,9 +137,6 @@ func (dv *Router) String() string {
 func (dv *Router) Start() (err error) {
 	log.Info(dv, "Starting DV router", "version", utils.NDNdVersion)
 	defer log.Info(dv, "Stopped DV router")
-
-	// Initialize channels
-	dv.stop = make(chan bool, 1)
 
 	// Register neighbor faces
 	dv.createFaces()
@@ -189,9 +189,11 @@ func (dv *Router) Start() (err error) {
 	}
 }
 
-// Stop the DV router.
+// Stop the DV router. Safe to call more than once.
 func (dv *Router) Stop() {
-	dv.stop <- true
+	dv.stopOnce.Do(func() {
+		dv.stop <- true
+	})
 }
 
 // Configure the face to forwarder.
