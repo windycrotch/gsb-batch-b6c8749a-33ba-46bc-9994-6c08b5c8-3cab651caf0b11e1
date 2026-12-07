@@ -27,15 +27,31 @@ type Backend struct {
  * Backend status
  */
 type BackendStats struct {
-	Live               bool   `json:"live"`
-	Discovered         bool   `json:"discovered"`
-	TotalConnections   int64  `json:"total_connections"`
-	ActiveConnections  uint   `json:"active_connections"`
-	RefusedConnections uint64 `json:"refused_connections"`
-	RxBytes            uint64 `json:"rx"`
-	TxBytes            uint64 `json:"tx"`
-	RxSecond           uint   `json:"rx_second"`
-	TxSecond           uint   `json:"tx_second"`
+	Live              bool  `json:"live"`
+	Discovered        bool  `json:"discovered"`
+	TotalConnections  int64 `json:"total_connections"`
+	ActiveConnections uint  `json:"active_connections"`
+	// ReservedConnections is the number of max_connections slots already
+	// claimed by connections that have been elected to this backend but whose
+	// backend dial has not completed yet (or whose reservation has not been
+	// released). Slots are occupied from election until dial success
+	// (reservation is converted into an active connection) or dial failure
+	// (reservation is released).
+	ReservedConnections uint   `json:"reserved_connections"`
+	RefusedConnections  uint64 `json:"refused_connections"`
+	RxBytes             uint64 `json:"rx"`
+	TxBytes             uint64 `json:"tx"`
+	RxSecond            uint   `json:"rx_second"`
+	TxSecond            uint   `json:"tx_second"`
+}
+
+/**
+ * OccupiedSlots returns the number of max_connections slots currently
+ * occupied on this backend: established active connections plus connections
+ * that hold a reservation between election and successful dial.
+ */
+func (this *Backend) OccupiedSlots() uint {
+	return this.Stats.ActiveConnections + this.Stats.ReservedConnections
 }
 
 /**

@@ -55,6 +55,7 @@ max_connections = 0              # Maximum simultaneous connections to the serve
 client_idle_timeout = "0"        # Client inactivity duration before forced connection drop
 backend_idle_timeout = "0"       # Backend inactivity duration before forced connection drop
 backend_connection_timeout = "0" # Backend connection timeout (ignored in udp)
+drain_timeout = "0"              # TCP graceful shutdown grace period (e.g. "5s"); on stop, new connections are rejected and existing forwarded connections keep working until this window expires, then remaining ones are force-closed and their backend slots released. "0" closes all connections immediately
 
 #
 ## Acme (letsencrypt) configuration.
@@ -121,6 +122,7 @@ protocol = "udp"
 #client_idle_timeout = "10m"
 #backend_idle_timeout = "10m"
 #backend_connection_timeout = "5s"
+#drain_timeout = "5s"             # (optional, TCP only) graceful stop drain window; connections still open when it expires are closed. "0" (default) stops immediately
 #
 ## ---------------- backends tls properties ----------------- #
 #

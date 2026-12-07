@@ -27,12 +27,13 @@ var (
 	revision  string
 	branch    string
 
-	serverCount             *prometheus.GaugeVec
-	serverActiveConnections *prometheus.GaugeVec
-	serverRxTotal           *prometheus.GaugeVec
-	serverTxTotal           *prometheus.GaugeVec
-	serverRxSecond          *prometheus.GaugeVec
-	serverTxSecond          *prometheus.GaugeVec
+	serverCount               *prometheus.GaugeVec
+	serverActiveConnections   *prometheus.GaugeVec
+	serverRejectedConnections *prometheus.CounterVec
+	serverRxTotal             *prometheus.GaugeVec
+	serverTxTotal             *prometheus.GaugeVec
+	serverRxSecond            *prometheus.GaugeVec
+	serverTxSecond            *prometheus.GaugeVec
 
 	backendActiveConnections  *prometheus.GaugeVec
 	backendRefusedConnections *prometheus.GaugeVec
@@ -43,6 +44,14 @@ var (
 	backendTxSecond           *prometheus.GaugeVec
 	backendLive               *prometheus.GaugeVec
 )
+
+// init allocates the metric vectors so that Report* calls are safe even when
+// Start was never called (e.g. in unit/integration tests). The vectors are
+// only registered with the Prometheus default registry by Start when metrics
+// are enabled, so this allocation never causes duplicate registration.
+func init() {
+	defineMetrics()
+}
 
 func defineMetrics() {
 
@@ -67,6 +76,13 @@ func defineMetrics() {
 		Subsystem: "server",
 		Name:      "active_connections",
 		Help:      "Server Actice Connections.",
+	}, []string{"server"})
+
+	serverRejectedConnections = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: "server",
+		Name:      "rejected_connections_total",
+		Help:      "Total number of new client connections rejected because no backend slot was available.",
 	}, []string{"server"})
 
 	serverRxTotal = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -171,6 +187,7 @@ func Start(cfg config.MetricsConfig) {
 
 	prometheus.MustRegister(serverCount)
 	prometheus.MustRegister(serverActiveConnections)
+	prometheus.MustRegister(serverRejectedConnections)
 	prometheus.MustRegister(serverRxTotal)
 	prometheus.MustRegister(serverTxTotal)
 	prometheus.MustRegister(serverRxSecond)
@@ -198,6 +215,7 @@ func RemoveServer(server string, backends map[core.Target]*core.Backend) {
 
 	serverCount.DeleteLabelValues(server)
 	serverActiveConnections.DeleteLabelValues(server)
+	serverRejectedConnections.DeleteLabelValues(server)
 	serverRxTotal.DeleteLabelValues(server)
 	serverTxTotal.DeleteLabelValues(server)
 	serverRxSecond.DeleteLabelValues(server)
@@ -242,6 +260,17 @@ func ReportHandleConnectionsChange(server string, connections uint) {
 	}
 
 	serverActiveConnections.WithLabelValues(server).Set(float64(connections))
+}
+
+// IncServerRejected increments the counter of connections rejected due to
+// exhausted backend (or server) connection slots. It is a no-op when metrics
+// are disabled or were never initialized (e.g. in unit tests).
+func IncServerRejected(server string, n uint64) {
+	if metricsDisabled || serverRejectedConnections == nil {
+		return
+	}
+
+	serverRejectedConnections.WithLabelValues(server).Add(float64(n))
 }
 
 func ReportHandleStatsChange(server string, bs counters.BandwidthStats) {

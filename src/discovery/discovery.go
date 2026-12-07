@@ -7,6 +7,7 @@ package discovery
  */
 
 import (
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/config"
@@ -86,6 +87,11 @@ type Discovery struct {
 	 * Channel for stopping discovery
 	 */
 	stop chan bool
+
+	/* stopOnce makes Stop idempotent and the stop channel close-based so
+	 * that Stop never blocks when the discovery goroutine has already exited
+	 * (e.g. static discovery with interval 0 that fetches once). */
+	stopOnce sync.Once
 }
 
 /**
@@ -191,10 +197,17 @@ func (this *Discovery) wait(interval time.Duration) bool {
 }
 
 /**
- * Stop discovery
+ * Stop discovery.
+ *
+ * Closing the stop channel (instead of a blocking send) guarantees that
+ * Stop returns even if the discovery loop has already exited on its own
+ * (for example static discovery with interval "0" that performs a single
+ * fetch), while still waking loops that are waiting on the channel.
  */
 func (this *Discovery) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }
 
 /**

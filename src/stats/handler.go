@@ -8,6 +8,7 @@ package stats
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -33,6 +34,10 @@ type Handler struct {
 	/* Backends counters */
 	BackendsCounter *counters.BackendsBandwidthCounter
 
+	/* statsMu guards latestStats against the handler goroutine writes and
+	 * concurrent Snapshot reads (e.g. the /servers/:name/stats API). */
+	statsMu sync.RWMutex
+
 	/* Current stats */
 	latestStats Stats
 
@@ -43,6 +48,9 @@ type Handler struct {
 
 	/* Server current connections count */
 	Connections chan uint
+
+	/* Server rejected connections increments (one per rejected new connection) */
+	Rejected chan int
 
 	/* Current backends pool */
 	Backends chan []core.Backend
@@ -65,6 +73,7 @@ func NewHandler(name string) *Handler {
 		ServerStats: make(chan counters.BandwidthStats, 1),
 		Traffic:     make(chan core.ReadWriteCount),
 		Connections: make(chan uint),
+		Rejected:    make(chan int),
 		Backends:    make(chan []core.Backend),
 		stopChan:    make(chan bool),
 		latestStats: Stats{
@@ -113,26 +122,41 @@ func (this *Handler) Start() {
 				close(this.ServerStats)
 				close(this.Traffic)
 				close(this.Connections)
+				close(this.Rejected)
 				return
 
 			/* New server stats available */
 			case b := <-this.ServerStats:
+				this.statsMu.Lock()
 				this.latestStats.RxTotal = b.RxTotal
 				this.latestStats.TxTotal = b.TxTotal
 				this.latestStats.RxSecond = b.RxSecond
 				this.latestStats.TxSecond = b.TxSecond
+				this.statsMu.Unlock()
 
 				metrics.ReportHandleStatsChange(fmt.Sprintf("%s", this.Name), b)
 
 			/* New server backends with stats available */
 			case backends := <-this.Backends:
+				this.statsMu.Lock()
 				this.latestStats.Backends = backends
+				this.statsMu.Unlock()
 
 			/* New sever connections count available */
 			case connections := <-this.Connections:
+				this.statsMu.Lock()
 				this.latestStats.ActiveConnections = connections
+				this.statsMu.Unlock()
 
 				metrics.ReportHandleConnectionsChange(fmt.Sprintf("%s", this.Name), connections)
+
+			/* New rejected connections increment */
+			case n := <-this.Rejected:
+				if n > 0 {
+					this.statsMu.Lock()
+					this.latestStats.RejectedConnections += uint64(n)
+					this.statsMu.Unlock()
+				}
 
 			/* New traffic stats available */
 			case rwc := <-this.Traffic:
@@ -152,4 +176,15 @@ func (this *Handler) Start() {
  */
 func (this *Handler) Stop() {
 	this.stopChan <- true
+}
+
+/**
+ * Snapshot returns a consistent copy of the latest stats. The Backends
+ * slice is replaced wholesale on updates (never mutated in place), so the
+ * copied Stats value is safe to read and use by callers.
+ */
+func (this *Handler) Snapshot() Stats {
+	this.statsMu.RLock()
+	defer this.statsMu.RUnlock()
+	return this.latestStats
 }

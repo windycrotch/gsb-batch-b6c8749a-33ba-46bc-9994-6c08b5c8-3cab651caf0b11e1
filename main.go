@@ -8,7 +8,9 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"os/signal"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/yyyar/gobetween/api"
@@ -88,7 +90,27 @@ func main() {
 		// Start API
 		api.Start((*cfg).Api)
 
-		// block forever
-		<-(chan string)(nil)
+		// Wait for a termination signal and then gracefully drain all TCP
+		// servers (each honors its drain_timeout) instead of being killed
+		// mid-forwarding and resetting client connections. A second signal
+		// forces an immediate exit.
+		signals := make(chan os.Signal, 2)
+		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+		sig := <-signals
+		log.Printf("Received termination signal %v, starting graceful shutdown", sig)
+
+		shutdownDone := make(chan struct{})
+		go func() {
+			manager.Shutdown()
+			close(shutdownDone)
+		}()
+
+		select {
+		case <-shutdownDone:
+			log.Printf("Graceful shutdown complete")
+		case sig := <-signals:
+			log.Printf("Received second termination signal %v, forcing exit", sig)
+			os.Exit(130)
+		}
 	})
 }

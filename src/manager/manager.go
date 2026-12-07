@@ -93,6 +93,11 @@ func initDefaults() {
 		defaults.BackendConnectionTimeout = new(string)
 		*defaults.BackendConnectionTimeout = "0"
 	}
+
+	if defaults.DrainTimeout == nil {
+		defaults.DrainTimeout = new(string)
+		*defaults.DrainTimeout = "0"
+	}
 }
 
 func initConfigGlobals(cfg *config.Config) {
@@ -238,6 +243,31 @@ func Delete(name string) error {
 	}
 
 	return nil
+}
+
+/**
+ * Shutdown stops every managed server. TCP servers perform their configured
+ * graceful drain (stop accepting, honor drain_timeout for existing
+ * connections, force-close and release backend slots at the deadline)
+ * before Stop returns. Used by process signal handling.
+ */
+func Shutdown() {
+
+	log := logging.For("manager")
+	log.Info("Shutting down all servers...")
+
+	servers.RLock()
+	list := make([]core.Server, 0, len(servers.m))
+	for _, server := range servers.m {
+		list = append(list, server)
+	}
+	servers.RUnlock()
+
+	for _, server := range list {
+		server.Stop()
+	}
+
+	log.Info("All servers stopped")
 }
 
 /**
@@ -579,6 +609,15 @@ func prepareConfig(name string, server config.Server, defaults config.Connection
 	if server.BackendConnectionTimeout == nil {
 		server.BackendConnectionTimeout = new(string)
 		*server.BackendConnectionTimeout = *defaults.BackendConnectionTimeout
+	}
+
+	if server.DrainTimeout == nil {
+		server.DrainTimeout = new(string)
+		*server.DrainTimeout = *defaults.DrainTimeout
+	}
+
+	if _, err := time.ParseDuration(*server.DrainTimeout); err != nil {
+		return config.Server{}, errors.New("Could not parse drain_timeout: " + err.Error())
 	}
 
 	return server, nil

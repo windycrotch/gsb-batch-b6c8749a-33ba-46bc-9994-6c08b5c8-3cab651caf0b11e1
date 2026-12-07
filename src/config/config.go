@@ -72,6 +72,13 @@ type ConnectionOptions struct {
 	ClientIdleTimeout        *string `toml:"client_idle_timeout" json:"client_idle_timeout"`
 	BackendIdleTimeout       *string `toml:"backend_idle_timeout" json:"backend_idle_timeout"`
 	BackendConnectionTimeout *string `toml:"backend_connection_timeout" json:"backend_connection_timeout"`
+
+	// DrainTimeout is the graceful shutdown grace period for TCP servers.
+	// When a TCP server is stopped it first stops accepting new connections,
+	// then keeps existing forwarded connections working for up to DrainTimeout.
+	// Connections still open when the period expires are force-closed and their
+	// backend slots are released. "0" means close all connections immediately.
+	DrainTimeout *string `toml:"drain_timeout" json:"drain_timeout"`
 }
 
 /**

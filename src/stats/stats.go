@@ -18,6 +18,11 @@ type Stats struct {
 	/* Current active client connections */
 	ActiveConnections uint `json:"active_connections"`
 
+	/* Total number of new client connections rejected because no backend
+	 * slot was available (all backends reached max_connections) or because
+	 * the server's own max_connections was reached. */
+	RejectedConnections uint64 `json:"rejected_connections"`
+
 	/* Total received bytes from backend */
 	RxTotal uint64 `json:"rx_total"`
 
