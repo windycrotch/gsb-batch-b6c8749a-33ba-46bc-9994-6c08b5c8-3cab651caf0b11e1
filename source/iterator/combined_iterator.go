@@ -46,6 +46,16 @@ type CombinedConfig struct {
 	CheckVersioning        func(ctx context.Context) error
 	MaxEarlyObjects        int
 	MaxSettledBytesPerPoll int64
+	// Now is the host clock shared by the snapshot and CDC cuts; nil means
+	// time.Now. Tests inject a controlled store clock.
+	Now func() time.Time
+	// NewCDCIterator, if set, constructs the CDC iterator when the combined
+	// iterator hands over from the snapshot (and when resuming directly from a
+	// CDC position). Production leaves it nil, which uses NewCDCIterator with
+	// its polling goroutine. Tests inject a synchronous constructor (one that
+	// returns newCDCIterator without start) or a constructor that fails, to
+	// exercise the sticky handoff error path deterministically.
+	NewCDCIterator func(cfg CDCConfig, client *s3.Client, state position.CDCV2, log *zerolog.Logger) (*CDCIterator, error)
 }
 
 // CombinedIterator runs the snapshot, then change capture.
@@ -77,7 +87,11 @@ func NewCombinedIterator(ctx context.Context, cfg CombinedConfig, client *s3.Cli
 	case parsed.V2 != nil && parsed.V2.Snapshot != nil:
 		c.snapshotIterator = NewSnapshotIterator(c.snapshotConfig(), client, parsed.V2.Snapshot, c.log)
 	case parsed.V2 != nil:
-		c.cdcIterator = NewCDCIterator(c.cdcConfig(), client, *parsed.V2.CDC, c.log)
+		cdc, err := c.createCDC(*parsed.V2.CDC)
+		if err != nil {
+			return nil, err
+		}
+		c.cdcIterator = cdc
 	case parsed.V1 != nil && parsed.V1.Type == position.TypeCDC:
 		c.log.Warn().Str("code", "s3.source.position_upgraded").Int("position_size", len(rp)).Str("position_hash", logsafe.KeyHash(rp)).
 			Msg("resuming from a change capture position written by an earlier version: the lookback window is delivered once more; positions from now on resume exactly")
@@ -100,6 +114,7 @@ func (c *CombinedIterator) snapshotConfig() SnapshotConfig {
 		Bucket: c.cfg.Bucket, Prefix: c.cfg.Prefix, Lookback: c.cfg.Lookback,
 		MultipartHold: c.cfg.MultipartHold, MaxTrackedUploads: c.cfg.MaxTrackedUploads,
 		MaxPendingUploadAge: c.cfg.MaxPendingUploadAge, AllowMissedUploads: c.cfg.AllowMissedUploads,
+		Now: c.cfg.Now,
 	}
 }
 
@@ -108,8 +123,17 @@ func (c *CombinedIterator) cdcConfig() CDCConfig {
 		Bucket: c.cfg.Bucket, Prefix: c.cfg.Prefix, PollingPeriod: c.cfg.PollingPeriod, Lookback: c.cfg.Lookback,
 		MultipartHold: c.cfg.MultipartHold, MaxTrackedUploads: c.cfg.MaxTrackedUploads,
 		MaxPendingUploadAge: c.cfg.MaxPendingUploadAge, AllowMissedUploads: c.cfg.AllowMissedUploads, CheckVersioning: c.cfg.CheckVersioning, MaxEarlyObjects: c.cfg.MaxEarlyObjects,
-		MaxSettledBytesPerPoll: c.cfg.MaxSettledBytesPerPoll,
+		MaxSettledBytesPerPoll: c.cfg.MaxSettledBytesPerPoll, Now: c.cfg.Now,
 	}
+}
+
+// createCDC builds the CDC iterator for a (possibly resumed) CDC state. The
+// configured factory is a test seam; production uses the polling constructor.
+func (c *CombinedIterator) createCDC(state position.CDCV2) (*CDCIterator, error) {
+	if c.cfg.NewCDCIterator != nil {
+		return c.cfg.NewCDCIterator(c.cdcConfig(), c.client, state, c.log)
+	}
+	return NewCDCIterator(c.cdcConfig(), c.client, state, c.log), nil
 }
 
 func (c *CombinedIterator) HasNext(ctx context.Context) bool {
@@ -164,13 +188,19 @@ func (c *CombinedIterator) Stop() {
 // switchToCDCIterator starts change capture from the snapshot cut: S = (C0,
 // +inf), E empty, R = R0. The snapshot delivered exactly the settled objects
 // at or below C0 (except tracked uploads), so this is exact (design
-// "Snapshot", handoff).
+// "Snapshot", handoff). A failure leaves the snapshot iterator in place and
+// is reported to the caller; CombinedIterator.failed then reproduces it on
+// every later Next without advancing anything.
 func (c *CombinedIterator) switchToCDCIterator() error {
 	cut, tracked := c.snapshotIterator.Cut()
-	c.cdcIterator = NewCDCIterator(c.cdcConfig(), c.client, position.CDCV2{
+	cdc, err := c.createCDC(position.CDCV2{
 		S:       position.Tuple{Time: cut.UTC().Truncate(time.Millisecond), Inf: true},
 		Tracked: tracked,
-	}, c.log)
+	})
+	if err != nil {
+		return err
+	}
+	c.cdcIterator = cdc
 	c.snapshotIterator = nil
 	return nil
 }

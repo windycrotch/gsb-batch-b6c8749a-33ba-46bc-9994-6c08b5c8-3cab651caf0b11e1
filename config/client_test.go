@@ -470,11 +470,19 @@ func TestNewS3Client_Proxy(t *testing.T) {
 				}
 			}()
 
+			// The child gets a sanitized environment: propagate the writable
+			// temp directory explicitly, because Go's os.TempDir falls back to
+			// C:\WINDOWS on Windows when TMP/TEMP/USERPROFILE are absent and
+			// t.TempDir then fails with Access is denied.
+			childTemp := t.TempDir()
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestNewS3Client_Proxy$", "-test.count=1")
 			cmd.Env = []string{
 				"S3_PROXY_CHILD=" + mode,
 				"HTTPS_PROXY=http://" + ln.Addr().String(),
-				"HOME=" + t.TempDir(),
+				"HOME=" + childTemp,
+				"TMP=" + childTemp,
+				"TEMP=" + childTemp,
+				"USERPROFILE=" + childTemp,
 				"PATH=" + os.Getenv("PATH"),
 			}
 			out, err := cmd.CombinedOutput()
