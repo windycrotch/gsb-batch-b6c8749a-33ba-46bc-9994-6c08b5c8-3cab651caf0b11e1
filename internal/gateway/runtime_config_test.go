@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,10 +11,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func validRuntimeSettings() runtimeSettings {
@@ -69,7 +73,9 @@ func TestRuntimeConfigAPIIsAuthenticatedValidatedAndPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// POSIX permission bits are not representable in Windows ACLs, where chmod
+	// reports 0666. Only assert the private 0600 mode on Unix-like platforms.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("runtime config mode=%o, want 600", info.Mode().Perm())
 	}
 	if _, err := os.Stat(gateway.cfg.RuntimeConfigPath + ".backup"); err != nil {
@@ -506,6 +512,410 @@ func TestRuntimeConfigHotReloadLimitsDNSAndTransport(t *testing.T) {
 	releaseSlow()
 	if inflightRec := <-inflightDone; inflightRec.Code != http.StatusOK || inflightRec.Body.String() != "inflight-ok" {
 		t.Fatalf("in-flight request disrupted by transport swap: status=%d body=%q", inflightRec.Code, inflightRec.Body.String())
+	}
+}
+
+func TestRuntimeConfigSuccessfulSaveIsAtomicAcrossDiskMemoryAndAudit(t *testing.T) {
+	gateway := newAdminTestGateway(t)
+	cookie := loginAdmin(t, gateway)
+	settings := validRuntimeSettings()
+	res := adminRequest(t, gateway, http.MethodPut, "/_admin/api/runtime-config", settings, cookie, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("save status=%d body=%s", res.Code, res.Body.String())
+	}
+	var view runtimeSettingsView
+	if err := json.Unmarshal(res.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Revision == "" {
+		t.Fatal("save response omitted revision")
+	}
+	if view.ConfigSource != runtimeConfigSourcePrimary || view.RolledBack {
+		t.Fatalf("view source=%q rolledBack=%t, want primary/false", view.ConfigSource, view.RolledBack)
+	}
+
+	// The on-disk file must hash to the same revision the view reported.
+	onDisk, err := readRuntimeSettings(gateway.cfg.RuntimeConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := runtimeSettingsRevision(onDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revision != view.Revision {
+		t.Fatalf("disk revision=%s view revision=%s, disk and memory diverged", revision, view.Revision)
+	}
+	// The live snapshot must match the committed per-IP limits too.
+	if rt := gateway.liveRuntime(); rt.MaxConcurrentPerIP != settings.MaxConcurrentPerIP {
+		t.Fatalf("live per-IP limit=%d, want %d", rt.MaxConcurrentPerIP, settings.MaxConcurrentPerIP)
+	}
+
+	// The audit trail must carry the same revision, proving the audit row,
+	// the disk file and the in-memory view describe one and the same save.
+	entries, err := gateway.telemetry.AuditLogs(context.Background(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range entries {
+		if entry.Action == "system.configuration" && entry.Success && strings.Contains(entry.Detail, "revision="+view.Revision) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("audit log missing revision=%s: %#v", view.Revision, entries)
+	}
+}
+
+func TestRuntimeConfigConcurrentSavesLeaveOneConsistentState(t *testing.T) {
+	gateway := newAdminTestGateway(t)
+	cookie := loginAdmin(t, gateway)
+
+	const workers = 6
+	var wg sync.WaitGroup
+	revisions := make([]string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			settings := validRuntimeSettings()
+			// Give each worker a distinct concurrency/bandwidth tuple so any
+			// cross-save blending would be observable in the final state.
+			settings.MaxConcurrentRequests = 100 + worker
+			settings.MaxConcurrentPerIP = 10 + worker
+			settings.MaxDownloadMbitPerIP = int64(worker * 11)
+			settings.DNSCacheTTLSeconds = int64(20 + worker)
+			res := adminRequest(t, gateway, http.MethodPut, "/_admin/api/runtime-config", settings, cookie, true)
+			if res.Code != http.StatusOK {
+				t.Errorf("concurrent save status=%d body=%s", res.Code, res.Body.String())
+				return
+			}
+			var view runtimeSettingsView
+			if err := json.Unmarshal(res.Body.Bytes(), &view); err != nil {
+				t.Errorf("decode view: %v", err)
+				return
+			}
+			revisions[worker] = view.Revision
+		}(i)
+	}
+	wg.Wait()
+
+	view := gateway.runtime.View(false)
+	onDisk, err := readRuntimeSettings(gateway.cfg.RuntimeConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskRevision, err := runtimeSettingsRevision(onDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := gateway.liveRuntime()
+
+	// Disk, in-memory manager view and live runtime must all be the same save.
+	if view.Revision != diskRevision {
+		t.Fatalf("view revision=%s disk revision=%s", view.Revision, diskRevision)
+	}
+	if live.MaxConcurrentPerIP != view.MaxConcurrentPerIP || live.DNSCacheTTL != time.Duration(view.DNSCacheTTLSeconds)*time.Second {
+		t.Fatalf("live snapshot %d/%s disagrees with view %d/%ds", live.MaxConcurrentPerIP, live.DNSCacheTTL, view.MaxConcurrentPerIP, view.DNSCacheTTLSeconds)
+	}
+	if got := gateway.bandwidth.Limit(); got != megabitsToBytes(view.MaxDownloadMbitPerIP) {
+		t.Fatalf("bandwidth=%d, want %d", got, megabitsToBytes(view.MaxDownloadMbitPerIP))
+	}
+	if g, p := gateway.limiter.Limits(); g != view.MaxConcurrentRequests || p != view.MaxConcurrentPerIP {
+		t.Fatalf("limiter=%d/%d, want %d/%d", g, p, view.MaxConcurrentRequests, view.MaxConcurrentPerIP)
+	}
+	// The winning save's revision must be one of the successful workers'.
+	matched := false
+	for _, revision := range revisions {
+		if revision == view.Revision {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		t.Fatalf("final revision %s does not belong to any successful save", view.Revision)
+	}
+	// The audit trail is written inside the commit critical section, so the
+	// newest audit row must be the save whose revision is now on disk and live.
+	entries, err := gateway.telemetry.AuditLogs(context.Background(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawAudit := false
+	for _, entry := range entries {
+		if entry.Action == "system.configuration" && entry.Success {
+			sawAudit = true
+			if !strings.Contains(entry.Detail, "revision="+view.Revision) {
+				t.Fatalf("newest audit row %q does not match live revision %s", entry.Detail, view.Revision)
+			}
+			break
+		}
+	}
+	if !sawAudit {
+		t.Fatal("no successful configuration audit entry recorded")
+	}
+}
+
+func TestRuntimeConfigFailedPrimaryWriteLeavesMemoryAndDiskUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	base := testConfig()
+	base.MaxConcurrent = 256
+	base.MaxConcurrentPerIP = 64
+	base.RuntimeConfigPath = filepath.Join(dir, "runtime-config.json")
+	gateway := newAdminTestGatewayWithConfig(t, base)
+
+	first := validRuntimeSettings()
+	first.MaxConcurrentRequests = 300
+	first.MaxConcurrentPerIP = 50
+	if _, err := gateway.SaveRuntimeConfig(first, nil); err != nil {
+		t.Fatal(err)
+	}
+	committed, err := readRuntimeSettings(gateway.cfg.RuntimeConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a deterministic failure on the primary path only. The backup write
+	// still succeeds, which is exactly the state a real partial write would leave:
+	// the .backup has already been replaced but the primary has not. The commit
+	// must stop before touching memory, and must restore .backup to the last
+	// committed content so a restart cannot read a stale or newer backup.
+	primaryPath := gateway.cfg.RuntimeConfigPath
+	failPrimary := func(path string, data []byte) error {
+		if path == primaryPath {
+			return errInjectedWrite
+		}
+		return writePrivateFileAtomic(path, data)
+	}
+	gateway.runtime.writeFile = failPrimary
+	t.Cleanup(func() { gateway.runtime.writeFile = writePrivateFileAtomic })
+
+	second := first
+	second.MaxConcurrentRequests = 400
+	second.MaxConcurrentPerIP = 51
+	second.MaxDownloadMbitPerIP = 77
+	if _, err := gateway.SaveRuntimeConfig(second, nil); err == nil {
+		t.Fatal("expected injected primary write failure, save succeeded")
+	}
+
+	// Memory, live runtime and primary file must all still describe the first
+	// save: a failed save never leaves a half-applied configuration.
+	if view := gateway.runtime.View(false); view.MaxConcurrentRequests != first.MaxConcurrentRequests || view.MaxConcurrentPerIP != first.MaxConcurrentPerIP {
+		t.Fatalf("in-memory settings changed after failed save: %+v", view.runtimeSettings)
+	}
+	if live := gateway.liveRuntime(); live.MaxConcurrentPerIP != first.MaxConcurrentPerIP {
+		t.Fatalf("live per-IP limit=%d, want %d", live.MaxConcurrentPerIP, first.MaxConcurrentPerIP)
+	}
+	if got := gateway.bandwidth.Limit(); got != megabitsToBytes(first.MaxDownloadMbitPerIP) {
+		t.Fatalf("live bandwidth=%d, want %d", got, megabitsToBytes(first.MaxDownloadMbitPerIP))
+	}
+	primary, err := readRuntimeSettings(primaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primary.MaxConcurrentRequests != committed.MaxConcurrentRequests || primary.MaxConcurrentPerIP != committed.MaxConcurrentPerIP {
+		t.Fatalf("primary file changed after failed save: %+v", primary)
+	}
+	// The backup must have been restored to the last committed content, not
+	// left holding the not-yet-committed second payload.
+	backup, err := readRuntimeSettings(primaryPath + ".backup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backup.MaxConcurrentRequests != committed.MaxConcurrentRequests || backup.MaxConcurrentPerIP != committed.MaxConcurrentPerIP {
+		t.Fatalf("backup file not restored to last committed content: %+v", backup)
+	}
+}
+
+var errInjectedWrite = errors.New("injected runtime config write failure")
+
+func newAdminTestGatewayWithConfig(t *testing.T, cfg Config) *Gateway {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct horse battery staple"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.AdminEnabled = true
+	cfg.AdminUsername = "admin"
+	cfg.AdminPasswordHash = string(hash)
+	cfg.AdminSessionSecret = []byte("0123456789abcdef0123456789abcdef")
+	cfg.AdminSessionTTL = 12 * time.Hour
+	cfg.AdminDatabasePath = filepath.Join(t.TempDir(), "gateway.db")
+	gateway, err := NewChecked(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gateway.Close)
+	return gateway
+}
+
+func TestRuntimeConfigRestartRollbackIsVisibleInAdminView(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runtime-config.json")
+	base := testConfig()
+	base.MaxConcurrent = 256
+	base.MaxConcurrentPerIP = 64
+	base.RuntimeConfigPath = path
+
+	manager := newRuntimeConfigManager(base)
+	good := validRuntimeSettings()
+	good.MaxConcurrentRequests = 300
+	good.MaxConcurrentPerIP = 50
+	if _, err := manager.Save(good); err != nil {
+		t.Fatal(err)
+	}
+	// A second successful save moves the first to .backup, so a restart after
+	// corrupting the primary should land on the first save's content.
+	second := good
+	second.MaxConcurrentRequests = 400
+	second.MaxConcurrentPerIP = 60
+	if _, err := manager.Save(second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded := loadRuntimeConfigWithFallback(base)
+	if loaded.MaxConcurrent != 300 || !loaded.RuntimeConfigRolledBack || loaded.RuntimeConfigSource != runtimeConfigSourceBackup {
+		t.Fatalf("fallback concurrency=%d source=%q rolledBack=%t", loaded.MaxConcurrent, loaded.RuntimeConfigSource, loaded.RuntimeConfigRolledBack)
+	}
+
+	// Build a gateway from the loaded config and confirm the admin GET surfaces
+	// the rollback (not just the startup log).
+	gateway := newAdminTestGatewayWithConfig(t, loaded)
+	cookie := loginAdmin(t, gateway)
+	status := adminRequest(t, gateway, http.MethodGet, "/_admin/api/runtime-config", nil, cookie, false)
+	if status.Code != http.StatusOK {
+		t.Fatalf("GET status=%d body=%s", status.Code, status.Body.String())
+	}
+	var view runtimeSettingsView
+	if err := json.Unmarshal(status.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if !view.RolledBack || view.ConfigSource != runtimeConfigSourceBackup {
+		t.Fatalf("admin view rolledBack=%t source=%q, want rollback surfaced", view.RolledBack, view.ConfigSource)
+	}
+	if view.MaxConcurrentRequests != 300 || view.MaxConcurrentPerIP != 50 {
+		t.Fatalf("view concurrency=%d/%d, want 300/50", view.MaxConcurrentRequests, view.MaxConcurrentPerIP)
+	}
+	if view.Revision == "" {
+		t.Fatal("rollback view omitted revision")
+	}
+}
+
+func TestRuntimeConfigRestartRollsBackWhenPrimaryFailsValidation(t *testing.T) {
+	// A syntactically valid primary file whose values fail applyRuntimeSettings
+	// (here: per-IP concurrency greater than global concurrency) must be treated
+	// exactly like corruption and fall back to the last good backup.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "runtime-config.json")
+	base := testConfig()
+	base.MaxConcurrent = 256
+	base.MaxConcurrentPerIP = 64
+	base.RuntimeConfigPath = path
+
+	manager := newRuntimeConfigManager(base)
+	good := validRuntimeSettings()
+	good.MaxConcurrentRequests = 300
+	good.MaxConcurrentPerIP = 50
+	if _, err := manager.Save(good); err != nil {
+		t.Fatal(err)
+	}
+	second := good
+	second.MaxConcurrentRequests = 400
+	second.MaxConcurrentPerIP = 60
+	if _, err := manager.Save(second); err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite the primary with valid JSON that fails validation. The backup
+	// still holds the first (300/50) save.
+	invalid := second
+	invalid.MaxConcurrentPerIP = invalid.MaxConcurrentRequests + 1
+	raw, err := json.MarshalIndent(invalid, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded := loadRuntimeConfigWithFallback(base)
+	if loaded.MaxConcurrent != 300 || loaded.MaxConcurrentPerIP != 50 {
+		t.Fatalf("fallback concurrency=%d/%d, want 300/50", loaded.MaxConcurrent, loaded.MaxConcurrentPerIP)
+	}
+	if !loaded.RuntimeConfigRolledBack || loaded.RuntimeConfigSource != runtimeConfigSourceBackup {
+		t.Fatalf("validation failure not surfaced as rollback: source=%q rolledBack=%t", loaded.RuntimeConfigSource, loaded.RuntimeConfigRolledBack)
+	}
+}
+
+func TestRuntimeConfigUncappedBandwidthReleasesQueuedWrites(t *testing.T) {
+	limiter := newBandwidthLimiter(megabitsToBytes(1))
+	// Saturate the reservation so the next chunk would wait ~1s at 1 Mbps.
+	if delay := limiter.reserve("203.0.113.50", 1<<20, time.Now()); delay != 0 {
+		t.Fatalf("initial reservation delayed %s", delay)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- limiter.Wait(context.Background(), "203.0.113.50", 64<<10)
+	}()
+	time.Sleep(50 * time.Millisecond) // let the waiter queue under the cap
+	limiter.SetLimit(0)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("queued write returned %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("uncapping bandwidth did not release the queued write")
+	}
+}
+
+func TestRuntimeConfigTightenedLimitKeepsInflightAndRejectsNew(t *testing.T) {
+	gateway := newAdminTestGateway(t)
+	cookie := loginAdmin(t, gateway)
+	settings := validRuntimeSettings()
+	settings.MaxConcurrentRequests = 64
+	settings.MaxConcurrentPerIP = 16
+	if res := adminRequest(t, gateway, http.MethodPut, "/_admin/api/runtime-config", settings, cookie, true); res.Code != http.StatusOK {
+		t.Fatalf("seed save status=%d body=%s", res.Code, res.Body.String())
+	}
+	client := "198.51.100.80"
+	// Admit a batch of in-flight requests under the committed limit.
+	for i := 0; i < 8; i++ {
+		if !gateway.limiter.Acquire(client) {
+			t.Fatalf("acquire %d rejected under committed limit", i)
+		}
+	}
+	// Tighten the per-IP cap to 2 while those requests are still in flight.
+	// Already-admitted requests stay valid; the limiter must not revoke them,
+	// and new arrivals are rejected until enough complete.
+	gateway.limiter.UpdateLimits(64, 2)
+	if gateway.limiter.Acquire(client) {
+		t.Fatal("tightened per-IP cap admitted a new request while 8 were in flight")
+	}
+	// Each completion releases exactly one unit of in-flight budget. Only once
+	// the in-flight count falls below the new cap may new arrivals be admitted,
+	// so completing one request must NOT yet free a slot...
+	gateway.limiter.Release(client)
+	if gateway.limiter.Acquire(client) {
+		t.Fatal("a single completion freed a slot while 7 requests were still in flight under cap 2")
+	}
+	// ...while completing the rest down to zero admits exactly the new cap.
+	for i := 0; i < 7; i++ {
+		gateway.limiter.Release(client)
+	}
+	count := 0
+	for gateway.limiter.Acquire(client) {
+		count++
+	}
+	if count != 2 {
+		t.Fatalf("after all in-flight requests completed admitted %d new requests, want 2", count)
+	}
+	for i := 0; i < 8+count; i++ {
+		gateway.limiter.Release(client)
 	}
 }
 

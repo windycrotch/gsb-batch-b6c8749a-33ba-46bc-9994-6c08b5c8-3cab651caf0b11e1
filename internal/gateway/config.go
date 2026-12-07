@@ -47,6 +47,13 @@ type Config struct {
 	UpstreamIPMode      string
 	RuntimeConfigPath   string
 	RestartOnConfigSave bool
+	// RuntimeConfigRevision, RuntimeConfigSource and RuntimeConfigRolledBack
+	// record which on-disk runtime configuration was accepted at startup. They
+	// are not environment variables; loadRuntimeConfigWithFallback fills them so
+	// the admin view can report a rollback to the last known good file.
+	RuntimeConfigRevision   string
+	RuntimeConfigSource     string
+	RuntimeConfigRolledBack bool
 
 	Role                   string
 	AgentControllerURL     string

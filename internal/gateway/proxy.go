@@ -31,6 +31,8 @@ type runtimeSnapshot struct {
 	PassClientIP        bool
 	DisableCache        bool
 	RewriteMaxBytes     int64
+	MaxConcurrent       int
+	MaxConcurrentPerIP  int
 	DNSCacheTTL         time.Duration
 	DialTimeout         time.Duration
 	ResponseTimeout     time.Duration
@@ -63,23 +65,25 @@ func runtimeSnapshotFromConfig(cfg Config) runtimeSnapshot {
 	}
 	redirPatterns, _, _ := validateRedirectRules(cfg.RedirectRules)
 	return runtimeSnapshot{
-		PublicBaseURL:     cfg.PublicBaseURL,
-		DefaultUpstream:   cfg.DefaultUpstream,
-		AllowedUpstreams:  cfg.AllowedUpstreams,
-		AllowUnsigned:     cfg.AllowUnsigned,
-		PassClientIP:      cfg.PassClientIP,
-		DisableCache:      cfg.DisableCache,
-		RewriteMaxBytes:   cfg.RewriteMaxBytes,
-		DNSCacheTTL:       cfg.DNSCacheTTL,
-		DialTimeout:       cfg.DialTimeout,
-		ResponseTimeout:   cfg.ResponseTimeout,
-		UpstreamIPMode:    ipMode,
-		TrustProxyHeaders: cfg.TrustProxyHeaders,
-		TrustedProxyCIDRs: append([]netip.Prefix(nil), cfg.TrustedProxyCIDRs...),
-		ImageCacheEnabled: cfg.ImageCacheEnabled,
-		ImageCacheTTL:     time.Duration(imgTTL) * time.Second,
-		RedirectMode:      redirMode,
-		RedirectPatterns:  redirPatterns,
+		PublicBaseURL:      cfg.PublicBaseURL,
+		DefaultUpstream:    cfg.DefaultUpstream,
+		AllowedUpstreams:   cfg.AllowedUpstreams,
+		AllowUnsigned:      cfg.AllowUnsigned,
+		PassClientIP:       cfg.PassClientIP,
+		DisableCache:       cfg.DisableCache,
+		RewriteMaxBytes:    cfg.RewriteMaxBytes,
+		MaxConcurrent:      cfg.MaxConcurrent,
+		MaxConcurrentPerIP: cfg.MaxConcurrentPerIP,
+		DNSCacheTTL:        cfg.DNSCacheTTL,
+		DialTimeout:        cfg.DialTimeout,
+		ResponseTimeout:    cfg.ResponseTimeout,
+		UpstreamIPMode:     ipMode,
+		TrustProxyHeaders:  cfg.TrustProxyHeaders,
+		TrustedProxyCIDRs:  append([]netip.Prefix(nil), cfg.TrustedProxyCIDRs...),
+		ImageCacheEnabled:  cfg.ImageCacheEnabled,
+		ImageCacheTTL:      time.Duration(imgTTL) * time.Second,
+		RedirectMode:       redirMode,
+		RedirectPatterns:   redirPatterns,
 	}
 }
 
@@ -128,49 +132,53 @@ func (t *dynamicTransport) CloseIdleConnections() {
 }
 
 type Gateway struct {
-	cfg          Config
-	signer       Signer
-	signerState  atomic.Pointer[Signer]
-	resolver     *safeResolver
-	proxy        *httputil.ReverseProxy
-	transport    *dynamicTransport
-	telemetry    *telemetryStore
-	embyHealth   *embyHealthMonitor
-	admin        *adminServer
-	telegram     *telegramReporter
-	turnstile    *turnstileManager
-	backups      *backupManager
-	geo          *geoTracker
-	updates      *updateManager
-	runtime      *runtimeConfigManager
-	cloudflare   *cloudflareDNSManager
-	axisnow      *axisnowDNSManager
-	cluster      *clusterController
-	agent        *agentClient
-	limiter      *requestLimiter
-	bandwidth    *bandwidthLimiter
-	quota        *domainQuotaManager
-	meter        *rateMeter
-	connections    *connectionTracker
-	playback     *playbackTracker
-	imageCache   *imageEdgeCache
-	started      time.Time
-	active         atomic.Int64
-	blocked        atomic.Uint64
-	restarting     atomic.Bool
-	draining       atomic.Bool
-	closing        atomic.Bool
-	http3Active    atomic.Bool
-	publicPortal   atomic.Bool
-	watchSyncLast atomic.Int64
-	watchSyncBusy atomic.Bool
-	rewriteSem    chan struct{}
+	cfg             Config
+	signer          Signer
+	signerState     atomic.Pointer[Signer]
+	resolver        *safeResolver
+	proxy           *httputil.ReverseProxy
+	transport       *dynamicTransport
+	telemetry       *telemetryStore
+	embyHealth      *embyHealthMonitor
+	admin           *adminServer
+	telegram        *telegramReporter
+	turnstile       *turnstileManager
+	backups         *backupManager
+	geo             *geoTracker
+	updates         *updateManager
+	runtime         *runtimeConfigManager
+	cloudflare      *cloudflareDNSManager
+	axisnow         *axisnowDNSManager
+	cluster         *clusterController
+	agent           *agentClient
+	limiter         *requestLimiter
+	bandwidth       *bandwidthLimiter
+	quota           *domainQuotaManager
+	meter           *rateMeter
+	connections     *connectionTracker
+	playback        *playbackTracker
+	imageCache      *imageEdgeCache
+	started         time.Time
+	active          atomic.Int64
+	blocked         atomic.Uint64
+	restarting      atomic.Bool
+	draining        atomic.Bool
+	closing         atomic.Bool
+	http3Active     atomic.Bool
+	publicPortal    atomic.Bool
+	watchSyncLast   atomic.Int64
+	watchSyncBusy   atomic.Bool
+	rewriteSem      chan struct{}
 	policy          atomic.Pointer[proxyPolicy]
 	runtimeState    atomic.Pointer[runtimeSnapshot]
 	ipCountries     atomic.Pointer[map[string]string]
 	ipRegions       atomic.Pointer[map[string]string]
 	assignedDomains atomic.Pointer[[]agentDomainRuntime]
 	globalWAFRules  atomic.Pointer[[]*compiledWAFRule]
+	// runtimeApplyMu serializes live runtime applications. Admin saves hold it
+	// across the manager commit and the in-memory swap so concurrent saves and
+	// cluster-pushed bundles cannot interleave half-updated parameters.
+	runtimeApplyMu sync.Mutex
 }
 
 type agentDomainRuntime struct {
@@ -660,7 +668,32 @@ func (g *Gateway) newUpstreamTransport(responseTimeout time.Duration, insecureSk
 	return transport
 }
 
+// SaveRuntimeConfig performs one observable atomic runtime-config switch. It
+// holds the runtime application lock across the whole operation: validate,
+// persist, swap the manager's in-memory view, then publish the new snapshot and
+// live limiter/bandwidth/resolver/transport settings. A concurrent save therefore
+// cannot land its bytes on disk while a previous save is still being applied to
+// memory, and no request sees a mixture of two saves' limits.
+func (g *Gateway) SaveRuntimeConfig(settings runtimeSettings, onCommit func(runtimeSettingsView)) (runtimeSettingsView, error) {
+	g.runtimeApplyMu.Lock()
+	defer g.runtimeApplyMu.Unlock()
+	if g.runtime == nil {
+		return runtimeSettingsView{}, errors.New("runtime configuration unavailable")
+	}
+	return g.runtime.commitRuntimeSettings(settings, g.applyRuntimeConfigLocked, onCommit)
+}
+
+// applyRuntimeConfig applies a fully validated Config to live traffic. It shares
+// the same runtimeApplyMu as SaveRuntimeConfig, so a cluster-pushed bundle and
+// an admin save cannot interleave: the limiter, bandwidth, resolver and
+// transport always move together under one published snapshot.
 func (g *Gateway) applyRuntimeConfig(next Config) {
+	g.runtimeApplyMu.Lock()
+	defer g.runtimeApplyMu.Unlock()
+	g.applyRuntimeConfigLocked(next)
+}
+
+func (g *Gateway) applyRuntimeConfigLocked(next Config) {
 	prev := g.liveRuntime()
 	if next.PublicBaseURL == nil && g.cfg.Role != RoleAgent {
 		next.PublicBaseURL = prev.PublicBaseURL
@@ -673,6 +706,9 @@ func (g *Gateway) applyRuntimeConfig(next Config) {
 	if g.cfg.Role != RoleAgent && prev.RealIPHeader != "" {
 		snapshot.RealIPHeader = prev.RealIPHeader
 	}
+	// Publish the new policy snapshot first, then converge the live gate
+	// objects. Tightened concurrency and bandwidth caps never revoke requests
+	// already in flight; they only govern arrivals admitted after this point.
 	g.runtimeState.Store(&snapshot)
 	g.limiter.UpdateLimits(next.MaxConcurrent, next.MaxConcurrentPerIP)
 	g.bandwidth.SetLimit(next.MaxDownloadBPSPerIP)
@@ -681,6 +717,10 @@ func (g *Gateway) applyRuntimeConfig(next Config) {
 		g.imageCache.Configure(next.ImageCacheEnabled, next.ImageCacheMaxMB, next.ImageCacheTTLSeconds)
 	}
 	if g.transport != nil && next.ResponseTimeout != prev.ResponseTimeout {
+		// Swapping the transport publishes a new ResponseHeaderTimeout for
+		// requests that have not started reading headers yet. Requests already
+		// in flight hold their own RoundTrip and complete on the old transport;
+		// only its idle keep-alive connections are closed.
 		old := g.transport.Swap(g.newUpstreamTransport(next.ResponseTimeout, false))
 		if old != nil {
 			old.CloseIdleConnections()
@@ -1286,15 +1326,15 @@ func (g *Gateway) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		DialAddresses:       dialAddresses,
 		UpstreamInsecureTLS: insecureTLS,
 		PassClientIP:        &passIP,
-		DisableCache:      &disableCache,
-		DefaultUpstream:   rt.DefaultUpstream,
-		RewriteMaxBytes:   rt.RewriteMaxBytes,
-		ImageCacheKey:     imageCacheKey,
-		ImageCacheTTL:     rt.ImageCacheTTL,
-		RedirectMode:      rt.RedirectMode,
-		RedirectPatterns:  rt.RedirectPatterns,
-		PlaybackMeta:      pbMeta,
-		PlayingReportBody: playingReportBody,
+		DisableCache:        &disableCache,
+		DefaultUpstream:     rt.DefaultUpstream,
+		RewriteMaxBytes:     rt.RewriteMaxBytes,
+		ImageCacheKey:       imageCacheKey,
+		ImageCacheTTL:       rt.ImageCacheTTL,
+		RedirectMode:        rt.RedirectMode,
+		RedirectPatterns:    rt.RedirectPatterns,
+		PlaybackMeta:        pbMeta,
+		PlayingReportBody:   playingReportBody,
 	}
 
 	started := time.Now()
@@ -1905,11 +1945,11 @@ type accessResponseWriter struct {
 	flow        *connectionFlow
 	domainStats *domainTrafficCounter
 	clientIP    string
-	bandwidth *bandwidthLimiter
-	quota     *domainQuotaAccount
-	context   context.Context
-	ctrlMu    sync.Mutex
-	ctrlDone  bool
+	bandwidth   *bandwidthLimiter
+	quota       *domainQuotaAccount
+	context     context.Context
+	ctrlMu      sync.Mutex
+	ctrlDone    bool
 }
 
 func (w *accessResponseWriter) AbortWrite() {

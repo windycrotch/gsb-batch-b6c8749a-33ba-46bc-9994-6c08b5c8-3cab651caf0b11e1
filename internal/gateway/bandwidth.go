@@ -21,11 +21,16 @@ type bandwidthLimiter struct {
 	bytesPerSecond atomic.Int64
 	clients        map[string]*bandwidthReservation
 	lastCleanup    time.Time
+	// changed is closed and replaced on every SetLimit so callers sleeping in
+	// Wait wake up and re-evaluate against the new rate instead of holding a
+	// stale queued delay (notably after a limit is raised or removed).
+	changed chan struct{}
 }
 
 func newBandwidthLimiter(bytesPerSecond int64) *bandwidthLimiter {
 	limiter := &bandwidthLimiter{
 		clients: make(map[string]*bandwidthReservation),
+		changed: make(chan struct{}),
 	}
 	limiter.bytesPerSecond.Store(max(0, bytesPerSecond))
 	return limiter
@@ -44,9 +49,14 @@ func (l *bandwidthLimiter) SetLimit(bytesPerSecond int64) {
 	}
 	next := max(0, bytesPerSecond)
 	prev := l.bytesPerSecond.Swap(next)
-	if next == 0 || (prev > 0 && next > prev) {
+	// A raised or removed cap invalidates queued delays, so let every in-flight
+	// writer proceed immediately. Lowering the cap deliberately does NOT broadcast:
+	// bytes already scheduled drain at their old pace, and a write that is still
+	// queued under the old higher rate must not be accelerated by the change.
+	relaxed := next == 0 || (prev > 0 && next > prev)
+	l.mu.Lock()
+	if relaxed {
 		now := time.Now()
-		l.mu.Lock()
 		for _, reservation := range l.clients {
 			reservation.mu.Lock()
 			if reservation.next.After(now) {
@@ -54,8 +64,16 @@ func (l *bandwidthLimiter) SetLimit(bytesPerSecond int64) {
 			}
 			reservation.mu.Unlock()
 		}
-		l.mu.Unlock()
+		close(l.changed)
+		l.changed = make(chan struct{})
 	}
+	l.mu.Unlock()
+}
+
+func (l *bandwidthLimiter) changedChannel() <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.changed
 }
 
 func (l *bandwidthLimiter) Wait(ctx context.Context, client string, size int) error {
@@ -66,6 +84,10 @@ func (l *bandwidthLimiter) Wait(ctx context.Context, client string, size int) er
 	if rate <= 0 {
 		return nil
 	}
+	// Capture the change signal before scheduling the delay. If SetLimit closes
+	// the channel after this point Wait wakes immediately; if it already completed
+	// a raise or uncap, the reservation was clamped to now and delay is zero.
+	changed := l.changedChannel()
 	now := time.Now()
 	reservation := l.client(client, now)
 	reservation.mu.Lock()
@@ -86,10 +108,15 @@ func (l *bandwidthLimiter) Wait(ctx context.Context, client string, size int) er
 	if delay <= 0 {
 		return nil
 	}
+	// Watch for a limit change while queued so raising or uncapping the bandwidth
+	// lets waiting writers proceed without sleeping out the stale delay computed
+	// under the old rate.
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
+		return nil
+	case <-changed:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

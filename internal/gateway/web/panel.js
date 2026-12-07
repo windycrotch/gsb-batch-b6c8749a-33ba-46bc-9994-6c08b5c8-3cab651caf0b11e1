@@ -9924,24 +9924,31 @@
   function updateRuntimeConfigStatus(config) {
     const status = document.getElementById('runtime-config-status');
     const pending = Boolean(config.restart_pending);
+    const rolledBack = Boolean(config.rolled_back) || config.config_source === 'backup';
     const hotReload = config.hot_reload !== false;
-    status.className = `badge ${pending ? 'badge-amber' : (hotReload || config.restart_on_save) ? 'badge-emerald' : ''}`;
+    status.className = `badge ${pending ? 'badge-amber' : rolledBack ? 'badge-amber' : (hotReload || config.restart_on_save) ? 'badge-emerald' : ''}`;
     status.innerHTML = pending
       ? '<i data-lucide="rotate-cw"></i>正在重启'
-      : hotReload
-        ? '<i data-lucide="zap"></i>热重载 · 实时生效'
-        : config.restart_on_save
-          ? '<i data-lucide="badge-check"></i>保存后自动重启生效'
-          : '<i data-lucide="clock-3"></i>保存后需手动重启';
+      : rolledBack
+        ? '<i data-lucide="history"></i>已回退到最后可用配置'
+        : hotReload
+          ? '<i data-lucide="zap"></i>热重载 · 实时生效'
+          : config.restart_on_save
+            ? '<i data-lucide="badge-check"></i>保存后自动重启生效'
+            : '<i data-lucide="clock-3"></i>保存后需手动重启';
     const submitLabel = document.querySelector('#runtime-config-submit span');
     if (submitLabel) submitLabel.textContent = hotReload ? '保存并热应用' : '保存并应用配置';
     const footerHint = document.getElementById('runtime-footer-hint');
     if (footerHint) {
-      footerHint.textContent = hotReload
-        ? '所有参数支持无感热重载，保存后实时生效且不中断现有连接'
-        : config.restart_on_save
-          ? '配置保存后将自动重启服务以应用变更'
-          : '配置保存后需手动重启服务生效';
+      if (config.rolled_back || config.config_source === 'backup') {
+        footerHint.textContent = '主配置文件校验失败，当前已回退到最近一次成功保存的版本；再次保存即可覆盖并恢复。';
+      } else {
+        footerHint.textContent = hotReload
+          ? '所有参数支持无感热重载，保存后实时生效且不中断现有连接'
+          : config.restart_on_save
+            ? '配置保存后将自动重启服务以应用变更'
+            : '配置保存后需手动重启服务生效';
+      }
     }
     refreshIcons();
   }

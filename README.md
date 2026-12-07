@@ -196,7 +196,7 @@ curl https://你的域名/_gateway/health
 | `MAX_CONCURRENT_PER_IP` | `64` | 单客户端 IP 最大并发数 |
 | `MAX_DOWNLOAD_MBIT_PER_IP` | `0` | 单客户端 IP 所有连接聚合下行上限（Mbps，`0` 不限） |
 
-完整变量说明参见 [.env.example](.env.example)。面板内保存的可调配置位于 `runtime-config.json`，支持校验失败自动回滚；敏感密钥永不回传前端。
+完整变量说明参见 [.env.example](.env.example)。面板内保存的可调配置位于 `runtime-config.json`，保存是一次原子切换：只有主文件成功落盘后才会更新内存视图并热应用到后续请求，失败则保持上一份可用配置。进程重启时若主文件损坏或校验失败，会自动回退到最近一次成功保存的 `runtime-config.json.backup`，管理接口返回的当前视图会以 `config_source=backup`、`rolled_back=true` 及对应 `revision` 字段体现这次回退；敏感密钥永不回传前端。
 
 ## 接入现有反向代理
 

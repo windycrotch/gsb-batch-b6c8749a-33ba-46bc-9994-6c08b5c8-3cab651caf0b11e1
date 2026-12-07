@@ -2,6 +2,10 @@ package gateway
 
 import "sync"
 
+// requestLimiter enforces global and per-IP concurrent request caps. Live
+// requests that were already admitted are never revoked when the limits tighten;
+// a tightened cap only rejects new arrivals until enough in-flight requests
+// finish. Raising a cap immediately applies to the next arrival.
 type requestLimiter struct {
 	mu        sync.Mutex
 	global    int
