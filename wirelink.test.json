@@ -1,0 +1,22 @@
+{
+	"peers": [
+		{
+			"PublicKey": "18dCY1rwCNo4aQaWFccKFfhbqG0FGBxDkCSbyQ3awkw=",
+			"Name": "test",
+			"Trust": "Membership",
+			"AllowedIPs": [
+				"100.64.2.0/24"
+			],
+			"Endpoints": [
+				"100.64.1.1:1234"
+			]
+		},
+		{
+			"publickey": "6rxPhfwiMXp40mit6bdCytVlTCubK/qYxdo6K+liS2o="
+		},
+		{
+			"PublicKey": "vlejBUlxwt5c42bP1Y/W0QiDr0bfZR9iH+i/aanR61s=",
+			"Trust": null
+		}
+	]
+}

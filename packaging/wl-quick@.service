@@ -1,0 +1,33 @@
+[Unit]
+Description=Wirelink for %I (tied to wg-quick)
+After=wg-quick@%i.service
+Requires=wg-quick@%i.service
+PartOf=wg-quick@%i.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/wirelink --iface %I
+# if the interface isn't ready, or goes down, wirelink will likely exit
+# try to restart it so it comes back alive for when the interface comes back up,
+Restart=on-failure
+# but not too often, as the underlying errors are unlikely to resolve that fast
+RestartSec=15
+
+# lock down service permissions
+PrivateTmp=true
+ReadOnlyPaths=/
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+SecureBits=~keep-caps
+SecureBits=no-setuid-fixup no-setuid-fixup-locked keep-caps-locked
+# for some reason specifying these on separate lines makes things work
+# where they don't when combined esp. with the prior line?
+SecureBits=noroot
+SecureBits=noroot-locked
+
+# workaround https://github.com/golang/go/issues/37436
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
+WantedBy=wg-quick@%i.service

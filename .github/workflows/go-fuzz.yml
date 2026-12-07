@@ -1,0 +1,29 @@
+name: Go Fuzz
+on: [push]
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+jobs:
+  fuzz:
+    name: fuzz
+    strategy:
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 20
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.work
+        id: go
+
+      - name: Get tags to make version.go
+        run: |
+          go tool mage deepen
+
+      - name: Run fuzz tests
+        run: go tool mage test:fuzz
