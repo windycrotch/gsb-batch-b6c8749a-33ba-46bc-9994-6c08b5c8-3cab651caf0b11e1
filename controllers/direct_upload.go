@@ -25,7 +25,6 @@ import (
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/google/uuid"
-	"github.com/hibiken/asynq"
 )
 
 const (
@@ -281,7 +280,7 @@ func cleanupAbandonedUpload(db *sql.DB, videoID string, cutoff time.Time) error 
 	return nil
 }
 
-func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, queueClient *asynq.Client) {
+func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, dispatcher *queueing.Dispatcher) {
 	path := strings.TrimSuffix(r.URL.Path, "/")
 	videoID := strings.TrimSuffix(strings.TrimPrefix(path, "/video/"), "/complete")
 	user, err := utils.GetUserFromRequest(r)
@@ -301,9 +300,12 @@ func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, que
 		return
 	}
 	if currentStatus != types.UploadPending {
-		if currentStatus == types.UploadedOnServer {
-			if err := enqueueVideoProcessing(r.Context(), queueClient, videoID); err != nil {
-				logger.Log.Error("failed to enqueue video processing retry", "video_id", videoID, "error", err)
+		// Retried confirmation. Only a video that is still waiting for
+		// processing may be (re)queued; a video that already reached a terminal
+		// state must never be pulled back into processing.
+		if currentStatus.ProcessingPending() {
+			if err := ensureVideoProcessingQueued(r.Context(), dispatcher, videoID); err != nil {
+				logger.Log.Error("failed to enqueue video processing on confirmation retry", "video_id", videoID, "error", err)
 				utils.SendError(w, http.StatusServiceUnavailable, "Video was uploaded but processing could not be queued")
 				return
 			}
@@ -327,9 +329,19 @@ func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, que
 	var expectedSize int64
 	err = db.QueryRow(`SELECT title,source_file_key,source_file_size,source_upload_id FROM videos WHERE video_id=$1 AND user_id=$2 AND status=$3 AND delete_flag=0`, videoID, user.ID, types.UploadPending).Scan(&title, &key, &expectedSize, &uploadID)
 	if err == sql.ErrNoRows {
+		// The row advanced between the status check and the lock (or a
+		// concurrent confirmation won). Re-check and, if it is still pending
+		// processing, make sure it really is queued before answering.
 		var status types.VideoStatus
 		advancedErr := db.QueryRow(`SELECT status FROM videos WHERE video_id=$1 AND user_id=$2 AND delete_flag=0`, videoID, user.ID).Scan(&status)
 		if advancedErr == nil {
+			if status.ProcessingPending() {
+				if queueErr := ensureVideoProcessingQueued(r.Context(), dispatcher, videoID); queueErr != nil {
+					logger.Log.Error("failed to re-enqueue video processing after concurrent confirmation", "video_id", videoID, "error", queueErr)
+					utils.SendError(w, http.StatusServiceUnavailable, "Video was uploaded but processing could not be queued")
+					return
+				}
+			}
 			if status != types.UploadPending {
 				writeUploadAccepted(w)
 			} else {
@@ -447,7 +459,7 @@ func CompleteVideoUpload(w http.ResponseWriter, r *http.Request, db *sql.DB, que
 		utils.SendError(w, http.StatusConflict, "Upload has already been confirmed")
 		return
 	}
-	if err := enqueueVideoProcessing(r.Context(), queueClient, videoID); err != nil {
+	if err := ensureVideoProcessingQueued(r.Context(), dispatcher, videoID); err != nil {
 		logger.Log.Error("failed to enqueue video processing", "video_id", videoID, "error", err)
 		utils.SendError(w, http.StatusServiceUnavailable, "Upload was confirmed but processing could not be queued; retry this request")
 		return
@@ -460,19 +472,7 @@ func writeUploadAccepted(w http.ResponseWriter) {
 	_, _ = w.Write([]byte("Video upload confirmed and processing started"))
 }
 
-func enqueueVideoProcessing(ctx context.Context, client *asynq.Client, videoID string) error {
-	task, err := queueing.NewProcessVideoTask(videoID)
-	if err != nil {
-		return err
-	}
-	_, err = client.EnqueueContext(ctx, task, queueing.ProcessVideoTaskOptions(
-		config.AppConfig.VideoTaskMaxRetries,
-		config.AppConfig.VideoTaskTimeout,
-		config.AppConfig.VideoTaskRetention,
-		config.AppConfig.VideoTaskUniqueTTL,
-	)...)
-	if errors.Is(err, asynq.ErrDuplicateTask) {
-		return nil
-	}
+func ensureVideoProcessingQueued(ctx context.Context, dispatcher *queueing.Dispatcher, videoID string) error {
+	_, err := dispatcher.EnsureEnqueued(ctx, videoID)
 	return err
 }

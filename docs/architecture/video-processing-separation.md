@@ -100,6 +100,31 @@ PostgreSQL remains the durable status record. The Redis Stream transports status
 - Shutdown: stop accepting HTTP work, close Asynq client, and let the worker finish or safely retry in-flight work within a configured grace period.
 - Deletion during processing: retain the PostgreSQL advisory lock and active-row checks. Cross-process cancellation by the in-memory cancel map is not available to the API; the existing DB deletion coordination must remain the correctness mechanism, or a Redis cancellation signal must be added if prompt cancellation is required.
 
+### How the implemented enqueue lifecycle stays recoverable
+
+- A deterministic Asynq task ID per video (`video-process-<video_id>`) makes
+  duplicate submissions no-ops. Asynq's unique-lock option is not used: its lock
+  is released only when a task completes normally, so an archived task would keep
+  a video blocked for the whole TTL.
+- `videos.processing_enqueued_at` records a successful queue handoff. A pending
+  video with a NULL marker is "uploaded but not enqueued" and can be re-submitted
+  by a confirmation retry or the background reconciler.
+- `queueing.Dispatcher.EnsureEnqueued` is the single submission path. If a
+  leftover task is archived or completed, it is replaced, but only after re-checking
+  that the video is still pending and not deleted. A video in `ProcessingCompleted`
+  or `ProcessingFailed` is never re-queued.
+- Cancellation or timeout is a transient exit, not an outcome. The worker keeps
+  the video at `UploadedOnServer` and clears the enqueue marker so the reconciler
+  can schedule it again; only an exhausted retry budget records
+  `ProcessingFailed`.
+- Status writes and their outbox event commit in one transaction. The outbox relay
+  publishes to Redis Streams before marking the row published, so a crash produces
+  at most a duplicate, never a silent loss.
+- Congested SSE channels are retried for a bounded time and, if still full, the
+  stream entry is left pending for reclaim instead of being dropped. The database
+  and list/detail endpoints remain the authoritative status; the push only
+  accelerates visibility.
+
 ## Implementation sequence
 
 1. Add Redis configuration and Compose service, persistent storage and health check; add the Asynq dependency, task package, and Asynqmon monitoring UI service.

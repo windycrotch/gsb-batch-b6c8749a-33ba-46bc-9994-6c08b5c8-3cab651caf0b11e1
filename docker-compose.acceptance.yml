@@ -1,0 +1,141 @@
+# Local acceptance stack for the upload -> process -> status-push lifecycle.
+# Run via scripts/run_acceptance.sh, which builds the binaries into
+# .acceptance/bin, generates the TLS certificate and applies the migrations.
+#
+# The API login cookie is Secure, so all client traffic goes through the TLS
+# proxy on https://127.0.0.1:8443, exactly like a browser on HTTPS. The worker
+# and the fake S3 store talk to each other over the Compose network.
+#
+# Container names are fixed: scripts/run_acceptance.sh issues `container pause`
+# / `container restart` against them to inject queue and worker faults.
+services:
+  dekho-eval-postgres:
+    container_name: dekho-eval-postgres
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: dekho
+      POSTGRES_PASSWORD: dekho
+      POSTGRES_DB: dekho
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dekho -d dekho -h 127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  dekho-eval-redis:
+    container_name: dekho-eval-redis
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  dekho-eval-s3:
+    container_name: dekho-eval-s3
+    image: dekho-eval
+    working_dir: /app
+    command: ["/app/.acceptance/bin/fakes3", "-addr", "0.0.0.0:9000"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:9000/healthz || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    ports:
+      - "127.0.0.1:9000:9000"
+
+  dekho-eval-api:
+    container_name: dekho-eval-api
+    image: dekho-eval
+    working_dir: /app
+    command: ["/app/.acceptance/bin/dekho-api"]
+    environment: &client-env
+      ROOT_PATH: /tmp/dekho-api
+      PORT: "8000"
+      ADDR: "0.0.0.0"
+      API_INSTANCE_ID: "api-eval"
+      JWT_SECRET_KEY: "acceptance-jwt-secret"
+      FILE_SIZE_LIMIT: "67108864"
+      # The API reaches the fake store by its Compose service name.
+      APPWRITE_S3_ENDPOINT: "http://dekho-eval-s3:9000"
+      APPWRITE_PROJECT_ID: "fake-project"
+      APPWRITE_KEY: "fake-key"
+      APPWRITE_S3_REGION: "auto"
+      BUCKET_ID: "dekho-bucket"
+      DB_HOST: dekho-eval-postgres
+      DB_PORT: "5432"
+      DB_USER: dekho
+      DB_PASSWORD: dekho
+      DB_NAME: dekho
+      SSL_MODE: disable
+      REDIS_ADDR: "dekho-eval-redis:6379"
+      REDIS_DB: "0"
+      VIDEO_TASK_MAX_RETRIES: "3"
+      VIDEO_TASK_TIMEOUT: "30m"
+      VIDEO_TASK_RETENTION: "1h"
+      DEBUG: "true"
+    depends_on:
+      dekho-eval-postgres:
+        condition: service_healthy
+      dekho-eval-redis:
+        condition: service_healthy
+      dekho-eval-s3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:8000/healthz || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  dekho-eval-worker:
+    container_name: dekho-eval-worker
+    image: dekho-eval
+    working_dir: /app
+    command: ["/app/.acceptance/bin/dekho-worker"]
+    environment:
+      ROOT_PATH: /tmp/dekho-worker
+      WORKER_HEALTH_PORT: "8082"
+      WORKER_CONCURRENCY: "2"
+      APPWRITE_S3_ENDPOINT: "http://dekho-eval-s3:9000"
+      APPWRITE_PROJECT_ID: "fake-project"
+      APPWRITE_KEY: "fake-key"
+      APPWRITE_S3_REGION: "auto"
+      BUCKET_ID: "dekho-bucket"
+      DB_HOST: dekho-eval-postgres
+      DB_PORT: "5432"
+      DB_USER: dekho
+      DB_PASSWORD: dekho
+      DB_NAME: dekho
+      SSL_MODE: disable
+      REDIS_ADDR: "dekho-eval-redis:6379"
+      REDIS_DB: "0"
+      VIDEO_TASK_MAX_RETRIES: "3"
+      VIDEO_TASK_TIMEOUT: "30m"
+      VIDEO_TASK_RETENTION: "1h"
+      DEBUG: "true"
+    depends_on:
+      dekho-eval-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:8082/healthz || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  dekho-eval-tls:
+    container_name: dekho-eval-tls
+    image: dekho-eval
+    working_dir: /app
+    command: ["/app/.acceptance/bin/tlsproxy", "-cert", "/tls/server.crt", "-key", "/tls/server.key", "-upstream", "dekho-eval-api:8000", "-listen", ":8443"]
+    volumes:
+      - "./.acceptance/tls:/tls:ro"
+    ports:
+      - "127.0.0.1:8443:8443"
+    depends_on:
+      dekho-eval-api:
+        condition: service_healthy

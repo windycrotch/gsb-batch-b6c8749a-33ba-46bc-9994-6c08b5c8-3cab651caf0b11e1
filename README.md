@@ -26,7 +26,7 @@ Dekho is a research and study project aimed at understanding and learning about 
   - Uploads not completed within 24 hours are automatically removed, including their multipart data and any source object. Cleanup runs every 15 minutes while the server is running.
   - Video processing runs in a separate worker service. The API enqueues work through Asynq on Redis; processing status is saved in PostgreSQL and relayed through Redis Streams to the API's SSE endpoint.
 - Docker Compose starts Redis with persistent storage and a read-only Asynqmon UI at `http://localhost:8081` (configurable with `ASYNQMON_PORT`). The local dashboard uses HTTP Basic Auth with `ASYNQMON_USER` and `ASYNQMON_PASSWORD` from `.env` (the `.env.docker` example uses `admin` / `local-dev-only`). Successfully completed video tasks are retained in Redis for 24 hours so they remain visible in Asynqmon. Asynq's default successful-task retention is zero, which deletes tasks on completion. The UI binds to localhost by default; for hosted deployments, expose it only through an authenticated access path.
-- Asynq task settings are configurable in `.env`: `VIDEO_TASK_MAX_RETRIES` (default `5`), `VIDEO_TASK_TIMEOUT` (`6h`), `VIDEO_TASK_RETENTION` (`24h`), `VIDEO_TASK_UNIQUE_TTL` (`24h`), `WORKER_CONCURRENCY` (`2`), and `WORKER_SHUTDOWN_TIMEOUT` (`2m`). Use Go duration syntax for duration values; set retention to `0s` to remove completed tasks immediately or unique TTL to `0s` to disable enqueue deduplication. Asynqmon is the monitoring UI; retries, processing timeouts, and task retention are Asynq settings.
+- Asynq task settings are configurable in `.env`: `VIDEO_TASK_MAX_RETRIES` (default `5`), `VIDEO_TASK_TIMEOUT` (`6h`), `VIDEO_TASK_RETENTION` (`24h`), `WORKER_CONCURRENCY` (`2`), and `WORKER_SHUTDOWN_TIMEOUT` (`2m`). Use Go duration syntax for duration values; set retention to `0s` to remove completed tasks immediately. Enqueue deduplication is handled by a deterministic task ID per video rather than Asynq's uniqueness lock, so videos whose task was archived (timeout, lost worker) can be scheduled again. Asynqmon is the monitoring UI; retries, processing timeouts, and task retention are Asynq settings.
 
 ### Render POC deployment
 
@@ -77,6 +77,16 @@ Asynqmon is read-only and protected by HTTP Basic Auth (`ASYNQMON_USER` and `ASY
 - If you just want to run the server, run: `make start`
 - To start a worker locally, run: `make start-worker`.
 - If you just want to clean up, run: `make clean`
+
+### End-to-end acceptance checks
+
+`scripts/run_acceptance.sh` starts a local stack (PostgreSQL, Redis, a stand-in
+S3 store, the API, the worker, and an HTTPS terminator) and drives the real
+upload -> enqueue -> process -> status-push lifecycle. It covers normal
+completion, retrying a confirmation whose enqueue failed, rescheduling after a
+cancelled task, pushing status when a client is and is not connected, and
+startup compensation for a video left pending-but-not-queued across a restart.
+See [docs/acceptance-testing.md](docs/acceptance-testing.md).
 
 ## Technologies Used
 

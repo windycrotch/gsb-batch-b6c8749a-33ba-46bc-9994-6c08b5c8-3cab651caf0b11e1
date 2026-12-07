@@ -42,7 +42,6 @@ type Config struct {
 	VideoTaskMaxRetries    int
 	VideoTaskTimeout       time.Duration
 	VideoTaskRetention     time.Duration
-	VideoTaskUniqueTTL     time.Duration
 	WorkerConcurrency      int
 	WorkerShutdownTimeout  time.Duration
 	Port                   string
@@ -141,13 +140,6 @@ func LoadConfig(envFile string) error {
 	if err != nil {
 		return err
 	}
-	videoTaskUniqueTTL, err := parseDurationEnv("VIDEO_TASK_UNIQUE_TTL", 24*time.Hour, true)
-	if err != nil {
-		return err
-	}
-	if videoTaskUniqueTTL > 0 && videoTaskUniqueTTL < time.Second {
-		return fmt.Errorf("VIDEO_TASK_UNIQUE_TTL must be at least 1s when enabled")
-	}
 	workerShutdownTimeout, err := parseDurationEnv("WORKER_SHUTDOWN_TIMEOUT", 2*time.Minute, false)
 	if err != nil {
 		return err
@@ -174,7 +166,6 @@ func LoadConfig(envFile string) error {
 		VideoTaskMaxRetries:    videoTaskMaxRetries,
 		VideoTaskTimeout:       videoTaskTimeout,
 		VideoTaskRetention:     videoTaskRetention,
-		VideoTaskUniqueTTL:     videoTaskUniqueTTL,
 		WorkerConcurrency:      workerConcurrency,
 		WorkerShutdownTimeout:  workerShutdownTimeout,
 		Port:                   os.Getenv("PORT"),

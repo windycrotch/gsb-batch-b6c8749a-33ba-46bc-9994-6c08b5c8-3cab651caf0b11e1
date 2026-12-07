@@ -1,0 +1,24 @@
+# Builds the acceptance stack image. It is identical to the production toolchain
+# (Go + ffmpeg) and additionally compiles the worker-side test tools into
+# /app/.acceptance/bin so they run inside the Linux containers. The host-side
+# driver and certificate generator are run with `go run` by
+# scripts/run_acceptance.sh and are not baked in.
+FROM docker.m.daocloud.io/library/golang:1.27-bookworm
+
+WORKDIR /app
+
+COPY go.mod go.sum ./
+RUN GOPROXY=https://goproxy.cn,direct go mod download
+
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -y update \
+    && apt-get -y install ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY ./ ./
+RUN mkdir -p .acceptance/bin \
+    && CGO_ENABLED=0 go build -o .acceptance/bin/dekho-api . \
+    && CGO_ENABLED=0 go build -o .acceptance/bin/dekho-worker ./cmd/worker \
+    && CGO_ENABLED=0 go build -o .acceptance/bin/fakes3 ./testtools/fakes3 \
+    && CGO_ENABLED=0 go build -o .acceptance/bin/migrateup ./testtools/migrateup \
+    && CGO_ENABLED=0 go build -o .acceptance/bin/tlsproxy ./testtools/tlsproxy

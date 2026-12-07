@@ -191,6 +191,13 @@ const (
 	ProcessingCompleted VideoStatus = 2
 )
 
+// ProcessingPending reports whether a video is still waiting to be processed.
+// Every other status is either an upload-in-progress state or a final
+// processing outcome, so only a pending video may be (re)queued.
+func (s VideoStatus) ProcessingPending() bool {
+	return s == UploadedOnServer
+}
+
 type SSEType struct {
 	ID        string        `json:"id,omitempty"`
 	Event     string        `json:"event"`

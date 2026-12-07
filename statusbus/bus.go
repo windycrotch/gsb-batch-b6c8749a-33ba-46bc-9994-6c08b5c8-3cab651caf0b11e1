@@ -24,6 +24,12 @@ import (
 const (
 	StreamName  = "dekho:events:video-status:v1"
 	StreamGroup = "dekho-api"
+
+	// statusDeliveryAttempts bounds how often one stream entry is retried
+	// against congested SSE channels before it is left pending for reclaim.
+	statusDeliveryAttempts = 5
+	statusDeliveryBackoff  = 100 * time.Millisecond
+	statusDeliveryTimeout  = 30 * time.Second
 )
 
 type Bus struct {
@@ -306,38 +312,70 @@ func (b *Bus) consume(ctx context.Context) {
 
 func (b *Bus) handleMessages(ctx context.Context, messages []redis.XMessage) {
 	for _, message := range messages {
-		eventType, _ := message.Values["event"].(string)
-		userID, _ := message.Values["user_id"].(string)
-		payload, _ := message.Values["data"].(string)
-		accepted := true
-		var delivered <-chan struct{}
-		if eventType == "video_status" && userID != "" && json.Valid([]byte(payload)) {
-			var data any
-			if err := json.Unmarshal([]byte(payload), &data); err != nil {
-				slog.Error("invalid video status event payload", "stream_id", message.ID, "error", err)
-			} else {
-				eventID, _ := message.Values["event_id"].(string)
-				delivered, accepted = shared.QueueEventToUserByID(userID, eventType, eventID, data)
-			}
-		}
-		if !accepted {
-			continue
-		}
-		if delivered != nil {
-			select {
-			case <-delivered:
-			case <-ctx.Done():
-				return
-			case <-time.After(30 * time.Second):
-				continue
-			}
-		}
-		if err := b.redis.XAck(ctx, StreamName, b.group, message.ID).Err(); err != nil {
-			slog.Error("failed acknowledging status stream event", "stream_id", message.ID, "error", err)
+		if !b.handleMessage(ctx, message) {
+			// Stop this batch when the consumer is stopping; messages that were
+			// not acknowledged stay pending and are reclaimed later.
+			return
 		}
 	}
 	if err := b.trimAcknowledged(ctx); err != nil {
 		slog.Error("failed trimming acknowledged status events", "error", err)
+	}
+}
+
+// handleMessage forwards one status event to the local SSE sessions and
+// acknowledges the stream entry only after delivery was accepted. It returns
+// false when the consumer is stopping.
+func (b *Bus) handleMessage(ctx context.Context, message redis.XMessage) bool {
+	eventType, _ := message.Values["event"].(string)
+	userID, _ := message.Values["user_id"].(string)
+	payload, _ := message.Values["data"].(string)
+	if eventType != "video_status" || userID == "" || !json.Valid([]byte(payload)) {
+		b.ack(ctx, message.ID)
+		return true
+	}
+	var data any
+	if err := json.Unmarshal([]byte(payload), &data); err != nil {
+		slog.Error("invalid video status event payload", "stream_id", message.ID, "error", err)
+		b.ack(ctx, message.ID)
+		return true
+	}
+	eventID, _ := message.Values["event_id"].(string)
+
+	// A congested SSE channel must not permanently swallow the terminal
+	// status. Retry with a short backoff; if delivery still cannot be accepted,
+	// leave the entry pending in the stream so the periodic reclaim pass picks
+	// it up again. Browsers also re-read the authoritative status from the API
+	// on load, so a delayed push only reduces latency.
+	for attempt := 0; attempt < statusDeliveryAttempts; attempt++ {
+		delivered, accepted := shared.QueueEventToUserByID(userID, eventType, eventID, data)
+		if accepted {
+			if delivered != nil {
+				select {
+				case <-delivered:
+				case <-ctx.Done():
+					return false
+				case <-time.After(statusDeliveryTimeout):
+					// The session is connected but slow to write; the event is
+					// already buffered, so acknowledging is safe.
+				}
+			}
+			b.ack(ctx, message.ID)
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Duration(attempt+1) * statusDeliveryBackoff):
+		}
+	}
+	slog.Warn("deferring status event after delivery retries", "stream_id", message.ID)
+	return true
+}
+
+func (b *Bus) ack(ctx context.Context, messageID string) {
+	if err := b.redis.XAck(ctx, StreamName, b.group, messageID).Err(); err != nil {
+		slog.Error("failed acknowledging status stream event", "stream_id", messageID, "error", err)
 	}
 }
 

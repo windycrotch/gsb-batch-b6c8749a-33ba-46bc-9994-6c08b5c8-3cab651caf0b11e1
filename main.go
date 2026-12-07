@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -43,7 +41,7 @@ import (
 /video/[id]/stream/[filename] - Get The Segment of Video
 */
 
-func videoHandler(w http.ResponseWriter, r *http.Request, queueClient *asynq.Client) {
+func videoHandler(w http.ResponseWriter, r *http.Request, dispatcher *queueing.Dispatcher) {
 	path := r.URL.Path
 	method := r.Method
 	if method == http.MethodGet {
@@ -68,7 +66,7 @@ func videoHandler(w http.ResponseWriter, r *http.Request, queueClient *asynq.Cli
 		if matched, _ := regexp.MatchString(`^/video/[a-zA-Z0-9-]+/abort/?$`, path); matched {
 			controllers.AbortVideoUpload(w, r, db)
 		} else if matched, _ := regexp.MatchString(`^/video/[a-zA-Z0-9-]+/complete/?$`, path); matched {
-			controllers.CompleteVideoUpload(w, r, db, queueClient)
+			controllers.CompleteVideoUpload(w, r, db, dispatcher)
 		} else if path == "/video/" {
 			controllers.CreateVideoUpload(w, r, db)
 		} else {
@@ -332,7 +330,7 @@ func serverSentEventsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func setUpRoutes(queueClient *asynq.Client) {
+func setUpRoutes(dispatcher *queueing.Dispatcher) {
 	logger.Log.Debug("setting up routes")
 	http.HandleFunc("/healthz", shared.HealthHandler)
 	http.HandleFunc("/", utils.Chain(homePageHandler, mw.Logging))
@@ -344,7 +342,7 @@ func setUpRoutes(queueClient *asynq.Client) {
 	http.HandleFunc("/watch", utils.Chain(watchPageHandler, mw.Logging, mw.AuthRequired))
 	http.HandleFunc("/config", configHandler)
 	http.HandleFunc("/video/", utils.Chain(func(w http.ResponseWriter, r *http.Request) {
-		videoHandler(w, r, queueClient)
+		videoHandler(w, r, dispatcher)
 	}, mw.Logging, mw.AuthRequired))
 	http.HandleFunc("/server-events/", utils.Chain(serverSentEventsHandler, mw.Logging, mw.AuthRequired))
 
@@ -393,6 +391,9 @@ func main() {
 	}
 	asynqClient := asynq.NewClient(asynqRedisOptions)
 	defer asynqClient.Close()
+	asynqInspector := asynq.NewInspector(asynqRedisOptions)
+	defer asynqInspector.Close()
+	dispatcher := &queueing.Dispatcher{DB: cleanupDB, Client: asynqClient, Inspector: asynqInspector}
 	bus, err := statusbus.New(cleanupDB, redisClient)
 	if err != nil {
 		slog.Error("Failed to initialize status event bus", "error", err)
@@ -403,9 +404,9 @@ func main() {
 			logger.Log.Error("status event bus stopped", "error", err)
 		}
 	}()
-	go reconcileVideoProcessingQueue(ctx, cleanupDB, asynqClient)
+	go reconcileVideoProcessingQueue(ctx, dispatcher)
 	controllers.StartAbandonedUploadCleanup(cleanupDB)
-	setUpRoutes(asynqClient)
+	setUpRoutes(dispatcher)
 	logger.Log.Info(
 		"Dekho server is listening on",
 		"address", config.AppConfig.Addr,
@@ -429,55 +430,21 @@ func main() {
 	}
 }
 
-func reconcileVideoProcessingQueue(ctx context.Context, db *sql.DB, client *asynq.Client) {
-	enqueuePending := func() {
-		for offset := 0; ; offset += 100 {
-			rows, err := db.QueryContext(ctx, `SELECT video_id FROM videos WHERE status=$1 AND delete_flag=0 ORDER BY upload_end_time NULLS FIRST,video_id LIMIT 100 OFFSET $2`, types.UploadedOnServer, offset)
-			if err != nil {
-				logger.Log.Error("failed to find videos needing processing enqueue", "error", err)
-				return
-			}
-			count := 0
-			for rows.Next() {
-				count++
-				var videoID string
-				if err := rows.Scan(&videoID); err != nil {
-					logger.Log.Error("failed to read video needing processing enqueue", "error", err)
-					continue
-				}
-				task, err := queueing.NewProcessVideoTask(videoID)
-				if err == nil {
-					_, err = client.EnqueueContext(ctx, task, queueing.ProcessVideoTaskOptions(
-						config.AppConfig.VideoTaskMaxRetries,
-						config.AppConfig.VideoTaskTimeout,
-						config.AppConfig.VideoTaskRetention,
-						config.AppConfig.VideoTaskUniqueTTL,
-					)...)
-				}
-				if err != nil && !errors.Is(err, asynq.ErrDuplicateTask) {
-					logger.Log.Error("failed to enqueue pending video", "video_id", videoID, "error", err)
-				}
-			}
-			rowsErr := rows.Err()
-			_ = rows.Close()
-			if rowsErr != nil {
-				logger.Log.Error("failed to iterate videos needing processing enqueue", "error", rowsErr)
-				return
-			}
-			if count < 100 {
-				return
-			}
+func reconcileVideoProcessingQueue(ctx context.Context, dispatcher *queueing.Dispatcher) {
+	reconcile := func() {
+		if err := dispatcher.ReconcilePending(ctx); err != nil && ctx.Err() == nil {
+			logger.Log.Error("failed to reconcile pending video processing queue", "error", err)
 		}
 	}
-	enqueuePending()
-	ticker := time.NewTicker(time.Minute)
+	reconcile()
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			enqueuePending()
+			reconcile()
 		}
 	}
 }

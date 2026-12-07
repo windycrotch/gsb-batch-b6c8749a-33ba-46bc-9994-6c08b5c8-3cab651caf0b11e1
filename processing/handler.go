@@ -58,6 +58,10 @@ func (h *Handler) ProcessTask(ctx context.Context, task *asynq.Task) error {
 	if errors.Is(err, utils.ErrVideoProcessingLocked) {
 		return err
 	}
+	// Cancellation and timeout are transient exits, not outcomes. The video
+	// may still be pending, so keep it schedulable instead of recording a
+	// terminal failure. Asynq retries the task, and the background reconciler
+	// re-submits it if the task ends up archived.
 	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		eligible, checkErr := h.videoEligibleForProcessing(ctx, payload.VideoID)
 		if checkErr != nil {
@@ -66,6 +70,11 @@ func (h *Handler) ProcessTask(ctx context.Context, task *asynq.Task) error {
 		if !eligible {
 			return nil
 		}
+		_ = queueing.ClearEnqueueMarker(ctx, h.DB, payload.VideoID)
+		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		_ = queueing.ClearEnqueueMarker(ctx, h.DB, payload.VideoID)
 		return err
 	}
 	retryCount, retryOK := asynq.GetRetryCount(ctx)

@@ -13,3 +13,5 @@ main
 !.vscode/tasks.json
 tmp/
 .gitpod.yml
+.acceptance/
+acceptance.exe

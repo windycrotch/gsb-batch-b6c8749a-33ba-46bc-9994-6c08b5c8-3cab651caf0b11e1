@@ -92,8 +92,6 @@ services:
         value: "5"
       - key: VIDEO_TASK_RETENTION
         value: 24h
-      - key: VIDEO_TASK_UNIQUE_TTL
-        value: 24h
 
   # Temporarily disabled to stay within the free web-service limit.
   # - type: web
