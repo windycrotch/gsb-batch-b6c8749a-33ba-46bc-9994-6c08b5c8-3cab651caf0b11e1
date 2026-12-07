@@ -1448,17 +1448,22 @@ func TestDeleteCache_UsesGenerateRedisKey(t *testing.T) {
 		t.Errorf("Expected no error, got %v", err)
 	}
 
-	// Verify both ONU info key and serial list key are deleted
+	// Verify all THREE board/pon caches the read path writes are deleted:
+	// ONU-info list, serial list and the empty-ONU-id list.
 	expectedInfoKey := GenerateRedisKey(RedisKeyTypeONUInfo, 1, 1)
 	expectedSerialKey := fmt.Sprintf("board_%d_pon_%d_serial_list", 1, 1)
-	if len(capturedKeys) != 2 {
-		t.Errorf("Expected 2 delete calls, got %d", len(capturedKeys))
+	expectedEmptyKey := GenerateRedisKey(RedisKeyTypeEmptyOnuID, 1, 1)
+	if len(capturedKeys) != 3 {
+		t.Errorf("Expected 3 delete calls, got %d (%v)", len(capturedKeys), capturedKeys)
 	} else {
 		if capturedKeys[0] != expectedInfoKey {
 			t.Errorf("Expected first Redis key to be %s, got %s", expectedInfoKey, capturedKeys[0])
 		}
 		if capturedKeys[1] != expectedSerialKey {
 			t.Errorf("Expected second Redis key to be %s, got %s", expectedSerialKey, capturedKeys[1])
+		}
+		if capturedKeys[2] != expectedEmptyKey {
+			t.Errorf("Expected third Redis key to be %s, got %s", expectedEmptyKey, capturedKeys[2])
 		}
 	}
 }
@@ -1489,8 +1494,9 @@ func TestDeleteCache_NamespacesKeyForNamedOLT(t *testing.T) {
 
 	wantInfo := "olt_c300_" + GenerateRedisKey(RedisKeyTypeONUInfo, 1, 1)
 	wantSerial := "olt_c300_board_1_pon_1_serial_list"
-	if len(capturedKeys) != 2 || capturedKeys[0] != wantInfo || capturedKeys[1] != wantSerial {
-		t.Errorf("named-OLT purge deleted %v, want [%s %s]", capturedKeys, wantInfo, wantSerial)
+	wantEmpty := "olt_c300_" + GenerateRedisKey(RedisKeyTypeEmptyOnuID, 1, 1)
+	if len(capturedKeys) != 3 || capturedKeys[0] != wantInfo || capturedKeys[1] != wantSerial || capturedKeys[2] != wantEmpty {
+		t.Errorf("named-OLT purge deleted %v, want [%s %s %s]", capturedKeys, wantInfo, wantSerial, wantEmpty)
 	}
 }
 
@@ -2347,7 +2353,10 @@ func TestGetEmptyOnuID_FromCache(t *testing.T) {
 	}
 }
 
-// Test GetEmptyOnuID when Redis save fails
+// Test GetEmptyOnuID when Redis save fails. The SNMP walk already produced a
+// valid vacancy list, so — like the ONU-info and serial-list read paths — a
+// cache-write failure must be logged and swallowed rather than turning the
+// successful read into an error. The next read simply re-queries SNMP.
 func TestGetEmptyOnuID_RedisSaveError(t *testing.T) {
 	cfg := &config.Config{
 		OltCfg: config.OltConfig{
@@ -2380,11 +2389,14 @@ func TestGetEmptyOnuID_RedisSaveError(t *testing.T) {
 
 	usecase := NewOnuUsecase(snmpRepo, redisRepo, cfg)
 	ctx := context.Background()
-	_, err := usecase.GetEmptyOnuID(ctx, 1, 1)
+	result, err := usecase.GetEmptyOnuID(ctx, 1, 1)
 
-	// The function returns error when Redis save fails
-	if err == nil {
-		t.Error("Expected error when Redis save fails")
+	// Best-effort cache write: the read still succeeds with the live data.
+	if err != nil {
+		t.Errorf("Expected no error when the cache write fails (best-effort), got %v", err)
+	}
+	if len(result) != MaxOnuIDPerPon-1 {
+		t.Errorf("Expected the live vacancy list (%d ids), got %d", MaxOnuIDPerPon-1, len(result))
 	}
 }
 
@@ -3342,18 +3354,24 @@ func TestInvalidateONUCache(t *testing.T) {
 	if err != nil {
 		t.Errorf("Expected no error, got %v", err)
 	}
-	// detail + board/PON ONU-info + serial-list (onu_id_sn) caches.
-	if len(deletedKeys) != 3 {
-		t.Errorf("Expected 3 delete calls, got %d", len(deletedKeys))
+	// detail + board/PON ONU-info + serial-list + empty-onu-id caches.
+	if len(deletedKeys) != 4 {
+		t.Errorf("Expected 4 delete calls, got %d (%v)", len(deletedKeys), deletedKeys)
 	}
-	var sawSerial bool
+	var sawSerial, sawEmpty bool
 	for _, k := range deletedKeys {
 		if strings.Contains(k, "serial_list") {
 			sawSerial = true
 		}
+		if strings.Contains(k, "empty_onu_id") {
+			sawEmpty = true
+		}
 	}
 	if !sawSerial {
 		t.Errorf("Expected the serial_list cache key to be invalidated, got %v", deletedKeys)
+	}
+	if !sawEmpty {
+		t.Errorf("Expected the empty_onu_id cache key to be invalidated, got %v", deletedKeys)
 	}
 }
 
