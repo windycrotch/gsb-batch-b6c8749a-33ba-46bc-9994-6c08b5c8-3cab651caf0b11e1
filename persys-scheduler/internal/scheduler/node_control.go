@@ -358,6 +358,21 @@ func workloadTypeCapabilityNeedsUpdate(node models.Node, want string) bool {
 }
 
 func (s *Scheduler) markNodeNotReady(nodeID, reason, source string) error {
+	// A node entering NotReady is no longer a placement target, so any
+	// in-flight reservation attributed to it is meaningless. Clear those
+	// first and unconditionally — this is memory-only convergence, so it is
+	// allowed (and correct) even if the persistent NotReady write below is
+	// refused because the control plane is frozen. Doing it up front also
+	// covers the no-op fast path (already NotReady with a matching reason)
+	// and keeps a stale commitment from leaking into the node's next
+	// incarnation if it reconnects/re-registers.
+	if cleared := s.releasePlacementOnNode(nodeID); cleared > 0 {
+		nodeLogger.WithFields(logrus.Fields{
+			"node_id":              nodeID,
+			"reservations_cleared": cleared,
+		}).Info("cleared in-flight reservations for NotReady node")
+	}
+
 	if err := s.requireWritable(); err != nil {
 		return err
 	}

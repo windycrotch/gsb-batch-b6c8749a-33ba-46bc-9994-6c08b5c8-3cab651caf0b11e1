@@ -88,6 +88,18 @@ func (s *Scheduler) watchNodesOnce(ctx context.Context) error {
 		// in the cache either.
 		s.cacheNodes = fresh
 	})
+	// Reservations for nodes that vanished during a watch outage (their
+	// delete events were missed) would otherwise linger in memory until
+	// their TTL expired. Converge them now that we have the authoritative
+	// node set back. Kept outside the cache lock so the two mutexes are
+	// never held nested.
+	s.pendingMu.Lock()
+	for reservedNode := range s.pendingReservations {
+		if _, present := fresh[reservedNode]; !present {
+			s.releasePlacementOnNodeLocked(reservedNode)
+		}
+	}
+	s.pendingMu.Unlock()
 	s.nodeCacheReady.Store(true)
 	nodeWatchLogger.WithField("node_count", len(fresh)).Debug("node cache resynced")
 
@@ -112,6 +124,10 @@ func (s *Scheduler) watchNodesOnce(ctx context.Context) error {
 				s.cacheNode(node)
 			case clientv3.EventTypeDelete:
 				s.withCacheLock(func() { delete(s.cacheNodes, nodeID) })
+				// A node removed out-of-band (not via DeleteNode) must not
+				// keep in-flight reservations alive in memory: drop them so a
+				// later re-registration under the same ID starts clean.
+				s.releasePlacementOnNode(nodeID)
 			}
 		}
 	}

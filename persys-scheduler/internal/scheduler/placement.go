@@ -21,12 +21,17 @@ const (
 	placementWeightSpread = 0.2
 
 	// pendingReservationTTL bounds how long an in-flight placement
-	// reservation (see below) is counted against a node before it's
-	// treated as stale and dropped. Chosen as a multiple of a typical
-	// heartbeat interval so a reservation reliably outlives the window
-	// where the node's own reported AvailableCPU/AvailableMemory hasn't
-	// caught up yet, without leaking indefinitely if a workload's status
-	// updates are delayed or lost.
+	// reservation (see below) is counted against a node. Reservations are
+	// now released as soon as the workload's real lifecycle says they are
+	// no longer needed — confirmed Running, Failed, deleted, or relocated —
+	// and whenever the owning node goes away or re-registers. The TTL is a
+	// fallback, not the primary release path: it's the last line of defence
+	// if that confirmation never arrives (lost heartbeat, agent wedged,
+	// scheduler restarted mid-placement). It's chosen as a multiple of a
+	// typical heartbeat interval so a reservation reliably outlives the
+	// window where the node's own reported AvailableCPU/AvailableMemory
+	// hasn't caught up yet, without leaking indefinitely when confirmation
+	// is lost.
 	pendingReservationTTL = 90 * time.Second
 )
 
@@ -39,9 +44,30 @@ type pendingReservation struct {
 	expiresAt time.Time
 }
 
+// reservationTotals is the sum of live reservations for one node.
+type reservationTotals struct {
+	cpu    float64
+	memory float64
+}
+
+// reservationReleasesStatus reports whether a scheduler-visible workload
+// status means the workload is no longer in the "just assigned, waiting
+// for the node's heartbeat to catch up" window, so its in-flight
+// reservation should be dropped. "Scheduled"/"Pending"/"RetryPending" and
+// similar transitional states deliberately do NOT release: the work may
+// still be materializing on the node, which is exactly what the
+// reservation exists to cover.
+func reservationReleasesStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "running", "failed", "completed", "stopped", "deleted":
+		return true
+	default:
+		return false
+	}
+}
+
 // reservePlacement records that workloadID has just been assigned to
-// nodeID, committing the given CPU/memory. Called from assignWorkload
-// immediately after a successful assignment.
+// nodeID, committing the given CPU/memory.
 //
 // This exists because node.AvailableCPU/AvailableMemory are only updated
 // by that node's own heartbeat, which lags behind an assignment decision.
@@ -50,19 +76,45 @@ type pendingReservation struct {
 // and active-active mode can have multiple scheduler replicas placing
 // workloads at the same time — can all read the same stale "available"
 // numbers and independently pick the same node, oversubscribing it before
-// any of their heartbeats catch up. Reservations are advisory (they adjust
-// scoring, not a hard admission-control gate) and self-expire via
-// pendingReservationTTL rather than needing an explicit clear on heartbeat
-// confirmation, trading a little scoring precision for not having to hook
-// into every workload-status-confirmation path.
+// any of their heartbeats catch up.
+//
+// A reservation is keyed both by node and by workload: at most one
+// reservation exists per workload, and re-reserving a workload on a
+// different node relocates it rather than double-counting. That single
+// per-workload entry is what makes releasePlacement(workloadID) trivially
+// correct regardless of which node the workload currently claims.
 func (s *Scheduler) reservePlacement(nodeID, workloadID string, cpu float64, memory float64) {
-	if strings.TrimSpace(nodeID) == "" || strings.TrimSpace(workloadID) == "" {
-		return
-	}
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
+	s.reservePlacementLocked(nodeID, workloadID, cpu, memory, time.Now())
+}
+
+// reservePlacementLocked is reservePlacement without taking pendingMu.
+// Callers that need to observe reservations and record a new one as a
+// single atomic step (a placement decision) hold pendingMu themselves and
+// call this directly, so no concurrent placement or cleanup can mutate
+// the reservation set between the scoring snapshot and the claim.
+func (s *Scheduler) reservePlacementLocked(nodeID, workloadID string, cpu float64, memory float64, now time.Time) {
+	nodeID = strings.TrimSpace(nodeID)
+	workloadID = strings.TrimSpace(workloadID)
+	if nodeID == "" || workloadID == "" {
+		return
+	}
 	if s.pendingReservations == nil {
 		s.pendingReservations = make(map[string]map[string]pendingReservation)
+	}
+	if s.pendingWorkloadNode == nil {
+		s.pendingWorkloadNode = make(map[string]string)
+	}
+	// At most one reservation per workload: moving a workload to a new
+	// node drops whatever the old node still held for it.
+	if prevNode, ok := s.pendingWorkloadNode[workloadID]; ok && prevNode != nodeID {
+		if byWorkload := s.pendingReservations[prevNode]; byWorkload != nil {
+			delete(byWorkload, workloadID)
+			if len(byWorkload) == 0 {
+				delete(s.pendingReservations, prevNode)
+			}
+		}
 	}
 	byWorkload, ok := s.pendingReservations[nodeID]
 	if !ok {
@@ -72,8 +124,147 @@ func (s *Scheduler) reservePlacement(nodeID, workloadID string, cpu float64, mem
 	byWorkload[workloadID] = pendingReservation{
 		cpu:       cpu,
 		memory:    memory,
-		expiresAt: time.Now().Add(pendingReservationTTL),
+		expiresAt: now.Add(pendingReservationTTL),
 	}
+	s.pendingWorkloadNode[workloadID] = nodeID
+}
+
+// releasePlacement drops the in-flight reservation for workloadID, if it
+// has one, regardless of which node it was recorded against. Called on
+// every workload lifecycle transition that ends the "assigned but not yet
+// confirmed by heartbeat" window: confirmed Running, Failed, Completed,
+// Stopped, deleted, or relocated. It only touches scheduler memory — no
+// etcd write, no node record mutation — so it is safe (and expected) to
+// call even while the control plane is frozen.
+func (s *Scheduler) releasePlacement(workloadID string) bool {
+	workloadID = strings.TrimSpace(workloadID)
+	if workloadID == "" {
+		return false
+	}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	nodeID, ok := s.pendingWorkloadNode[workloadID]
+	if !ok {
+		return false
+	}
+	delete(s.pendingWorkloadNode, workloadID)
+	if byWorkload := s.pendingReservations[nodeID]; byWorkload != nil {
+		delete(byWorkload, workloadID)
+		if len(byWorkload) == 0 {
+			delete(s.pendingReservations, nodeID)
+		}
+	}
+	return true
+}
+
+// releasePlacementForWorkloadOnNode drops workloadID's reservation only if
+// it is still recorded against nodeID. Used when a workload moves to a new
+// node: the destination reservation is written separately, and the old
+// node's stale commitment must not linger.
+func (s *Scheduler) releasePlacementForWorkloadOnNode(nodeID, workloadID string) bool {
+	nodeID = strings.TrimSpace(nodeID)
+	workloadID = strings.TrimSpace(workloadID)
+	if nodeID == "" || workloadID == "" {
+		return false
+	}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	byWorkload := s.pendingReservations[nodeID]
+	if byWorkload == nil {
+		return false
+	}
+	if _, ok := byWorkload[workloadID]; !ok {
+		return false
+	}
+	delete(byWorkload, workloadID)
+	if len(byWorkload) == 0 {
+		delete(s.pendingReservations, nodeID)
+	}
+	if s.pendingWorkloadNode[workloadID] == nodeID {
+		delete(s.pendingWorkloadNode, workloadID)
+	}
+	return true
+}
+
+// releasePlacementOnNode drops every reservation recorded against nodeID
+// and returns how many were removed. Called when the node itself stops
+// being a valid placement target — marked NotReady/unavailable, deleted, or
+// re-registered after a reconnect — because reservations made against the
+// previous incarnation of that node must never influence placement after
+// it comes back. Like releasePlacement, this is memory-only and therefore
+// unaffected by control-plane freeze.
+func (s *Scheduler) releasePlacementOnNode(nodeID string) int {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return 0
+	}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.releasePlacementOnNodeLocked(nodeID)
+}
+
+// releasePlacementOnNodeLocked is releasePlacementOnNode without taking
+// pendingMu. Callers that already hold the lock (e.g. a watch resync that
+// sweeps many nodes in one pass) use this directly.
+func (s *Scheduler) releasePlacementOnNodeLocked(nodeID string) int {
+	byWorkload := s.pendingReservations[nodeID]
+	if byWorkload == nil {
+		return 0
+	}
+	released := 0
+	for workloadID := range byWorkload {
+		if s.pendingWorkloadNode[workloadID] == nodeID {
+			delete(s.pendingWorkloadNode, workloadID)
+		}
+		delete(byWorkload, workloadID)
+		released++
+	}
+	delete(s.pendingReservations, nodeID)
+	return released
+}
+
+// pruneExpiredReservationsLocked removes reservations whose TTL elapsed.
+// pendingMu must be held by the caller.
+func (s *Scheduler) pruneExpiredReservationsLocked(now time.Time) {
+	for nodeID, byWorkload := range s.pendingReservations {
+		for workloadID, r := range byWorkload {
+			if now.After(r.expiresAt) {
+				delete(byWorkload, workloadID)
+				if s.pendingWorkloadNode[workloadID] == nodeID {
+					delete(s.pendingWorkloadNode, workloadID)
+				}
+			}
+		}
+		if len(byWorkload) == 0 {
+			delete(s.pendingReservations, nodeID)
+		}
+	}
+}
+
+// reservationTotalsLocked returns a snapshot of live reservation totals
+// per node after pruning expired entries. pendingMu must be held by the
+// caller.
+func (s *Scheduler) reservationTotalsLocked(now time.Time) map[string]reservationTotals {
+	s.pruneExpiredReservationsLocked(now)
+	totals := make(map[string]reservationTotals, len(s.pendingReservations))
+	for nodeID, byWorkload := range s.pendingReservations {
+		var t reservationTotals
+		for _, r := range byWorkload {
+			t.cpu += r.cpu
+			t.memory += r.memory
+		}
+		totals[nodeID] = t
+	}
+	return totals
+}
+
+// pendingReservationSnapshot returns a consistent copy of live reservation
+// totals per node. Every entry is either fully present or fully absent —
+// callers never observe a node half-cleaned by a concurrent release.
+func (s *Scheduler) pendingReservationSnapshot() map[string]reservationTotals {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.reservationTotalsLocked(time.Now())
 }
 
 // pendingReservationFor sums non-expired reservations for nodeID, pruning
@@ -81,23 +272,37 @@ func (s *Scheduler) reservePlacement(nodeID, workloadID string, cpu float64, mem
 func (s *Scheduler) pendingReservationFor(nodeID string) (cpu float64, memory float64) {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
+	s.pruneExpiredReservationsLocked(time.Now())
 	byWorkload, ok := s.pendingReservations[nodeID]
 	if !ok {
 		return 0, 0
 	}
-	now := time.Now()
-	for workloadID, r := range byWorkload {
-		if now.After(r.expiresAt) {
-			delete(byWorkload, workloadID)
-			continue
-		}
+	for _, r := range byWorkload {
 		cpu += r.cpu
 		memory += r.memory
 	}
-	if len(byWorkload) == 0 {
-		delete(s.pendingReservations, nodeID)
-	}
 	return cpu, memory
+}
+
+// reconcileReservationForWorkload releases a workload's in-flight
+// reservation once its persisted state shows the workload no longer
+// belongs in the "just assigned, heartbeat hasn't caught up" window.
+// Hooked into every workload write (saveWorkload and updateWorkloadStatusCAS)
+// so any lifecycle transition — agent-confirmed Running/Failed, delete,
+// relocation, or a status pushed by drift remediation/monitoring — converges
+// the reservation without each call site having to remember to do it.
+//
+// Deliberately memory-only: no etcd read/write, so it still runs (and is
+// safe) while the control plane is frozen. A workload that is merely
+// Scheduled/Pending/RetryPending keeps its reservation, which is correct —
+// it has not yet been confirmed on the node.
+func (s *Scheduler) reconcileReservationForWorkload(workload models.Workload) {
+	if strings.TrimSpace(workload.ID) == "" {
+		return
+	}
+	if reservationReleasesStatus(workload.Status) || strings.EqualFold(strings.TrimSpace(workload.DesiredState), "Deleted") {
+		s.releasePlacement(workload.ID)
+	}
 }
 
 // workloadCountsByNode returns how many non-terminal workloads are
@@ -133,10 +338,12 @@ func (s *Scheduler) workloadCountsByNode() (counts map[string]int, maxCount int,
 // higher is better. It blends three signals rather than the single
 // CPU+memory average the previous version used:
 //
-//   - CPU and memory headroom, adjusted by pendingReservationFor so
-//     resources already committed to workloads assigned in this
-//     scheduling window (but not yet reflected in the node's own
-//     heartbeat) count against the node instead of being invisible.
+//   - CPU and memory headroom, adjusted by the caller-supplied pending
+//     reservation totals so resources already committed to workloads
+//     assigned in this scheduling window (but not yet reflected in the
+//     node's own heartbeat) count against the node instead of being
+//     invisible. Callers pass totals captured from a single consistent
+//     reservation snapshot, never a per-candidate live read.
 //   - A spread term based on how many workloads are already assigned to
 //     the node relative to the busiest candidate, so two nodes with
 //     similar CPU/memory ratios aren't treated as identical if one is

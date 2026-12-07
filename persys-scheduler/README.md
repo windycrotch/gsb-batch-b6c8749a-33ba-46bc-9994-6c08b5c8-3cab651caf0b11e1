@@ -73,7 +73,16 @@ Standalone **block disks** remain a separate control-plane surface (`/disks`, ha
 - A spread term based on how many workloads are already on the node relative to the busiest candidate, so nodes with similar CPU/memory ratios aren't treated as identical if one is already hosting far more workloads.
 - A small deterministic tie-breaker (hashed from workload + node ID) so exact ties — common in a homogeneous fleet — don't always resolve to the same node.
 
-**In-flight reservations**: a node's `AvailableCPU`/`AvailableMemory` only update via that node's own heartbeat, which lags behind a placement decision. The scheduler tracks recently-assigned-but-not-yet-heartbeat-confirmed commitments in memory and subtracts them from a node's effective headroom during scoring (self-expiring after 90s), so concurrent placement decisions — routine now that reconciliation runs with bounded concurrency and `active-active` mode can have multiple replicas placing workloads simultaneously — don't all pick the same "least loaded" node and oversubscribe it before any of their heartbeats catch up.
+**In-flight reservations**: a node's `AvailableCPU`/`AvailableMemory` only update via that node's own heartbeat, which lags behind a placement decision. The scheduler tracks recently-assigned-but-not-yet-heartbeat-confirmed commitments in memory and subtracts them from a node's effective headroom during scoring, so concurrent placement decisions — routine now that reconciliation runs with bounded concurrency and `active-active` mode can have multiple replicas placing workloads simultaneously — don't all pick the same "least loaded" node and oversubscribe it before any of their heartbeats catch up.
+
+Reservations follow the real workload/node lifecycle rather than only a wall-clock TTL:
+
+- **Released on lifecycle convergence.** The moment a workload is confirmed `Running`, `Failed`, `Completed`, or `Stopped`, is deleted, or is relocated to another node, its reservation is dropped (the release is hooked into every workload write, in `reconcileReservationForWorkload`). A workload keeps its reservation only while it is still assigned-but-unconfirmed (`Scheduled`/`Pending`/`RetryPending`).
+- **Cleared with the node.** A node marked `NotReady` or deleted, and a node that re-registers after a reconnect, drops every reservation recorded against its previous incarnation (`releasePlacementOnNode`). The watch-backed node cache sweeps reservations for nodes that disappeared during a watch outage on its next full resync.
+- **One reservation per workload.** Reservations are keyed by workload as well as node, and relocating a workload moves its reservation instead of double-counting it on both nodes.
+- **Consistent placement view.** Each placement decision scores all candidates against a single snapshot of reservation totals and records the winner's claim in the same critical section, so a decision never scores against a half-cleaned node and two concurrent decisions can't both spend the same free capacity on the same node.
+- **Expiry is the fallback.** The `pendingReservationTTL` (90s) self-expiry remains, but only as the last line of defence when the lifecycle confirmation is lost (dropped heartbeat, wedged agent, scheduler restart mid-placement) — it is no longer the primary release path.
+- **Freeze-safe.** Release/cleanup only touch scheduler memory, so they still run (and are correct) while the control plane is frozen in degraded/recovery mode; persistent writes remain blocked.
 
 ## Operating Modes
 

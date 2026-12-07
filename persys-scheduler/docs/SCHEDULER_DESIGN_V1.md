@@ -199,15 +199,22 @@ The placement engine makes deterministic workload-to-node assignments based on r
 
 3. **Assign**: Pick the highest-scoring node, record assignment in etcd, reserve resources in-flight
 
-4. **Reserve**: Immediately record in-memory reservation for just-assigned workload (CPU, memory, expires 90s)
+4. **Reserve**: Record in-memory reservation for the just-assigned workload (CPU, memory)
    - Prevents concurrent placement decisions from all reading stale "available" numbers
-   - Advisory (soft limit); self-expires via TTL rather than explicit confirmation
+   - Released when the workload lifecycle converges (confirmed running, failed, deleted, relocated) or the node goes away/re-registers; 90s TTL is only a fallback
 
 **In-Flight Reservations:**
 
 Node `AvailableCPU` and `AvailableMemory` only update via that node's heartbeat, which lags behind placement decisions. When multiple placement decisions (reconciliation, monitoring, multiple replicas in active-active mode) happen concurrently, they can all read the same stale "available" numbers and pick the same "least loaded" node, causing oversubscription before any heartbeat catches up.
 
-In-flight reservations track resources committed to just-assigned workloads and subtract them from a node's effective capacity during scoring. They self-expire after 90 seconds (multiple heartbeat intervals), trading small scoring precision loss for not needing to hook into every status-confirmation path.
+In-flight reservations track resources committed to just-assigned workloads and subtract them from a node's effective capacity during scoring. Reservations now converge with the real workload/node lifecycle instead of only expiring:
+
+- Released when the workload is confirmed `Running`/`Failed`/`Completed`/`Stopped`, deleted, or relocated (hooked into every workload write). Transitional `Scheduled`/`Pending`/`RetryPending` states keep the reservation.
+- Cleared for a node that is marked `NotReady`, deleted, or re-registers after a reconnect — the fresh node never inherits stale commitments from its previous incarnation. A watch resync also sweeps reservations for nodes that vanished while the watch was down.
+- At most one reservation per workload, so relocating a workload moves its reservation rather than double-counting.
+- Each placement decision scores against one consistent reservation snapshot and records the winning claim atomically, so concurrent decisions cannot double-spend the same free capacity.
+- The `pendingReservationTTL` (90s) self-expiry remains only as a fallback for when lifecycle confirmation is lost.
+- Release/cleanup are memory-only, so they still take effect while the control plane is frozen (degraded/recovery mode); persistent writes stay blocked.
 
 ### 4.5 Reconciliation Engine
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-08 (Unreleased)
+
+### Summary
+
+In-flight placement reservations now converge with the real workload and node lifecycle instead of only expiring on a fixed timer. Previously a reservation kept suppressing placement on a node after its workload had already confirmed running, failed, been deleted, or moved; and a node that went NotReady, was deleted, or re-registered could carry stale commitments from its previous incarnation. Reservations are now released promptly on lifecycle transitions, cleared when the node stops being a valid target, and scored from a single consistent snapshot so concurrent placement decisions can neither read a half-cleaned reservation set nor double-select the same node. The 90s TTL remains as a fallback for lost confirmations, and release/cleanup stay memory-only so they work while the control plane is frozen.
+
+### Changes
+
+- **Lifecycle-driven release** (`placement.go`, `state_store.go`): `reconcileReservationForWorkload` is hooked into `saveWorkload` and `updateWorkloadStatusCAS`, releasing a workload's reservation once it is confirmed `Running`/`Failed`/`Completed`/`Stopped`, or its desired state is `Deleted`. Transitional `Scheduled`/`Pending`/`RetryPending` states keep the reservation.
+- **Per-workload reservation identity**: a reverse index (`pendingWorkloadNode`) enforces at most one reservation per workload, so relocation moves the reservation rather than double-counting it on both nodes (`reservePlacement`, `releasePlacement`, `releasePlacementForWorkloadOnNode`).
+- **Node lifecycle cleanup**: `releasePlacementOnNode` clears all reservations for a node on `NotReady` (`node_control.go`), on delete (`DeleteNode`), on re-registration (`RegisterNode`), and on an out-of-band node deletion or a full resync that no longer contains the node (`node_watch.go`). Reconnects never inherit the previous incarnation's reservations.
+- **Consistent, atomic placement view** (`claimBestCandidate`): `selectNodeForWorkload` now scores every candidate against one snapshot of reservation totals and records the winning claim in the same critical section. Concurrent decisions see each other's claims and cannot both pick the same "least loaded" node; a decision never scores against a node mid-cleanup.
+- **Fallback TTL retained**: `pendingReservationTTL` (90s) still self-expires reservations, but only as the last line of defence when lifecycle confirmation is lost.
+- **Freeze semantics preserved**: all release/cleanup is memory-only and runs even in degraded/recovery mode; persistent writes remain gated by `requireWritable`.
+
+### Testing
+
+- New `placement_test.go` covers normal confirmation, failure release, deletion, relocation (single-count), node cleanup on NotReady/delete/re-register, TTL fallback pruning, TTL-fallback behaviour, concurrent placement avoiding double-claims of the same node, snapshot consistency under concurrent cleanup, and memory-only convergence while frozen. Run with `-race`.
+
 ## 2026-07-28 (Unreleased)
 
 Source: 1000+ node scaling initiative (`persys-scheduler-1000-node-scaling-plan.md`)

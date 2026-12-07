@@ -128,6 +128,12 @@ func (s *Scheduler) saveWorkload(workload models.Workload) error {
 	}
 	metricspkg.IncStateStoreWrite("status")
 	s.cacheWorkload(workload)
+	// Converge in-flight reservations with the persisted lifecycle state:
+	// a workload that is now confirmed Running/Failed/Completed/Stopped
+	// (or whose desired state is Deleted) no longer needs an "assigned but
+	// not yet heartbeat-confirmed" commitment, so it is released here.
+	// Memory-only, so this is safe even while the control plane is frozen.
+	s.reconcileReservationForWorkload(workload)
 	// NOTE: retry state is embedded in the status projection above
 	// (workloadStatus.Retry) and read back from there — the separate
 	// /retries/{id} key that used to be written here was never read by
@@ -249,6 +255,7 @@ func (s *Scheduler) updateWorkloadStatusCAS(workloadID string, mutate func(*mode
 		}
 		metricspkg.IncStateStoreWrite("status")
 		s.cacheWorkload(workload)
+		s.reconcileReservationForWorkload(workload)
 		return workload, nil
 	}
 	return models.Workload{}, fmt.Errorf("workload %s: too many concurrent status update conflicts: %w", workloadID, lastConflictErr)

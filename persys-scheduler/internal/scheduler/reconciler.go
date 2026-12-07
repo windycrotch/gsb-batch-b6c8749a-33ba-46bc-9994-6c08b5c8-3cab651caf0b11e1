@@ -286,6 +286,9 @@ func (r *Reconciler) handleRuntimeUnavailable(workload *models.Workload, applyEr
 	if err := r.scheduler.saveWorkload(*workload); err != nil {
 		return true, err
 	}
+	// The workload has been detached from oldNode pending reassignment; its
+	// in-flight reservation there is no longer a live commitment.
+	r.scheduler.releasePlacementForWorkloadOnNode(oldNode, workload.ID)
 	ctx, cancel := context.WithTimeout(context.Background(), etcdTimeout)
 	defer cancel()
 	_, _ = r.scheduler.etcdClient.Delete(ctx, assignmentKey(workload.ID))

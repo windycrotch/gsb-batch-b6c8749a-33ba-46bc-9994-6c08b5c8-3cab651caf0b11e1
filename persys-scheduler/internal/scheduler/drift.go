@@ -557,6 +557,13 @@ func (s *Scheduler) adoptOrphanedWorkload(node models.Node, workload models.Work
 	workload.Metadata["drift_reason"] = reason
 	workload.Metadata["drift_reconciled_at"] = now.Format(time.RFC3339)
 
+	// The workload has physically moved to node; whatever reservation it
+	// previously held against its old node describes a commitment that
+	// node no longer carries. Release it (memory-only; no etcd write).
+	if !strings.EqualFold(previousNode, node.NodeID) {
+		s.releasePlacementForWorkloadOnNode(previousNode, workload.ID)
+	}
+
 	actual := mapActualStateToSchedulerStatus(aw.GetActualState())
 	if actual != "" {
 		workload.Status = actual

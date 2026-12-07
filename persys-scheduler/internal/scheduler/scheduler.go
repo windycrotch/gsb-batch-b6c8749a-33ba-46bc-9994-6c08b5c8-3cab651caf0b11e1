@@ -58,6 +58,13 @@ type Scheduler struct {
 	instanceID          string
 	pendingMu           sync.Mutex
 	pendingReservations map[string]map[string]pendingReservation
+	// pendingWorkloadNode is the reverse index for pendingReservations:
+	// workloadID -> the node it currently holds a reservation on. It keeps
+	// at most one reservation per workload (relocating a workload moves its
+	// reservation rather than double-counting) and lets lifecycle events
+	// release a workload's reservation without knowing which node it
+	// landed on.
+	pendingWorkloadNode map[string]string
 }
 
 // NewScheduler initializes the scheduler with an etcd client and configuration.
@@ -84,19 +91,20 @@ func NewScheduler(cfg *cfgpkg.Config) (*Scheduler, error) {
 	}
 
 	scheduler := &Scheduler{
-		cfg:              cfg,
-		etcdClient:       cli,
-		domain:           cfg.Domain,
-		agentsDomain:     cfg.AgentsDiscoveryDomain,
-		schedulerShard:   cfg.SchedulerShardKey,
-		mode:             ModeNormal,
-		modeReasonText:   "startup",
-		modeChangedAt:    time.Now().UTC(),
-		cacheNodes:       map[string]models.Node{},
-		cacheWorkloads:   map[string]models.Workload{},
-		cacheAssignments: map[string]models.AssignmentRecord{},
-		agentConns:       map[string]*agentConnEntry{},
-		instanceID:       newInstanceID(),
+		cfg:                 cfg,
+		etcdClient:          cli,
+		domain:              cfg.Domain,
+		agentsDomain:        cfg.AgentsDiscoveryDomain,
+		schedulerShard:      cfg.SchedulerShardKey,
+		mode:                ModeNormal,
+		modeReasonText:      "startup",
+		modeChangedAt:       time.Now().UTC(),
+		cacheNodes:          map[string]models.Node{},
+		cacheWorkloads:      map[string]models.Workload{},
+		cacheAssignments:    map[string]models.AssignmentRecord{},
+		agentConns:          map[string]*agentConnEntry{},
+		instanceID:          newInstanceID(),
+		pendingWorkloadNode: map[string]string{},
 	}
 
 	// Initialize monitor and reconciler
@@ -106,7 +114,6 @@ func NewScheduler(cfg *cfgpkg.Config) (*Scheduler, error) {
 
 	return scheduler, nil
 }
-
 
 // SetCertManager attaches the process-wide certmanager so outbound agent
 // dials can ForceRotate + retry on TLS handshake failures. Safe to call
@@ -236,6 +243,17 @@ func (s *Scheduler) RegisterNode(node models.Node) error {
 		schedulerLogger.WithField("node_id", node.NodeID).Info("updated CoreDNS record for node")
 	}
 	s.cacheNode(node)
+	// A (re)registration means this node's reported availability is being
+	// reset from scratch (typically a restart/reconnect). Reservations
+	// recorded against its previous incarnation describe commitments that
+	// registration does not vouch for, so drop them rather than letting
+	// stale commitments keep suppressing placements on the fresh node.
+	if cleared := s.releasePlacementOnNode(node.NodeID); cleared > 0 {
+		schedulerLogger.WithFields(logrus.Fields{
+			"node_id":              node.NodeID,
+			"reservations_cleared": cleared,
+		}).Info("cleared stale in-flight reservations on node re-registration")
+	}
 	s.emitEvent("NodeJoined", "", node.NodeID, "node registered", map[string]interface{}{
 		"status":          node.Status,
 		"agent_endpoint":  node.AgentEndpoint,
@@ -479,18 +497,50 @@ func (s *Scheduler) selectNodeForWorkload(workload models.Workload) (models.Node
 		maxCount = 0
 	}
 
+	winner, bestScore := s.claimBestCandidate(workload, candidates, counts, maxCount)
+	reason := fmt.Sprintf("selected by placement score %.4f (cpu/mem headroom + spread, node has %d workloads)", bestScore, counts[winner.NodeID])
+	return winner, reason, nil
+}
+
+// claimBestCandidate scores every feasible candidate against a single,
+// self-consistent snapshot of in-flight reservations and atomically
+// records the winning node's reservation for workload. It returns the top
+// candidate (ties broken by nodePlacementScore's deterministic jitter) and
+// the score that selected it.
+//
+// Consistency guarantees this is responsible for:
+//
+//   - The reservation view is consistent per call. The totals are captured
+//     once under pendingMu, so no candidate is scored against a node that a
+//     concurrent lifecycle cleanup/release has only *half* cleared — placement
+//     sees the node either with or without the released reservation, never
+//     with a torn intermediate.
+//   - Concurrent placement decisions cannot both pick the same node from
+//     the same stale availability. The claim is written before pendingMu is
+//     released, so a second decision that started alongside the first
+//     re-reads reservations only after the first's commitment is visible and
+//     scores the contended node as correspondingly fuller. Reservations are
+//     advisory and expire on pendingReservationTTL, so an optimistic claim
+//     for an assignment that later fails cannot leak indefinitely.
+func (s *Scheduler) claimBestCandidate(workload models.Workload, candidates []models.Node, counts map[string]int, maxCount int) (models.Node, float64) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+
+	now := time.Now()
+	totals := s.reservationTotalsLocked(now)
 	sort.Slice(candidates, func(i, j int) bool {
-		pendingCPUI, pendingMemI := s.pendingReservationFor(candidates[i].NodeID)
-		pendingCPUJ, pendingMemJ := s.pendingReservationFor(candidates[j].NodeID)
-		scoreI := nodePlacementScore(candidates[i], workload, pendingCPUI, pendingMemI, counts[candidates[i].NodeID], maxCount)
-		scoreJ := nodePlacementScore(candidates[j], workload, pendingCPUJ, pendingMemJ, counts[candidates[j].NodeID], maxCount)
+		ti := totals[candidates[i].NodeID]
+		tj := totals[candidates[j].NodeID]
+		scoreI := nodePlacementScore(candidates[i], workload, ti.cpu, ti.memory, counts[candidates[i].NodeID], maxCount)
+		scoreJ := nodePlacementScore(candidates[j], workload, tj.cpu, tj.memory, counts[candidates[j].NodeID], maxCount)
 		return scoreI > scoreJ // descending: highest score (most preferred) first
 	})
 
-	pendingCPU, pendingMem := s.pendingReservationFor(candidates[0].NodeID)
-	bestScore := nodePlacementScore(candidates[0], workload, pendingCPU, pendingMem, counts[candidates[0].NodeID], maxCount)
-	reason := fmt.Sprintf("selected by placement score %.4f (cpu/mem headroom + spread, node has %d workloads)", bestScore, counts[candidates[0].NodeID])
-	return candidates[0], reason, nil
+	winner := candidates[0]
+	tw := totals[winner.NodeID]
+	bestScore := nodePlacementScore(winner, workload, tw.cpu, tw.memory, counts[winner.NodeID], maxCount)
+	s.reservePlacementLocked(winner.NodeID, workload.ID, workload.Resources.CPUUsage, workload.Resources.MemoryUsage, now)
+	return winner, bestScore
 }
 
 func blocksScheduling(taints []models.NodeTaint) bool {
@@ -557,6 +607,15 @@ func (s *Scheduler) assignWorkload(workload *models.Workload, node models.Node, 
 	if workload.Metadata == nil {
 		workload.Metadata = map[string]interface{}{}
 	}
+	// Drop any reservation this workload still holds on a previous node
+	// before it is re-bound here — reassignments (failover, relocation)
+	// move a workload between nodes, and the old node must stop carrying a
+	// commitment for a workload it no longer owns. The caller has already
+	// reserved the destination during scoring; re-reserving here keeps the
+	// explicit assign path (which can be reached without going through
+	// selectNodeForWorkload for the same node) consistent, and is a no-op
+	// when the reservation is already recorded against node.
+	s.releasePlacementForWorkloadOnNode(strings.TrimSpace(workload.NodeID), workload.ID)
 	workload.NodeID = node.NodeID
 	workload.AssignedNode = node.NodeID
 	workload.Status = "Scheduled"
@@ -721,6 +780,18 @@ func (s *Scheduler) DeleteNode(nodeID string) error {
 		return fmt.Errorf("failed to delete node %s: %v", nodeID, err)
 	}
 	_ = s.RetryableEtcdDelete("/nodes/" + nodeID + "/status")
+
+	// A deleted node can no longer be a placement target, and any
+	// reservation still attributed to it would otherwise survive in memory
+	// until its TTL expired — or, if the node were re-registered under the
+	// same ID, keep influencing placement for the fresh node. Clear them
+	// now (memory-only, unaffected by control-plane freeze).
+	if cleared := s.releasePlacementOnNode(nodeID); cleared > 0 {
+		schedulerLogger.WithFields(logrus.Fields{
+			"node_id":              nodeID,
+			"reservations_cleared": cleared,
+		}).Info("cleared in-flight reservations for deleted node")
+	}
 
 	// Remove from CoreDNS
 	shard := strings.TrimSpace(s.schedulerShard)
@@ -921,6 +992,10 @@ func (s *Scheduler) DeleteWorkloadWithContext(ctx context.Context, workloadID st
 	_ = s.RetryableEtcdDelete(reconciliationKey(workloadID))
 	s.emitEvent("Rescheduled", workloadID, "", "Workload state removed", nil)
 	s.removeCachedWorkload(workloadID)
+	// The workload no longer exists, so any in-flight reservation attributed
+	// to it must not keep counting against a node (memory-only; safe while
+	// frozen).
+	s.releasePlacement(workloadID)
 	schedulerLogger.WithField("workload_id", workloadID).Info("deleted workload")
 	return nil
 }
