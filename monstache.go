@@ -90,6 +90,7 @@ var exitStatus = 0
 const version = "6.8.0"
 const mongoURLDefault string = "mongodb://localhost:27017"
 const resumeNameDefault string = "default"
+const resumeFromEarliestTimestampTimeoutDefault string = "30s"
 const elasticMaxConnsDefault int = 4
 const elasticClientTimeoutDefault int = 0
 const elasticMaxDocsDefault int = -1
@@ -318,115 +319,116 @@ type statusRequest struct {
 }
 
 type configOptions struct {
-	EnableTemplate              bool
-	EnvDelimiter                string
-	MongoURL                    string         `toml:"mongo-url"`
-	MongoWriteURL               string         `toml:"mongo-write-url"`
-	MongoConfigURL              string         `toml:"mongo-config-url"`
-	MongoOpLogDatabaseName      string         `toml:"mongo-oplog-database-name"`
-	MongoOpLogCollectionName    string         `toml:"mongo-oplog-collection-name"`
-	GtmSettings                 gtmSettings    `toml:"gtm-settings"`
-	AWSConnect                  awsConnect     `toml:"aws-connect"`
-	LogRotate                   logRotate      `toml:"log-rotate"`
-	Logs                        logFiles       `toml:"logs"`
-	GraylogAddr                 string         `toml:"graylog-addr"`
-	ElasticUrls                 stringargs     `toml:"elasticsearch-urls"`
-	ElasticUser                 string         `toml:"elasticsearch-user"`
-	ElasticPassword             string         `toml:"elasticsearch-password"`
-	ElasticPemFile              string         `toml:"elasticsearch-pem-file"`
-	ElasticValidatePemFile      bool           `toml:"elasticsearch-validate-pem-file"`
-	ElasticVersion              string         `toml:"elasticsearch-version"`
-	ElasticHealth0              int            `toml:"elasticsearch-healthcheck-timeout-startup"`
-	ElasticHealth1              int            `toml:"elasticsearch-healthcheck-timeout"`
-	ElasticPKIAuth              elasticPKIAuth `toml:"elasticsearch-pki-auth"`
-	ElasticAPIKey               string         `toml:"elasticsearch-api-key"`
-	ResumeName                  string         `toml:"resume-name"`
-	NsRegex                     string         `toml:"namespace-regex"`
-	NsDropRegex                 string         `toml:"namespace-drop-regex"`
-	NsExcludeRegex              string         `toml:"namespace-exclude-regex"`
-	NsDropExcludeRegex          string         `toml:"namespace-drop-exclude-regex"`
-	ClusterName                 string         `toml:"cluster-name"`
-	Print                       bool           `toml:"print-config"`
-	Version                     bool
-	Pprof                       bool
-	EnableOplog                 bool `toml:"enable-oplog"`
-	DisableChangeEvents         bool `toml:"disable-change-events"`
-	DisableDeleteProtection     bool `toml:"disable-delete-protection"`
-	EnableEasyJSON              bool `toml:"enable-easy-json"`
-	Stats                       bool
-	IndexStats                  bool   `toml:"index-stats"`
-	StatsDuration               string `toml:"stats-duration"`
-	StatsIndexFormat            string `toml:"stats-index-format"`
-	Gzip                        bool
-	Verbose                     bool
-	Resume                      bool
-	ResumeStrategy              resumeStrategy `toml:"resume-strategy"`
-	ResumeWriteUnsafe           bool           `toml:"resume-write-unsafe"`
-	ResumeFromTimestamp         int64          `toml:"resume-from-timestamp"`
-	ResumeFromEarliestTimestamp bool           `toml:"resume-from-earliest-timestamp"`
-	Replay                      bool
-	DroppedDatabases            bool   `toml:"dropped-databases"`
-	DroppedCollections          bool   `toml:"dropped-collections"`
-	IndexFiles                  bool   `toml:"index-files"`
-	IndexAsUpdate               bool   `toml:"index-as-update"`
-	FileHighlighting            bool   `toml:"file-highlighting"`
-	DisableFilePipelinePut      bool   `toml:"disable-file-pipeline-put"`
-	EnablePatches               bool   `toml:"enable-patches"`
-	FailFast                    bool   `toml:"fail-fast"`
-	IndexOplogTime              bool   `toml:"index-oplog-time"`
-	OplogTsFieldName            string `toml:"oplog-ts-field-name"`
-	OplogDateFieldName          string `toml:"oplog-date-field-name"`
-	OplogDateFieldFormat        string `toml:"oplog-date-field-format"`
-	ExitAfterDirectReads        bool   `toml:"exit-after-direct-reads"`
-	MergePatchAttr              string `toml:"merge-patch-attribute"`
-	ElasticMaxConns             int    `toml:"elasticsearch-max-conns"`
-	ElasticRetry                bool   `toml:"elasticsearch-retry"`
-	ElasticMaxDocs              int    `toml:"elasticsearch-max-docs"`
-	ElasticMaxBytes             int    `toml:"elasticsearch-max-bytes"`
-	ElasticMaxSeconds           int    `toml:"elasticsearch-max-seconds"`
-	ElasticClientTimeout        int    `toml:"elasticsearch-client-timeout"`
-	ElasticMajorVersion         int
-	ElasticMinorVersion         int
-	MaxFileSize                 int64 `toml:"max-file-size"`
-	ConfigFile                  string
-	Script                      []javascript
-	Filter                      []javascript
-	Pipeline                    []javascript
-	Mapping                     []indexMapping
-	Relate                      []relation
-	FileNamespaces              stringargs `toml:"file-namespaces"`
-	PatchNamespaces             stringargs `toml:"patch-namespaces"`
-	Workers                     stringargs
-	Worker                      string
-	ChangeStreamNs              stringargs     `toml:"change-stream-namespaces"`
-	DirectReadNs                stringargs     `toml:"direct-read-namespaces"`
-	DirectReadSplitMax          int            `toml:"direct-read-split-max"`
-	DirectReadConcur            int            `toml:"direct-read-concur"`
-	DirectReadNoTimeout         bool           `toml:"direct-read-no-timeout"`
-	DirectReadBounded           bool           `toml:"direct-read-bounded"`
-	DirectReadStateful          bool           `toml:"direct-read-stateful"`
-	DirectReadExcludeRegex      string         `toml:"direct-read-dynamic-exclude-regex"`
-	DirectReadIncludeRegex      string         `toml:"direct-read-dynamic-include-regex"`
-	MapperPluginPath            string         `toml:"mapper-plugin-path"`
-	EnableHTTPServer            bool           `toml:"enable-http-server"`
-	HTTPServerAddr              string         `toml:"http-server-addr"`
-	TimeMachineNamespaces       stringargs     `toml:"time-machine-namespaces"`
-	TimeMachineIndexPrefix      string         `toml:"time-machine-index-prefix"`
-	TimeMachineIndexSuffix      string         `toml:"time-machine-index-suffix"`
-	TimeMachineDirectReads      bool           `toml:"time-machine-direct-reads"`
-	PipeAllowDisk               bool           `toml:"pipe-allow-disk"`
-	RoutingNamespaces           stringargs     `toml:"routing-namespaces"`
-	DeleteStrategy              deleteStrategy `toml:"delete-strategy"`
-	DeleteIndexPattern          string         `toml:"delete-index-pattern"`
-	ConfigDatabaseName          string         `toml:"config-database-name"`
-	FileDownloaders             int            `toml:"file-downloaders"`
-	RelateThreads               int            `toml:"relate-threads"`
-	RelateBuffer                int            `toml:"relate-buffer"`
-	PostProcessors              int            `toml:"post-processors"`
-	PruneInvalidJSON            bool           `toml:"prune-invalid-json"`
-	Debug                       bool
-	BackoffExemptStatusCodes    intargs `toml:"backoff-exempt-status-codes"`
-	mongoClientOptions          *options.ClientOptions
+	EnableTemplate                     bool
+	EnvDelimiter                       string
+	MongoURL                           string         `toml:"mongo-url"`
+	MongoWriteURL                      string         `toml:"mongo-write-url"`
+	MongoConfigURL                     string         `toml:"mongo-config-url"`
+	MongoOpLogDatabaseName             string         `toml:"mongo-oplog-database-name"`
+	MongoOpLogCollectionName           string         `toml:"mongo-oplog-collection-name"`
+	GtmSettings                        gtmSettings    `toml:"gtm-settings"`
+	AWSConnect                         awsConnect     `toml:"aws-connect"`
+	LogRotate                          logRotate      `toml:"log-rotate"`
+	Logs                               logFiles       `toml:"logs"`
+	GraylogAddr                        string         `toml:"graylog-addr"`
+	ElasticUrls                        stringargs     `toml:"elasticsearch-urls"`
+	ElasticUser                        string         `toml:"elasticsearch-user"`
+	ElasticPassword                    string         `toml:"elasticsearch-password"`
+	ElasticPemFile                     string         `toml:"elasticsearch-pem-file"`
+	ElasticValidatePemFile             bool           `toml:"elasticsearch-validate-pem-file"`
+	ElasticVersion                     string         `toml:"elasticsearch-version"`
+	ElasticHealth0                     int            `toml:"elasticsearch-healthcheck-timeout-startup"`
+	ElasticHealth1                     int            `toml:"elasticsearch-healthcheck-timeout"`
+	ElasticPKIAuth                     elasticPKIAuth `toml:"elasticsearch-pki-auth"`
+	ElasticAPIKey                      string         `toml:"elasticsearch-api-key"`
+	ResumeName                         string         `toml:"resume-name"`
+	NsRegex                            string         `toml:"namespace-regex"`
+	NsDropRegex                        string         `toml:"namespace-drop-regex"`
+	NsExcludeRegex                     string         `toml:"namespace-exclude-regex"`
+	NsDropExcludeRegex                 string         `toml:"namespace-drop-exclude-regex"`
+	ClusterName                        string         `toml:"cluster-name"`
+	Print                              bool           `toml:"print-config"`
+	Version                            bool
+	Pprof                              bool
+	EnableOplog                        bool `toml:"enable-oplog"`
+	DisableChangeEvents                bool `toml:"disable-change-events"`
+	DisableDeleteProtection            bool `toml:"disable-delete-protection"`
+	EnableEasyJSON                     bool `toml:"enable-easy-json"`
+	Stats                              bool
+	IndexStats                         bool   `toml:"index-stats"`
+	StatsDuration                      string `toml:"stats-duration"`
+	StatsIndexFormat                   string `toml:"stats-index-format"`
+	Gzip                               bool
+	Verbose                            bool
+	Resume                             bool
+	ResumeStrategy                     resumeStrategy `toml:"resume-strategy"`
+	ResumeWriteUnsafe                  bool           `toml:"resume-write-unsafe"`
+	ResumeFromTimestamp                int64          `toml:"resume-from-timestamp"`
+	ResumeFromEarliestTimestamp        bool           `toml:"resume-from-earliest-timestamp"`
+	ResumeFromEarliestTimestampTimeout string         `toml:"resume-from-earliest-timestamp-timeout"`
+	Replay                             bool
+	DroppedDatabases                   bool   `toml:"dropped-databases"`
+	DroppedCollections                 bool   `toml:"dropped-collections"`
+	IndexFiles                         bool   `toml:"index-files"`
+	IndexAsUpdate                      bool   `toml:"index-as-update"`
+	FileHighlighting                   bool   `toml:"file-highlighting"`
+	DisableFilePipelinePut             bool   `toml:"disable-file-pipeline-put"`
+	EnablePatches                      bool   `toml:"enable-patches"`
+	FailFast                           bool   `toml:"fail-fast"`
+	IndexOplogTime                     bool   `toml:"index-oplog-time"`
+	OplogTsFieldName                   string `toml:"oplog-ts-field-name"`
+	OplogDateFieldName                 string `toml:"oplog-date-field-name"`
+	OplogDateFieldFormat               string `toml:"oplog-date-field-format"`
+	ExitAfterDirectReads               bool   `toml:"exit-after-direct-reads"`
+	MergePatchAttr                     string `toml:"merge-patch-attribute"`
+	ElasticMaxConns                    int    `toml:"elasticsearch-max-conns"`
+	ElasticRetry                       bool   `toml:"elasticsearch-retry"`
+	ElasticMaxDocs                     int    `toml:"elasticsearch-max-docs"`
+	ElasticMaxBytes                    int    `toml:"elasticsearch-max-bytes"`
+	ElasticMaxSeconds                  int    `toml:"elasticsearch-max-seconds"`
+	ElasticClientTimeout               int    `toml:"elasticsearch-client-timeout"`
+	ElasticMajorVersion                int
+	ElasticMinorVersion                int
+	MaxFileSize                        int64 `toml:"max-file-size"`
+	ConfigFile                         string
+	Script                             []javascript
+	Filter                             []javascript
+	Pipeline                           []javascript
+	Mapping                            []indexMapping
+	Relate                             []relation
+	FileNamespaces                     stringargs `toml:"file-namespaces"`
+	PatchNamespaces                    stringargs `toml:"patch-namespaces"`
+	Workers                            stringargs
+	Worker                             string
+	ChangeStreamNs                     stringargs     `toml:"change-stream-namespaces"`
+	DirectReadNs                       stringargs     `toml:"direct-read-namespaces"`
+	DirectReadSplitMax                 int            `toml:"direct-read-split-max"`
+	DirectReadConcur                   int            `toml:"direct-read-concur"`
+	DirectReadNoTimeout                bool           `toml:"direct-read-no-timeout"`
+	DirectReadBounded                  bool           `toml:"direct-read-bounded"`
+	DirectReadStateful                 bool           `toml:"direct-read-stateful"`
+	DirectReadExcludeRegex             string         `toml:"direct-read-dynamic-exclude-regex"`
+	DirectReadIncludeRegex             string         `toml:"direct-read-dynamic-include-regex"`
+	MapperPluginPath                   string         `toml:"mapper-plugin-path"`
+	EnableHTTPServer                   bool           `toml:"enable-http-server"`
+	HTTPServerAddr                     string         `toml:"http-server-addr"`
+	TimeMachineNamespaces              stringargs     `toml:"time-machine-namespaces"`
+	TimeMachineIndexPrefix             string         `toml:"time-machine-index-prefix"`
+	TimeMachineIndexSuffix             string         `toml:"time-machine-index-suffix"`
+	TimeMachineDirectReads             bool           `toml:"time-machine-direct-reads"`
+	PipeAllowDisk                      bool           `toml:"pipe-allow-disk"`
+	RoutingNamespaces                  stringargs     `toml:"routing-namespaces"`
+	DeleteStrategy                     deleteStrategy `toml:"delete-strategy"`
+	DeleteIndexPattern                 string         `toml:"delete-index-pattern"`
+	ConfigDatabaseName                 string         `toml:"config-database-name"`
+	FileDownloaders                    int            `toml:"file-downloaders"`
+	RelateThreads                      int            `toml:"relate-threads"`
+	RelateBuffer                       int            `toml:"relate-buffer"`
+	PostProcessors                     int            `toml:"post-processors"`
+	PruneInvalidJSON                   bool           `toml:"prune-invalid-json"`
+	Debug                              bool
+	BackoffExemptStatusCodes           intargs `toml:"backoff-exempt-status-codes"`
+	mongoClientOptions                 *options.ClientOptions
 }
 
 type ElasticAPIKeyTransport struct {
@@ -1827,6 +1829,7 @@ func (config *configOptions) parseCommandLineFlags() *configOptions {
 	flag.Var(&config.ResumeStrategy, "resume-strategy", "Strategy to use for resuming. 0=timestamp,1=token")
 	flag.Int64Var(&config.ResumeFromTimestamp, "resume-from-timestamp", 0, "Timestamp to resume syncing from")
 	flag.BoolVar(&config.ResumeFromEarliestTimestamp, "resume-from-earliest-timestamp", false, "Automatically select an earliest timestamp to resume syncing from")
+	flag.StringVar(&config.ResumeFromEarliestTimestampTimeout, "resume-from-earliest-timestamp-timeout", "", "Max duration to wait for all shards to report a resume timestamp before finalizing with the earliest one gathered so far (e.g. 30s)")
 	flag.BoolVar(&config.ResumeWriteUnsafe, "resume-write-unsafe", false, "True to speedup writes of the last timestamp synched for resuming at the cost of error checking")
 	flag.BoolVar(&config.Replay, "replay", false, "True to replay all events from the oplog and index them in elasticsearch")
 	flag.BoolVar(&config.IndexFiles, "index-files", false, "True to index gridfs files into elasticsearch. Requires the elasticsearch mapper-attachments (deprecated) or ingest-attachment plugin")
@@ -2344,6 +2347,9 @@ func (config *configOptions) loadConfigFile() *configOptions {
 		if !config.ResumeFromEarliestTimestamp && tomlConfig.ResumeFromEarliestTimestamp {
 			config.ResumeFromEarliestTimestamp = true
 		}
+		if config.ResumeFromEarliestTimestampTimeout == "" {
+			config.ResumeFromEarliestTimestampTimeout = tomlConfig.ResumeFromEarliestTimestampTimeout
+		}
 		if config.MergePatchAttr == "" {
 			config.MergePatchAttr = tomlConfig.MergePatchAttr
 		}
@@ -2811,6 +2817,11 @@ func (config *configOptions) validate() {
 			errorLog.Fatalf("Unable to parse stats duration: %s", err)
 		}
 	}
+	if config.ResumeFromEarliestTimestampTimeout != "" {
+		if _, err := time.ParseDuration(config.ResumeFromEarliestTimestampTimeout); err != nil {
+			errorLog.Fatalf("Unable to parse resume-from-earliest-timestamp timeout: %s", err)
+		}
+	}
 }
 
 func (config *configOptions) setDefaults() *configOptions {
@@ -2910,6 +2921,9 @@ func (config *configOptions) setDefaults() *configOptions {
 	}
 	if len(config.BackoffExemptStatusCodes) == 0 {
 		config.BackoffExemptStatusCodes = []int{http.StatusNotFound}
+	}
+	if config.ResumeFromEarliestTimestampTimeout == "" {
+		config.ResumeFromEarliestTimestampTimeout = resumeFromEarliestTimestampTimeoutDefault
 	}
 	return config
 }
@@ -4916,7 +4930,11 @@ func (ic *indexClient) startListen() {
 
 	if config.ResumeStrategy == timestampResumeStrategy {
 		if config.ResumeFromEarliestTimestamp {
-			ic.oplogTsResolver = oplog.NewTimestampResolverEarliest(len(conns), infoLog)
+			resumeTimeout, err := time.ParseDuration(config.ResumeFromEarliestTimestampTimeout)
+			if err != nil {
+				errorLog.Fatalf("Unable to parse resume-from-earliest-timestamp timeout: %s", err)
+			}
+			ic.oplogTsResolver = oplog.NewTimestampResolverEarliest(len(conns), resumeTimeout, infoLog)
 		} else {
 			ic.oplogTsResolver = oplog.TimestampResolverSimple{}
 		}
