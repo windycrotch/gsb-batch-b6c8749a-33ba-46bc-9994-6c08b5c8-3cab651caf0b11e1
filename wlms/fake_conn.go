@@ -1,10 +1,12 @@
 package main
 
 import (
-	"github.com/widelands/widelands-metaserver/wlms/packet"
-	. "gopkg.in/check.v1"
 	"io"
 	"net"
+	"sync/atomic"
+
+	"github.com/widelands/widelands-metaserver/wlms/packet"
+	. "gopkg.in/check.v1"
 )
 
 type FakeConn struct {
@@ -14,11 +16,13 @@ type FakeConn struct {
 	recvData_Reader *io.PipeReader
 	recvData_Writer *io.PipeWriter
 
-	gotClosed *bool
+	// Pointer so the flag is shared by all value copies of FakeConn (the
+	// server stores the interface value and the test keeps its own copy).
+	gotClosed *atomic.Bool
 }
 
 func NewFakeConn(c *C) FakeConn {
-	f := FakeConn{Packets: make(chan *packet.Packet, 20), gotClosed: new(bool)}
+	f := FakeConn{Packets: make(chan *packet.Packet, 20), gotClosed: &atomic.Bool{}}
 	f.sendData_Reader, f.sendData_Writer = io.Pipe()
 	f.recvData_Reader, f.recvData_Writer = io.Pipe()
 	go f.readPackets()
@@ -44,7 +48,7 @@ func (f FakeConn) ServerReader() io.Reader {
 }
 
 func (f FakeConn) GotClosed() bool {
-	return *f.gotClosed
+	return f.gotClosed.Load()
 }
 
 func (f FakeConn) Read(b []byte) (int, error) {
@@ -61,7 +65,7 @@ func (f FakeConn) Close() error {
 	f.sendData_Writer.Close()
 	f.recvData_Reader.Close()
 	f.recvData_Writer.Close()
-	*f.gotClosed = true
+	f.gotClosed.Store(true)
 	return nil
 }
 

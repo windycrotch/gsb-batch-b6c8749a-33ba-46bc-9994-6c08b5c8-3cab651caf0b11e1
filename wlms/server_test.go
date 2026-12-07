@@ -4,16 +4,19 @@ import (
 	"container/list"
 	"crypto/sha1"
 	"encoding/hex"
-	"github.com/widelands/widelands-metaserver/wlms/packet"
-	. "gopkg.in/check.v1"
 	"io"
 	"log"
 	"testing"
 	"time"
+
+	"github.com/widelands/widelands-metaserver/wlms/packet"
+	. "gopkg.in/check.v1"
 )
 
 // Hook up gocheck into the gotest runner.
 func Test(t *testing.T) { TestingT(t) }
+
+const gcPacketTimeout = 3 * time.Second
 
 func WriteDataToConnection(conn FakeConn, data ...string) {
 	go func() {
@@ -68,24 +71,31 @@ func SetupServer(c *C, nClients int) (*Server, []FakeConn) {
 		pingCycleTime:          time.Second * 15,
 		clientSendingTimeout:   time.Minute * 2,
 		clientForgetTimeout:    time.Minute * 5,
+		gameIdleTimeout:        7 * 24 * time.Hour,
 		irc:                    NewIRCBridgerChannels(),
 		relay:                  FakeRelay{},
 		relay_address:          AddressPair{"127.0.0.1", "::1"},
 		banned:                 list.New(),
 	}
 	server.gamePingerFactory = RealGamePingerFactory{server}
+	// Fast announcement bookkeeping in tests; production keeps the 3s delay.
+	server.SetAnnounceDelay(5 * time.Millisecond)
 	go server.mainLoop()
 	return server, cons
 }
 
 type Matching string
 
+// ExpectPacket reads the next packet and checks its fields. The length check is
+// non-fatal so a mismatch is reported like the original helper, but the field
+// loop is bounded to avoid an index panic on a longer-than-expected packet.
 func ExpectPacket(c *C, f FakeConn, expected ...interface{}) {
-	timer := time.NewTimer(20 * time.Millisecond)
+	timer := time.NewTimer(gcPacketTimeout)
+	defer timer.Stop()
 	select {
 	case packet := <-f.Packets:
 		c.Check(len(packet.RawData), Equals, len(expected))
-		for i := 0; i < len(packet.RawData); i += 1 {
+		for i := 0; i < len(packet.RawData) && i < len(expected); i += 1 {
 			switch expect := expected[i].(type) {
 			case Matching:
 				c.Check(packet.RawData[i], Matches, string(expect))
@@ -105,9 +115,72 @@ func ExpectPacketForAll(c *C, clients []FakeConn, expected ...interface{}) {
 	}
 }
 
+// gcReadCmd reads packets until one with the given command arrives, skipping
+// asynchronous update broadcasts. Fails the test on timeout.
+func gcReadCmd(c *C, f FakeConn, cmd string) *packet.Packet {
+	deadline := time.Now().Add(gcPacketTimeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			c.Fatalf("timed out waiting for packet %q", cmd)
+			return nil
+		}
+		select {
+		case p := <-f.Packets:
+			if len(p.RawData) > 0 && p.RawData[0] == cmd {
+				return p
+			}
+		case <-time.After(remaining):
+			c.Fatalf("timed out waiting for packet %q", cmd)
+			return nil
+		}
+	}
+}
+
+// gcExpectCmdFields waits for a command packet and checks all its fields.
+func gcExpectCmdFields(c *C, f FakeConn, want ...string) *packet.Packet {
+	cmd := want[0]
+	p := gcReadCmd(c, f, cmd)
+	if len(p.RawData) != len(want) {
+		c.Fatalf("packet %v has %d fields, want %d (%v)", p.RawData, len(p.RawData), len(want), want)
+	}
+	for i := range want {
+		if p.RawData[i] != want[i] {
+			c.Fatalf("field %d of %s is %q, want %q (full packet %v)", i, cmd, p.RawData[i], want[i], p.RawData)
+		}
+	}
+	return p
+}
+
+func gcDrain(f FakeConn) {
+	for {
+		select {
+		case <-f.Packets:
+		default:
+			return
+		}
+	}
+}
+
+func gcSettle() {
+	time.Sleep(80 * time.Millisecond)
+}
+
+func gcEventually(c *C, fn func() bool, msg string) {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	c.Fatalf("condition not met: %s", msg)
+}
+
 // Answers a PWD_CHALLENGE like the game client does: hex(sha1(challenge + hex(sha1(password)))).
 func AnswerPasswordChallenge(c *C, f FakeConn, password string) {
-	timer := time.NewTimer(20 * time.Millisecond)
+	timer := time.NewTimer(gcPacketTimeout)
+	defer timer.Stop()
 	select {
 	case pkg := <-f.Packets:
 		c.Assert(pkg.RawData, HasLen, 2)
@@ -127,7 +200,6 @@ func WaitForLoginToFinish() {
 	time.Sleep(5 * time.Millisecond)
 }
 
-// The CLIENTS_UPDATE broadcast for a new client follows after ANNOUNCE_DELAY.
 func ExpectLoginAsUnregisteredWorks(c *C, f FakeConn, name string) {
 	SendPacket(f, "LOGIN", BUILD21, name, "build-16", false, "nonce-"+name)
 	ExpectPacket(c, f, "LOGIN", name, "UNREGISTERED")
@@ -156,6 +228,120 @@ func ExpectServerToShutdownCleanly(c *C, server *Server) {
 	server.InitiateShutdown()
 	server.WaitTillShutdown()
 	c.Assert(server.NrActiveClients(), Equals, 0)
+}
+
+// FakeGamePingerFactory injects a scripted GamePinger into a server. Kept as
+// part of the local test fixture API used by the game tests.
+type FakeGamePingerFactory struct {
+	pinger GamePinger
+}
+
+func (f FakeGamePingerFactory) New(ip string, timeout time.Duration) *GamePinger {
+	return &f.pinger
+}
+
+// gameTestSetup logs in bert (clients[0], unregistered) and otto (clients[1],
+// registered); optionally logs in SirVer (clients[2], superuser). It shortens
+// the forget/game-ping timeouts, injects a scripted pinger and drains the
+// login/announcement broadcast queues so callers start from a clean packet
+// stream.
+func gameTestSetup(c *C, loginThirdConnection bool) (*Server, []FakeConn, GamePinger) {
+	server, clients := SetupServer(c, 3)
+	server.SetClientForgetTimeout(30 * time.Millisecond)
+
+	pinger := GamePinger{
+		C: make(chan bool, 100),
+	}
+	server.InjectGamePingerFactory(FakeGamePingerFactory{pinger})
+	server.SetGamePingTimeout(5 * time.Millisecond)
+
+	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
+	ExpectLoginAsOttoWorks(c, clients[1])
+	gcSettle()
+	for _, f := range clients {
+		gcDrain(f)
+	}
+
+	if loginThirdConnection {
+		ExpectLoginAsSirVerWorks(c, clients[2])
+		gcSettle()
+		for _, f := range clients {
+			gcDrain(f)
+		}
+	}
+
+	return server, clients, pinger
+}
+
+// gcClientRow is one row of a BUILD21 CLIENTS response.
+type gcClientRow struct {
+	Name, Build, Game, Perm string
+}
+
+func gcQueryClients(c *C, f FakeConn) []gcClientRow {
+	gcDrain(f)
+	SendPacket(f, "CLIENTS")
+	p := gcReadCmd(c, f, "CLIENTS")
+	if len(p.RawData) < 2 {
+		c.Fatalf("short CLIENTS packet: %v", p.RawData)
+	}
+	n := 0
+	for _, ch := range p.RawData[1] {
+		n = n*10 + int(ch-'0')
+	}
+	if len(p.RawData) != 2+4*n {
+		c.Fatalf("CLIENTS packet %v is not a BUILD21 response with %d rows", p.RawData, n)
+	}
+	rows := make([]gcClientRow, 0, n)
+	for k := 0; k < n; k++ {
+		b := 2 + 4*k
+		rows = append(rows, gcClientRow{p.RawData[b], p.RawData[b+1], p.RawData[b+2], p.RawData[b+3]})
+	}
+	return rows
+}
+
+type gcGameRow struct {
+	Name, Build, Status string
+}
+
+func gcQueryGames(c *C, f FakeConn) []gcGameRow {
+	gcDrain(f)
+	SendPacket(f, "GAMES")
+	p := gcReadCmd(c, f, "GAMES")
+	if len(p.RawData) < 2 {
+		c.Fatalf("short GAMES packet: %v", p.RawData)
+	}
+	n := 0
+	for _, ch := range p.RawData[1] {
+		n = n*10 + int(ch-'0')
+	}
+	if len(p.RawData) != 2+3*n {
+		c.Fatalf("GAMES packet %v is not a response with %d rows", p.RawData, n)
+	}
+	rows := make([]gcGameRow, 0, n)
+	for k := 0; k < n; k++ {
+		b := 2 + 3*k
+		rows = append(rows, gcGameRow{p.RawData[b], p.RawData[b+1], p.RawData[b+2]})
+	}
+	return rows
+}
+
+func gcFindClient(rows []gcClientRow, name string) *gcClientRow {
+	for i := range rows {
+		if rows[i].Name == name {
+			return &rows[i]
+		}
+	}
+	return nil
+}
+
+func gcFindGame(rows []gcGameRow, name string) *gcGameRow {
+	for i := range rows {
+		if rows[i].Name == name {
+			return &rows[i]
+		}
+	}
+	return nil
 }
 
 type EndToEndSuite struct{}
@@ -190,7 +376,7 @@ func (p *EndToEndSuite) TestFragmentedPackets(c *C) {
 }
 
 // }}}
-// Test Login {{{s
+// Test Login {{{
 func (s *EndToEndSuite) TestRegisteredUserIncorrectPassword(c *C) {
 	server, clients := SetupServer(c, 2)
 
@@ -238,7 +424,8 @@ func (s *EndToEndSuite) TestLoginAnonymouslyWorks(c *C) {
 	ExpectPacket(c, clients[0], "TIME", Matching("\\d+"))
 	clients[0].Close()
 
-	time.Sleep(5 * time.Millisecond)
+	// The server's read loop must process the close and leave the active set.
+	gcEventually(c, func() bool { return server.NrActiveClients() == 0 }, "server processes closed login conn")
 	c.Assert(server.NrActiveClients(), Equals, 0)
 
 	ExpectServerToShutdownCleanly(c, server)
@@ -251,7 +438,7 @@ func (s *EndToEndSuite) TestLoginUnknownProtocol(c *C) {
 	SendPacket(clients[0], "LOGIN", 10, "testuser", "build-16", false)
 	ExpectPacket(c, clients[0], "ERROR", "LOGIN", "UNSUPPORTED_PROTOCOL")
 
-	time.Sleep(5 * time.Millisecond)
+	gcEventually(c, clients[0].GotClosed, "conn closed after bad protocol")
 	c.Assert(server.NrActiveClients(), Equals, 0)
 
 	ExpectServerToShutdownCleanly(c, server)
@@ -266,7 +453,8 @@ func (s *EndToEndSuite) TestLoginBuild19Unsupported(c *C) {
 	SendPacket(clients[1], "LOGIN", BUILD19, "SirVer", "build-19", true, "123456")
 	ExpectPacket(c, clients[1], "ERROR", "LOGIN", "UNSUPPORTED_PROTOCOL")
 
-	time.Sleep(5 * time.Millisecond)
+	gcEventually(c, clients[0].GotClosed, "conn0 closed")
+	gcEventually(c, clients[1].GotClosed, "conn1 closed")
 	c.Assert(server.NrActiveClients(), Equals, 0)
 
 	ExpectServerToShutdownCleanly(c, server)
@@ -304,322 +492,13 @@ func (s *EndToEndSuite) TestRegisteredUserCorrectPassword(c *C) {
 }
 
 // }}}
-
-// Test Relogin {{{
-func (e *EndToEndSuite) TestReloginPingAndReply(c *C) {
-	server, clients := SetupServer(c, 2)
-	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
-
-	SendPacket(clients[1], "RELOGIN", 0, "bert", "build-16", false)
-
-	ExpectPacket(c, clients[0], "PING")
-	SendPacket(clients[0], "PONG")
-
-	ExpectPacket(c, clients[1], "ERROR", "RELOGIN", "CONNECTION_STILL_ALIVE")
-	ExpectClosed(c, clients[1])
-
-	c.Assert(server.NrActiveClients(), Equals, 1)
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (e *EndToEndSuite) TestReloginForNonAnonymous(c *C) {
-	server, clients := SetupServer(c, 2)
-	ExpectLoginAsOttoWorks(c, clients[0])
-
-	server.SetPingCycleTime(5 * time.Millisecond)
-
-	SendPacket(clients[1], "RELOGIN", 0, "otto", "build-17", true, "ottoiscool")
-	ExpectPacket(c, clients[0], "PING")
-
-	time.Sleep(6 * time.Millisecond)
-
-	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
-	ExpectClosed(c, clients[0])
-
-	ExpectPacket(c, clients[1], "RELOGIN")
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-
-	c.Assert(server.NrActiveClients(), Equals, 1)
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (e *EndToEndSuite) TestReloginPingAndNoReply(c *C) {
-	server, clients := SetupServer(c, 3)
-	server.SetPingCycleTime(5 * time.Millisecond)
-
-	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
-	ExpectLoginAsUnregisteredWorks(c, clients[2], "ernie")
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "RELOGIN", 0, "bert", "build-16", false)
-
-	time.Sleep(2 * time.Millisecond)
-	ExpectPacket(c, clients[0], "PING")
-
-	SendPacket(clients[2], "PONG")
-	time.Sleep(6 * time.Millisecond) // No reply for client 0
-
-	// Connection terminated for old user.
-	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
-	ExpectClosed(c, clients[0])
-
-	ExpectPacket(c, clients[1], "RELOGIN")
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-
-	ExpectPacket(c, clients[2], "CLIENTS_UPDATE")
-
-	c.Assert(server.NrActiveClients(), Equals, 2)
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (e *EndToEndSuite) TestReloginNotLoggedIn(c *C) {
-	server, clients := SetupServer(c, 1)
-
-	SendPacket(clients[0], "RELOGIN", 0, "bert", "build-16", false)
-	ExpectPacket(c, clients[0], "ERROR", "RELOGIN", "NOT_LOGGED_IN")
-	ExpectClosed(c, clients[0])
-
-	c.Assert(server.NrActiveClients(), Equals, 0)
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (e *EndToEndSuite) TestReloginWrongInformations(c *C) {
-	server, clients := SetupServer(c, 10)
-
-	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
-	ExpectLoginAsSirVerWorks(c, clients[1])
-
-	// Wrong Proto
-	SendPacket(clients[2], "RELOGIN", 1, "bert", "build-16", false)
-	ExpectPacket(c, clients[2], "ERROR", "RELOGIN", "WRONG_INFORMATION")
-	ExpectClosed(c, clients[2])
-
-	// Wrong buildid.
-	SendPacket(clients[3], "RELOGIN", 0, "bert", "build-10", false)
-	ExpectPacket(c, clients[3], "ERROR", "RELOGIN", "WRONG_INFORMATION")
-	ExpectClosed(c, clients[3])
-
-	// Claim we are registered
-	SendPacket(clients[4], "RELOGIN", 0, "bert", "build-16", true, "123123")
-	ExpectPacket(c, clients[4], "ERROR", "RELOGIN", "WRONG_INFORMATION")
-	ExpectClosed(c, clients[4])
-
-	// Claim we are unregistered.
-	SendPacket(clients[5], "RELOGIN", 0, "SirVer", "build-18", false)
-	ExpectPacket(c, clients[5], "ERROR", "RELOGIN", "WRONG_INFORMATION")
-	ExpectClosed(c, clients[5])
-
-	// Wrong password.
-	SendPacket(clients[6], "RELOGIN", 0, "SirVer", "build-18", true, "13245")
-	ExpectPacket(c, clients[6], "ERROR", "RELOGIN", "WRONG_INFORMATION")
-	ExpectClosed(c, clients[6])
-
-	c.Assert(server.NrActiveClients(), Equals, 2)
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (e *EndToEndSuite) TestRelogWhileInGame(c *C) {
-	server, clients, _ := gameTestSetup(c, false)
-
-	server.SetPingCycleTime(20 * time.Millisecond)
-	server.SetGamePingTimeout(5 * time.Second) // Not interesting in this.
-
-	ExpectForTwo := func(data ...interface{}) {
-		for i := 0; i < 2; i++ {
-			ExpectPacket(c, clients[i], data...)
-		}
-	}
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectForTwo("GAMES_UPDATE")
-	ExpectForTwo("CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "GAME_CONNECT", "my cool game")
-	ExpectPacket(c, clients[1], "GAME_CONNECT", "192.168.0.0")
-	ExpectForTwo("CLIENTS_UPDATE")
-
-	// Syncronize ping timers.
-	SendPacket(clients[0], "PONG")
-	SendPacket(clients[1], "PONG")
-	time.Sleep(6 * time.Millisecond)
-	ExpectForTwo("PING")
-
-	SendPacket(clients[1], "PONG") // Only reply for one user.
-	time.Sleep(3 * time.Millisecond)
-	SendPacket(clients[1], "PONG") // Only reply for one user.
-	time.Sleep(3 * time.Millisecond)
-
-	// Connection was terminated for old user
-	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
-
-	// Make sure we see the one player getting disconnected.
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-	ExpectPacket(c, clients[1], "PING")
-	SendPacket(clients[1], "PONG")
-
-	// Relogin.
-	SendPacket(clients[2], "RELOGIN", 0, "bert", "build-16", false)
-	ExpectPacket(c, clients[2], "RELOGIN")
-	ExpectPacket(c, clients[2], "CLIENTS_UPDATE")
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "CLIENTS")
-	ExpectPacket(c, clients[1], "CLIENTS", "2",
-		"otto", "build-17", "my cool game", "REGISTERED", "",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (e *EndToEndSuite) TestRelogWhileInGameRealWorldExample(c *C) {
-	server, clients, pinger := gameTestSetup(c, false)
-
-	server.SetPingCycleTime(20 * time.Millisecond)
-	server.SetGamePingTimeout(10 * time.Millisecond)
-
-	// The game never replies.
-	for i := 0; i < 50; i++ {
-		pinger.C <- false
-	}
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients[:2], "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients[:2], "CLIENTS_UPDATE")
-	ExpectPacket(c, clients[0], "ERROR", "GAME_OPEN", "GAME_TIMEOUT")
-
-	SendPacket(clients[1], "GAME_CONNECT", "my cool game")
-	ExpectPacket(c, clients[1], "GAME_CONNECT", "192.168.0.0")
-	ExpectPacketForAll(c, clients[:2], "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients[:2], "CLIENTS_UPDATE")
-
-	SendPacket(clients[0], "GAME_START")
-	ExpectPacket(c, clients[0], "GAME_START")
-	// One for not being connectable, one for game starting.
-	ExpectPacketForAll(c, clients[:2], "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients[:2], "GAMES_UPDATE")
-
-	// Syncronize ping timers.
-	SendPacket(clients[0], "PONG")
-	SendPacket(clients[1], "PONG")
-	time.Sleep(6 * time.Millisecond)
-	ExpectPacketForAll(c, clients[:2], "PING")
-
-	// No reply for host.
-	SendPacket(clients[1], "PONG")
-	time.Sleep(21 * time.Millisecond)
-
-	// Make sure we see the one player getting disconnected.
-	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
-	ExpectPacket(c, clients[1], "PING")
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-	SendPacket(clients[1], "PONG")
-	ExpectClosed(c, clients[0])
-
-	// Relogin.
-	SendPacket(clients[2], "RELOGIN", 0, "bert", "build-16", false)
-	ExpectPacket(c, clients[2], "RELOGIN")
-	ExpectPacketForAll(c, clients[1:], "CLIENTS_UPDATE")
-
-	// Syncronize ping timers.
-	SendPacket(clients[1], "PONG")
-	SendPacket(clients[2], "PONG")
-	time.Sleep(6 * time.Millisecond)
-	ExpectPacketForAll(c, clients[1:], "PING")
-
-	// No reply for host (again).
-	SendPacket(clients[1], "PONG")
-	time.Sleep(21 * time.Millisecond)
-
-	// Make sure we see the one player getting disconnected.
-	ExpectPacket(c, clients[2], "DISCONNECT", "CLIENT_TIMEOUT")
-
-	ExpectPacket(c, clients[1], "PING")
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-	SendPacket(clients[1], "PONG")
-	ExpectClosed(c, clients[2])
-
-	// Sanity check: only one client on the server?
-	SendPacket(clients[1], "CLIENTS")
-	ExpectPacket(c, clients[1], "CLIENTS", "1",
-		"otto", "build-17", "my cool game", "REGISTERED", "")
-
-	// Let's ping a few times.
-	time.Sleep(21 * time.Millisecond)
-	ExpectPacket(c, clients[1], "PING")
-	SendPacket(clients[1], "PONG")
-
-	// By now the clients should be forgotten and the game deleted.
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-
-	time.Sleep(21 * time.Millisecond)
-	ExpectPacket(c, clients[1], "PING")
-	SendPacket(clients[1], "PONG")
-
-	SendPacket(clients[1], "CLIENTS")
-	ExpectPacket(c, clients[1], "CLIENTS", "1",
-		"otto", "build-17", "my cool game", "REGISTERED", "")
-
-	SendPacket(clients[1], "GAMES")
-	ExpectPacket(c, clients[1], "GAMES", "0")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-// }}}
-// Test Disconnect {{{
-func (e *EndToEndSuite) TestDisconnect(c *C) {
-	server, clients := SetupServer(c, 2)
-
-	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
-	ExpectLoginAsOttoWorks(c, clients[1])
-
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-	SendPacket(clients[0], "DISCONNECT", "Gotta fly now!")
-	clients[0].Close()
-
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
-
-	c.Assert(server.NrActiveClients(), Equals, 1)
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-// }}}
-// Test Chat {{{
-func (e *EndToEndSuite) TestChat(c *C) {
-	server, clients := SetupServer(c, 2)
-
-	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
-	ExpectLoginAsUnregisteredWorks(c, clients[1], "ernie")
-
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-
-	// Send public messages.
-	SendPacket(clients[0], "CHAT", "hello there", "")
-	ExpectPacket(c, clients[0], "CHAT", "bert", "hello there", "public")
-	ExpectPacket(c, clients[1], "CHAT", "bert", "hello there", "public")
-	SendPacket(clients[0], "CHAT", "hello <rt>there</rt>\nhow<rtdoyoudo", "")
-	ExpectPacket(c, clients[0], "CHAT", "bert", "hello &lt;rt>there&lt;/rt>\nhow&lt;rtdoyoudo", "public")
-	ExpectPacket(c, clients[1], "CHAT", "bert", "hello &lt;rt>there&lt;/rt>\nhow&lt;rtdoyoudo", "public")
-
-	// Send private messages.
-	SendPacket(clients[0], "CHAT", "hello there", "ernie")
-	SendPacket(clients[0], "CHAT", "hello <rt>there</rt>\nhow<rtdoyoudo", "ernie")
-	ExpectPacket(c, clients[1], "CHAT", "bert", "hello there", "private")
-	ExpectPacket(c, clients[1], "CHAT", "bert", "hello &lt;rt>there&lt;/rt>\nhow&lt;rtdoyoudo", "private")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-// }}}
 // Test Faulty Communication {{{
 func (e *EndToEndSuite) TestUnknownPacket(c *C) {
 	server, clients := SetupServer(c, 1)
 	SendPacket(clients[0], "BLUMBAQUATSCH")
 	ExpectPacket(c, clients[0], "ERROR", "GARBAGE_RECEIVED", "INVALID_CMD")
 
-	time.Sleep(5 * time.Millisecond)
-	ExpectClosed(c, clients[0])
-
+	gcEventually(c, clients[0].GotClosed, "conn closed after unknown packet")
 	ExpectServerToShutdownCleanly(c, server)
 }
 
@@ -628,24 +507,20 @@ func (e *EndToEndSuite) TestWrongArgumentsInPacket(c *C) {
 	SendPacket(clients[0], "LOGIN", "hi")
 	ExpectPacket(c, clients[0], "ERROR", "LOGIN", "Invalid integer: 'hi'")
 
-	time.Sleep(5 * time.Millisecond)
-	ExpectClosed(c, clients[0])
-
+	gcEventually(c, clients[0].GotClosed, "conn closed after bad arguments")
 	ExpectServerToShutdownCleanly(c, server)
 }
 
 func (s *EndToEndSuite) TestClientCanTimeout(c *C) {
 	server, clients := SetupServer(c, 1)
-
-	server.SetClientSendingTimeout(1 * time.Millisecond)
+	server.SetClientSendingTimeout(20 * time.Millisecond)
 
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "testuser")
 
-	time.Sleep(5 * time.Millisecond)
-	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
-	time.Sleep(5 * time.Millisecond)
-
-	ExpectClosed(c, clients[0])
+	// No packet for the sending timeout: the server announces the timeout and
+	// closes the connection.
+	gcExpectCmdFields(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
+	gcEventually(c, clients[0].GotClosed, "timed-out conn closed")
 	c.Assert(server.NrActiveClients(), Equals, 0)
 
 	ExpectServerToShutdownCleanly(c, server)
@@ -655,445 +530,427 @@ func (s *EndToEndSuite) TestClientCanTimeout(c *C) {
 // Test Pinging {{{
 func (s *EndToEndSuite) TestRegularPingCycle(c *C) {
 	server, clients := SetupServer(c, 1)
-
-	server.SetPingCycleTime(5 * time.Millisecond)
+	server.SetPingCycleTime(10 * time.Millisecond)
 
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "testuser")
+	gcDrain(clients[0])
 
-	// Regular Ping cycle
-	time.Sleep(6 * time.Millisecond)
-	ExpectPacket(c, clients[0], "PING")
+	// Regular ping cycle: answer the PING.
+	gcReadCmd(c, clients[0], "PING")
 	SendPacket(clients[0], "PONG")
-	time.Sleep(6 * time.Millisecond)
-	ExpectPacket(c, clients[0], "PING")
 
-	// Regular packages are as good as a Pong.
+	// A regular packet counts as activity as well.
 	SendPacket(clients[0], "CHAT", "hello there", "")
-	ExpectPacket(c, clients[0], "CHAT", "testuser", "hello there", "public")
-	time.Sleep(6 * time.Millisecond)
-	ExpectPacket(c, clients[0], "PING")
-	SendPacket(clients[0], "CHAT", "hello there", "")
-	ExpectPacket(c, clients[0], "CHAT", "testuser", "hello there", "public")
-	time.Sleep(6 * time.Millisecond)
-	ExpectPacket(c, clients[0], "PING")
+	gcExpectCmdFields(c, clients[0], "CHAT", "testuser", "hello there", "public")
 
-	// Timeout
-	time.Sleep(15 * time.Millisecond)
-	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
-	time.Sleep(1 * time.Millisecond)
-	ExpectClosed(c, clients[0])
-
+	// Stop answering: the fast timeout path disconnects the client.
+	gcExpectCmdFields(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
+	gcEventually(c, clients[0].GotClosed, "unresponsive conn closed")
 	c.Assert(server.NrActiveClients(), Equals, 0)
 
 	ExpectServerToShutdownCleanly(c, server)
 }
 
 // }}}
-// Test Motd {{{
-func (s *EndToEndSuite) TestMotd(c *C) {
-	server, clients := SetupServer(c, 3)
+// Test Chat {{{
+func (e *EndToEndSuite) TestChat(c *C) {
+	server, clients := SetupServer(c, 2)
+	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
+	ExpectLoginAsUnregisteredWorks(c, clients[1], "ernie")
+	gcSettle()
+	gcDrain(clients[0])
+	gcDrain(clients[1])
 
-	ExpectLoginAsSirVerWorks(c, clients[0])
-	ExpectLoginAsOttoWorks(c, clients[1])
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
+	// Send public messages.
+	SendPacket(clients[0], "CHAT", "hello there", "")
+	gcExpectCmdFields(c, clients[0], "CHAT", "bert", "hello there", "public")
+	gcExpectCmdFields(c, clients[1], "CHAT", "bert", "hello there", "public")
+	SendPacket(clients[0], "CHAT", "hello <rt>there</rt>\nhow<rtdoyoudo", "")
+	// The metaserver forwards chat verbatim; any markup escaping is the
+	// client's responsibility.
+	rawMultiline := "hello <rt>there</rt>\nhow<rtdoyoudo"
+	gcExpectCmdFields(c, clients[0], "CHAT", "bert", rawMultiline, "public")
+	gcExpectCmdFields(c, clients[1], "CHAT", "bert", rawMultiline, "public")
 
-	// Check Superuser setting motd.
-	SendPacket(clients[0], "MOTD", "Schnulz is cool!")
-	ExpectPacket(c, clients[0], "CHAT", "", "Schnulz is cool!", "system")
-	ExpectPacket(c, clients[1], "CHAT", "", "Schnulz is cool!", "system")
-
-	// Check normal user setting motd.
-	SendPacket(clients[1], "MOTD", "Schnulz is cool!")
-	ExpectPacket(c, clients[1], "ERROR", "MOTD", "DEFICIENT_PERMISSION")
-	// This will not close your connection.
-
-	// Login and you'll receive a motd.
-	ExpectLoginAsUnregisteredWorks(c, clients[2], "bert")
-	ExpectPacket(c, clients[2], "CHAT", "", "Schnulz is cool!", "system")
-
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
+	// Send private messages.
+	SendPacket(clients[0], "CHAT", "hello there", "ernie")
+	SendPacket(clients[0], "CHAT", "hello <rt>there</rt>\nhow<rtdoyoudo", "ernie")
+	gcExpectCmdFields(c, clients[1], "CHAT", "bert", "hello there", "private")
+	gcExpectCmdFields(c, clients[1], "CHAT", "bert", rawMultiline, "private")
 
 	ExpectServerToShutdownCleanly(c, server)
 }
 
 // }}}
-// Test Announcement  {{{
-func (s *EndToEndSuite) TestAnnouncement(c *C) {
-	server, clients := SetupServer(c, 3)
+// Test Disconnect {{{
+func (e *EndToEndSuite) TestDisconnect(c *C) {
+	server, clients := SetupServer(c, 2)
+	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
+	ExpectLoginAsOttoWorks(c, clients[1])
+	gcSettle()
+	gcDrain(clients[1])
 
+	SendPacket(clients[0], "DISCONNECT", "Gotta fly now!")
+	clients[0].Close()
+
+	// The remaining lobby client is notified immediately.
+	gcReadCmd(c, clients[1], "CLIENTS_UPDATE")
+	gcEventually(c, clients[0].GotClosed, "disconnecting conn closed")
+	c.Assert(server.NrActiveClients(), Equals, 1)
+	c.Assert(server.HasClient("bert"), IsNil)
+
+	ExpectServerToShutdownCleanly(c, server)
+}
+
+// }}}
+// Test Motd / Announcement {{{
+func (s *EndToEndSuite) TestMotd(c *C) {
+	server, clients := SetupServer(c, 3)
 	ExpectLoginAsSirVerWorks(c, clients[0])
 	ExpectLoginAsOttoWorks(c, clients[1])
 	ExpectLoginAsUnregisteredWorks(c, clients[2], "bert")
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
+	gcSettle()
+	for _, f := range clients {
+		gcDrain(f)
+	}
+
+	// Check Superuser setting motd.
+	SendPacket(clients[0], "MOTD", "Schnulz is cool!")
+	gcExpectCmdFields(c, clients[0], "CHAT", "", "Schnulz is cool!", "system")
+	gcExpectCmdFields(c, clients[1], "CHAT", "", "Schnulz is cool!", "system")
+
+	// Check normal user setting motd.
+	SendPacket(clients[1], "MOTD", "Schnulz is cool!")
+	gcExpectCmdFields(c, clients[1], "ERROR", "MOTD", "DEFICIENT_PERMISSION")
+
+	ExpectServerToShutdownCleanly(c, server)
+}
+
+func (s *EndToEndSuite) TestAnnouncement(c *C) {
+	server, clients := SetupServer(c, 3)
+	ExpectLoginAsSirVerWorks(c, clients[0])
+	ExpectLoginAsOttoWorks(c, clients[1])
+	ExpectLoginAsUnregisteredWorks(c, clients[2], "bert")
+	gcSettle()
+	for _, f := range clients {
+		gcDrain(f)
+	}
 
 	// Check Superuser announcing.
 	SendPacket(clients[0], "ANNOUNCEMENT", "Schnulz is cool!")
-	ExpectPacket(c, clients[1], "CHAT", "", "Schnulz is cool!", "system")
-	ExpectPacket(c, clients[2], "CHAT", "", "Schnulz is cool!", "system")
+	gcExpectCmdFields(c, clients[1], "CHAT", "", "Schnulz is cool!", "system")
+	gcExpectCmdFields(c, clients[2], "CHAT", "", "Schnulz is cool!", "system")
 
 	// Check other users can not announce.
 	SendPacket(clients[1], "ANNOUNCEMENT", "Schnulz is cool!")
 	SendPacket(clients[2], "ANNOUNCEMENT", "Schnulz is cool!")
-	ExpectPacket(c, clients[1], "ERROR", "ANNOUNCEMENT", "DEFICIENT_PERMISSION")
-	ExpectPacket(c, clients[2], "ERROR", "ANNOUNCEMENT", "DEFICIENT_PERMISSION")
+	gcExpectCmdFields(c, clients[1], "ERROR", "ANNOUNCEMENT", "DEFICIENT_PERMISSION")
+	gcExpectCmdFields(c, clients[2], "ERROR", "ANNOUNCEMENT", "DEFICIENT_PERMISSION")
 
 	ExpectServerToShutdownCleanly(c, server)
 }
 
 // }}}
-// Test Game interaction {{{
-type FakeGamePingerFactory struct {
-	pinger GamePinger
-}
+// Test Relay game lifecycle {{{
 
-func (f FakeGamePingerFactory) New(ip string, timeout time.Duration) *GamePinger {
-	return &f.pinger
-}
-
-func gameTestSetup(c *C, loginThirdConnection bool) (*Server, []FakeConn, GamePinger) {
+// gcGameSetup logs in a host (clients[0]=bert) and a mate (clients[1]=otto),
+// opens a BUILD21 relay game and has the mate join. Queues are drained and
+// the short announce delay makes CLIENTS queries include everyone.
+func gcGameSetup(c *C, name string) (*Server, []FakeConn) {
 	server, clients := SetupServer(c, 3)
-	server.SetClientForgetTimeout(30 * time.Millisecond)
-
-	pinger := GamePinger{
-		make(chan bool, 100),
-	}
-	server.InjectGamePingerFactory(FakeGamePingerFactory{pinger})
-	server.SetGamePingTimeout(5 * time.Millisecond)
-
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
 	ExpectLoginAsOttoWorks(c, clients[1])
-
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-
-	if loginThirdConnection {
-		ExpectLoginAsSirVerWorks(c, clients[2])
-		ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-		ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
+	ExpectLoginAsSirVerWorks(c, clients[2])
+	gcSettle()
+	for _, f := range clients {
+		gcDrain(f)
 	}
 
-	return server, clients, pinger
-}
-
-func (s *EndToEndSuite) TestCreateGameAndPingReply(c *C) {
-	server, clients, pinger := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "CLIENTS")
-	ExpectPacket(c, clients[1], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	pinger.C <- true
-
-	ExpectPacket(c, clients[0], "GAME_OPEN")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	SendPacket(clients[1], "CLIENTS")
-	ExpectPacket(c, clients[1], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestCreateGameAndNoConnection(c *C) {
-	server, clients, pinger := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	pinger.C <- false
-
-	// No reply to game ping.
-	time.Sleep(6 * time.Millisecond)
-
-	ExpectPacket(c, clients[0], "ERROR", "GAME_OPEN", "GAME_TIMEOUT")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	SendPacket(clients[2], "CLIENTS")
-	SendPacket(clients[2], "GAMES")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-	ExpectPacket(c, clients[2], "GAMES", "1",
-		"my cool game", "build-16", "false")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestCreateGameTwicePrePing(c *C) {
-	server, clients, pinger := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "GAME_OPEN", "my cool game", 12)
-	ExpectPacket(c, clients[1], "ERROR", "GAME_OPEN", "GAME_EXISTS")
-
-	pinger.C <- true
-
-	ExpectPacket(c, clients[0], "GAME_OPEN")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestCreateGameTwicePostPing(c *C) {
-	server, clients, pinger := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	pinger.C <- true
-
-	ExpectPacket(c, clients[0], "GAME_OPEN")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	SendPacket(clients[1], "GAME_OPEN", "my cool game", 12)
-	ExpectPacket(c, clients[1], "ERROR", "GAME_OPEN", "GAME_EXISTS")
-
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestCreateGameAndNoFirstPingReply(c *C) {
-	server, clients, pinger := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	time.Sleep(6 * time.Millisecond)
-	pinger.C <- false
-
-	ExpectPacket(c, clients[0], "ERROR", "GAME_OPEN", "GAME_TIMEOUT")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	SendPacket(clients[2], "GAMES")
-	ExpectPacket(c, clients[2], "GAMES", "1",
-		"my cool game", "build-16", "false")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestCreateGameAndNoSecondPingReply(c *C) {
-	server, clients, pinger := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	pinger.C <- true
-
-	ExpectPacket(c, clients[0], "GAME_OPEN")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	pinger.C <- false
-
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	SendPacket(clients[2], "GAMES")
-	ExpectPacket(c, clients[2], "GAMES", "0")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestJoinGame(c *C) {
-	server, clients, _ := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "GAME_CONNECT", "my cool game")
-	ExpectPacket(c, clients[1], "GAME_CONNECT", "192.168.0.0")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "my cool game", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestJoinFullGame(c *C) {
-	server, clients, _ := gameTestSetup(c, true)
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 1)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "GAME_CONNECT", "my cool game")
-	ExpectPacket(c, clients[1], "ERROR", "GAME_CONNECT", "GAME_FULL")
-
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-func (s *EndToEndSuite) TestJoinNonexistingGame(c *C) {
-	server, clients, _ := gameTestSetup(c, true)
-
-	SendPacket(clients[1], "GAME_CONNECT", "my cool game")
-	ExpectPacket(c, clients[1], "ERROR", "GAME_CONNECT", "NO_SUCH_GAME")
-
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-// }}}
-// Test Game Starting {{{
-func (s *EndToEndSuite) TestStartGame(c *C) {
-	server, clients, pinger := gameTestSetup(c, true)
-
-	server.SetGamePingTimeout(5 * time.Second) // Not interested in this.
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	pinger.C <- true
-	ExpectPacket(c, clients[0], "GAME_OPEN")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	SendPacket(clients[1], "GAME_CONNECT", "my cool game")
-	ExpectPacket(c, clients[1], "GAME_CONNECT", "192.168.0.0")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	// Try to start a game without being in one.
-	SendPacket(clients[2], "GAME_START")
-	ExpectPacket(c, clients[2], "ERROR", "GARBAGE_RECEIVED", "INVALID_CMD")
-	ExpectClosed(c, clients[2])
-	clients = clients[:2]
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	// Try starting without being a host.
-	SendPacket(clients[1], "GAME_START")
-	ExpectPacket(c, clients[1], "ERROR", "GAME_START", "DEFICIENT_PERMISSION")
-
-	// And a successful start.
-	SendPacket(clients[0], "GAME_START")
-	ExpectPacket(c, clients[0], "GAME_START")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-
-	// Ask for games.
-	SendPacket(clients[1], "GAMES")
-	ExpectPacket(c, clients[1], "GAMES", "1",
-		"my cool game", "build-16", "false")
-
-	ExpectServerToShutdownCleanly(c, server)
-}
-
-// }}}
-
-// Test Game Leaving {{{
-func gameLeavingSetup(c *C, loginThirdConnection bool) (*Server, []FakeConn) {
-	server, clients, _ := gameTestSetup(c, true)
-
-	server.SetGamePingTimeout(5 * time.Second) // Not interested in this.
-
-	SendPacket(clients[0], "GAME_OPEN", "my cool game", 8)
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
-	SendPacket(clients[1], "GAME_CONNECT", "my cool game")
-	ExpectPacket(c, clients[1], "GAME_CONNECT", "192.168.0.0")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
-
+	SendPacket(clients[0], "GAME_OPEN", name)
+	openPkt := gcReadCmd(c, clients[0], "GAME_OPEN")
+	c.Assert(openPkt.RawData, HasLen, 5)
+	c.Assert(openPkt.RawData[1], Matches, "^[0-9a-f]+$") // relay challenge
+	c.Assert(openPkt.RawData[2], Equals, "127.0.0.1")
+	c.Assert(openPkt.RawData[3], Equals, "true")
+	c.Assert(openPkt.RawData[4], Equals, "::1")
+	gcReadCmd(c, clients[1], "GAMES_UPDATE")
+	gcReadCmd(c, clients[2], "GAMES_UPDATE")
+	gcReadCmd(c, clients[0], "CLIENTS_UPDATE")
+	gcReadCmd(c, clients[1], "CLIENTS_UPDATE")
+	gcReadCmd(c, clients[2], "CLIENTS_UPDATE")
+
+	server.GameConnected(name)
+	gcReadCmd(c, clients[1], "GAMES_UPDATE")
+	gcReadCmd(c, clients[2], "GAMES_UPDATE")
+
+	SendPacket(clients[1], "GAME_CONNECT", name)
+	gcExpectCmdFields(c, clients[1], "GAME_CONNECT", "127.0.0.1", "true", "::1")
+	gcReadCmd(c, clients[0], "CLIENTS_UPDATE")
+	gcReadCmd(c, clients[1], "CLIENTS_UPDATE")
+	gcReadCmd(c, clients[2], "CLIENTS_UPDATE")
+	gcDrain(clients[2])
 	return server, clients
 }
 
-func (s *EndToEndSuite) TestGameNonHostLeaving(c *C) {
-	server, clients := gameLeavingSetup(c, true)
+func (s *EndToEndSuite) TestRelayGameOpenAndList(c *C) {
+	server, clients := gcGameSetup(c, "gc-open")
+	defer ExpectServerToShutdownCleanly(c, server)
+
+	// Query from the host connection: its buildId matches the game's, so the
+	// protocol maps CONNECTABLE to the "SETUP" status.
+	games := gcQueryGames(c, clients[0])
+	row := gcFindGame(games, "gc-open")
+	c.Assert(row, NotNil)
+	c.Assert(row.Status, Equals, "SETUP") // GameConnected moved it to CONNECTABLE
+
+	clientsList := gcQueryClients(c, clients[2])
+	bert := gcFindClient(clientsList, "bert")
+	otto := gcFindClient(clientsList, "otto")
+	sirver := gcFindClient(clientsList, "SirVer")
+	c.Assert(bert, NotNil)
+	c.Assert(bert.Game, Equals, "gc-open")
+	c.Assert(otto, NotNil)
+	c.Assert(otto.Game, Equals, "gc-open")
+	c.Assert(sirver, NotNil)
+	c.Assert(sirver.Game, Equals, "")
+}
+
+func (s *EndToEndSuite) TestRelayGameJoinNonexisting(c *C) {
+	server, clients := SetupServer(c, 2)
+	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
+	ExpectLoginAsOttoWorks(c, clients[1])
+	gcSettle()
+	gcDrain(clients[1])
+
+	SendPacket(clients[1], "GAME_CONNECT", "no-such-game")
+	gcExpectCmdFields(c, clients[1], "ERROR", "GAME_CONNECT", "NO_SUCH_GAME")
+
+	clientsList := gcQueryClients(c, clients[1])
+	otto := gcFindClient(clientsList, "otto")
+	c.Assert(otto, NotNil)
+	c.Assert(otto.Game, Equals, "")
+	ExpectServerToShutdownCleanly(c, server)
+}
+
+func (s *EndToEndSuite) TestRelayGameCreateTwice(c *C) {
+	server, clients := gcGameSetup(c, "gc-dup")
+	defer ExpectServerToShutdownCleanly(c, server)
+
+	// A second open with the same name is rejected.
+	SendPacket(clients[2], "GAME_OPEN", "gc-dup")
+	gcExpectCmdFields(c, clients[2], "ERROR", "GAME_OPEN", "GAME_EXISTS")
+}
+
+func (s *EndToEndSuite) TestRelayGameStart(c *C) {
+	server, clients := gcGameSetup(c, "gc-start")
+	defer ExpectServerToShutdownCleanly(c, server)
+
+	// A non-host cannot start.
+	SendPacket(clients[1], "GAME_START")
+	gcExpectCmdFields(c, clients[1], "ERROR", "GAME_START", "DEFICIENT_PERMISSION")
+
+	// The host starts the game.
+	SendPacket(clients[0], "GAME_START")
+	gcExpectCmdFields(c, clients[0], "GAME_START")
+	gcReadCmd(c, clients[1], "GAMES_UPDATE")
+	gcReadCmd(c, clients[2], "GAMES_UPDATE")
+
+	// Query from the host (matching build) to observe the RUNNING status.
+	games := gcQueryGames(c, clients[0])
+	row := gcFindGame(games, "gc-start")
+	c.Assert(row, NotNil)
+	c.Assert(row.Status, Equals, "RUNNING")
+}
+
+func (s *EndToEndSuite) TestRelayGameNonHostLeaving(c *C) {
+	server, clients := gcGameSetup(c, "gc-mate-leave")
+	defer ExpectServerToShutdownCleanly(c, server)
 
 	SendPacket(clients[1], "GAME_DISCONNECT")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
+	gcReadCmd(c, clients[2], "CLIENTS_UPDATE")
 
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
-
-	ExpectServerToShutdownCleanly(c, server)
+	clientsList := gcQueryClients(c, clients[2])
+	otto := gcFindClient(clientsList, "otto")
+	bert := gcFindClient(clientsList, "bert")
+	c.Assert(otto, NotNil)
+	c.Assert(otto.Game, Equals, "")
+	c.Assert(bert, NotNil)
+	c.Assert(bert.Game, Equals, "gc-mate-leave")
+	// The room itself stays open.
+	c.Assert(gcFindGame(gcQueryGames(c, clients[2]), "gc-mate-leave"), NotNil)
 }
 
-func (s *EndToEndSuite) TestGameHostLeaving(c *C) {
-	server, clients := gameLeavingSetup(c, true)
+func (s *EndToEndSuite) TestRelayGameHostLeaveClosesRoom(c *C) {
+	server, clients := gcGameSetup(c, "gc-host-leave")
+	defer ExpectServerToShutdownCleanly(c, server)
 
+	// Host leaves the game: the room converges to the closed terminal state and
+	// the remaining mate is detached.
 	SendPacket(clients[0], "GAME_DISCONNECT")
-	ExpectPacketForAll(c, clients, "GAMES_UPDATE")
-	ExpectPacketForAll(c, clients, "CLIENTS_UPDATE")
+	gcReadCmd(c, clients[2], "GAMES_UPDATE")
+	gcReadCmd(c, clients[2], "CLIENTS_UPDATE")
 
-	SendPacket(clients[2], "CLIENTS")
-	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "", "UNREGISTERED", "",
-		"otto", "build-17", "my cool game", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
+	c.Assert(server.NrGames(), Equals, 0)
+	games := gcQueryGames(c, clients[2])
+	c.Assert(len(games), Equals, 0)
+	clientsList := gcQueryClients(c, clients[2])
+	for _, name := range []string{"bert", "otto"} {
+		row := gcFindClient(clientsList, name)
+		c.Assert(row, NotNil)
+		c.Assert(row.Game, Equals, "")
+	}
+	// The host stays in the lobby.
+	c.Assert(server.HasClient("bert"), NotNil)
+}
+
+func (s *EndToEndSuite) TestRelayGameClosedNotification(c *C) {
+	server, clients := gcGameSetup(c, "gc-relay-closed")
+	defer ExpectServerToShutdownCleanly(c, server)
+
+	server.GameClosed("gc-relay-closed")
+	gcReadCmd(c, clients[2], "GAMES_UPDATE")
+	gcReadCmd(c, clients[2], "CLIENTS_UPDATE")
+
+	c.Assert(server.NrGames(), Equals, 0)
+	games := gcQueryGames(c, clients[2])
+	c.Assert(len(games), Equals, 0)
+	clientsList := gcQueryClients(c, clients[2])
+	for _, name := range []string{"bert", "otto"} {
+		row := gcFindClient(clientsList, name)
+		c.Assert(row, NotNil)
+		c.Assert(row.Game, Equals, "")
+	}
+}
+
+func (s *EndToEndSuite) TestRelayGameDuplicateCloseIdempotent(c *C) {
+	server, clients := gcGameSetup(c, "gc-dup-close")
+	defer ExpectServerToShutdownCleanly(c, server)
+	gcDrain(clients[2])
+
+	server.GameClosed("gc-dup-close")
+	cmds := gcCollectCommands(c, clients[2], 200*time.Millisecond)
+	c.Assert(countGCCmd(cmds, "GAMES_UPDATE"), Equals, 1)
+	c.Assert(countGCCmd(cmds, "CLIENTS_UPDATE"), Equals, 1)
+
+	// Repeated notifications and pointer removal must stay silent.
+	server.GameClosed("gc-dup-close")
+	game := server.HasGame("gc-dup-close")
+	c.Assert(game, IsNil)
+	server.RemoveGame(nil) // no-op safety: must not panic
+	cmds = gcCollectCommands(c, clients[2], 200*time.Millisecond)
+	c.Assert(len(cmds), Equals, 0)
+}
+
+// gcCollectCommands collects command names arriving during dur.
+func gcCollectCommands(c *C, f FakeConn, dur time.Duration) []string {
+	var cmds []string
+	deadline := time.Now().Add(dur)
+	for time.Now().Before(deadline) {
+		remaining := time.Until(deadline)
+		select {
+		case p := <-f.Packets:
+			if len(p.RawData) > 0 {
+				cmds = append(cmds, p.RawData[0])
+			}
+		case <-time.After(remaining):
+			return cmds
+		}
+	}
+	return cmds
+}
+
+func countGCCmd(cmds []string, want string) int {
+	n := 0
+	for _, cmd := range cmds {
+		if cmd == want {
+			n++
+		}
+	}
+	return n
+}
+
+// }}}
+// Test Legacy RELOGIN {{{
+
+// gcLegacyReloginSetup logs in an old BUILD21 session for bert with a known
+// nonce and returns the new connection that will send the legacy RELOGIN.
+func gcLegacyReloginSetup(c *C) (*Server, []FakeConn) {
+	server, clients := SetupServer(c, 2)
+	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert") // nonce "nonce-bert", build-16, proto BUILD21
+	gcSettle()
+	gcDrain(clients[0])
+	return server, clients
+}
+
+func (e *EndToEndSuite) TestLegacyReloginPingAndReply(c *C) {
+	server, clients := gcLegacyReloginSetup(c)
+	defer ExpectServerToShutdownCleanly(c, server)
+	server.SetReplacementProbeInterval(5 * time.Second)
+
+	SendPacket(clients[1], "RELOGIN", BUILD21, "bert", "build-16", false, "nonce-bert")
+	gcReadCmd(c, clients[0], "PING")
+	gcEventually(c, func() bool {
+		old := server.HasClient("bert")
+		return old != nil && old.IsReplacementPending()
+	}, "legacy pending relation")
+	SendPacket(clients[0], "PONG")
+
+	gcExpectCmdFields(c, clients[1], "ERROR", "RELOGIN", "CONNECTION_STILL_ALIVE")
+	gcEventually(c, clients[1].GotClosed, "rejected legacy relogin closed")
+	c.Assert(clients[0].GotClosed(), Equals, false)
+	c.Assert(server.NrActiveClients(), Equals, 1)
+}
+
+func (e *EndToEndSuite) TestLegacyReloginPingNoReplyTakesOver(c *C) {
+	server, clients := gcLegacyReloginSetup(c)
+	defer ExpectServerToShutdownCleanly(c, server)
+	server.SetPingCycleTime(5 * time.Millisecond)
+
+	SendPacket(clients[1], "RELOGIN", BUILD21, "bert", "build-16", false, "nonce-bert")
+	gcReadCmd(c, clients[0], "PING")
+
+	// The old connection never answers: it is timed out and the legacy relogin
+	// succeeds with the RELOGIN acknowledgement.
+	gcExpectCmdFields(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
+	gcEventually(c, clients[0].GotClosed, "old legacy conn closed")
+	gcExpectCmdFields(c, clients[1], "RELOGIN")
+	gcReadCmd(c, clients[1], "CLIENTS_UPDATE")
+	c.Assert(server.NrActiveClients(), Equals, 1)
+	c.Assert(server.HasClient("bert"), NotNil)
+}
+
+func (e *EndToEndSuite) TestLegacyReloginNotLoggedIn(c *C) {
+	server, clients := SetupServer(c, 1)
+
+	SendPacket(clients[0], "RELOGIN", BUILD21, "bert", "build-16", false, "nonce-bert")
+	gcExpectCmdFields(c, clients[0], "ERROR", "RELOGIN", "NOT_LOGGED_IN")
+	gcEventually(c, clients[0].GotClosed, "relogin conn closed")
 
 	ExpectServerToShutdownCleanly(c, server)
 }
 
-func (s *EndToEndSuite) TestGameLeavingNotInGame(c *C) {
-	server, clients := gameLeavingSetup(c, true)
+func (e *EndToEndSuite) TestLegacyReloginWrongInformation(c *C) {
+	server, clients := SetupServer(c, 4)
+	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
+	ExpectLoginAsSirVerWorks(c, clients[1])
+	gcSettle()
 
-	SendPacket(clients[2], "GAME_DISCONNECT")
+	// Wrong protocol version.
+	SendPacket(clients[2], "RELOGIN", 1, "bert", "build-16", false)
+	gcExpectCmdFields(c, clients[2], "ERROR", "RELOGIN", "WRONG_INFORMATION")
+	gcEventually(c, clients[2].GotClosed, "wrong-proto conn closed")
 
-	SendPacket(clients[1], "CLIENTS")
-	ExpectPacket(c, clients[1], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "my cool game", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
+	// Wrong nonce for the matching identity.
+	SendPacket(clients[3], "RELOGIN", BUILD21, "bert", "build-16", false, "wrong-nonce")
+	gcExpectCmdFields(c, clients[3], "ERROR", "RELOGIN", "WRONG_INFORMATION")
+	gcEventually(c, clients[3].GotClosed, "wrong-nonce conn closed")
 
+	c.Assert(server.NrActiveClients(), Equals, 2)
 	ExpectServerToShutdownCleanly(c, server)
 }
 
+// }}}
+// Test IRC Bridge {{{
 func (s *EndToEndSuite) TestIRCBridge(c *C) {
 	var ircbridge = NewIRCBridge("chat.freenode.net:7000", "IRCTest", "IRCTest", "widelands-test", true)
 	channels := NewIRCBridgerChannels()

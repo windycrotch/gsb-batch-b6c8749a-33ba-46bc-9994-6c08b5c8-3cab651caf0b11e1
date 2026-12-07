@@ -2,12 +2,14 @@ package main
 
 import (
 	"fmt"
-	"github.com/widelands/widelands-metaserver/wlms/packet"
 	"log"
 	"net"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/widelands/widelands-metaserver/wlms/packet"
 )
 
 type Permissions int
@@ -69,8 +71,9 @@ type Client struct {
 	// We always read one whole packet and send it over this to the consumer.
 	dataStream chan *packet.Packet
 
-	// the current connection state.
-	state State
+	// the current connection state. Accessed from the connection's own loop,
+	// broadcast snapshots and replacement coordinators, hence atomic.
+	state atomic.Int32
 
 	// time of last message received from user.
 	timeLastMessage time.Time
@@ -98,22 +101,29 @@ type Client struct {
 	// The expected response to the challenge sent to a registered client.
 	expectedResponse string
 
-	// The game we are currently in. nil if not in game.
-	game *Game
+	// The game we are currently in. nil if not in game. Shared with the room
+	// closure/replacement paths, hence an atomic pointer.
+	game atomic.Pointer[Game]
 
 	// Various state variables needed for fulfilling the protocol.
 	startToPingTimer *time.Timer
 	timeoutTimer     *time.Timer
-	waitingForPong   bool
-	pendingLogin     *Client
+	waitingForPong   atomic.Bool
+	pendingLogin     atomic.Pointer[Client]
+
+	// modernReplacement marks a HANDSHAKE client that entered the replacement
+	// flow through the LOGIN+nonce path (as opposed to the legacy RELOGIN
+	// command). It selects the verdict/completion branches for pendingLogin
+	// relations.
+	modernReplacement atomic.Bool
 
 	// A value != nil indicates that we are currently searching for a free name.
 	// This is different than a relogin after a short network problem
 	replaceCandidates []*Client
 
-	// Wether the client has been announced in the chat and is returned
-	// in client lists
-	wasAnnounced bool
+	// Whether the client has been announced in the chat and is returned in
+	// client lists.
+	wasAnnounced atomic.Bool
 }
 
 const ANNOUNCE_DELAY time.Duration = 3
@@ -128,89 +138,114 @@ type CriticalCmdPacketError struct {
 }
 type InvalidPacketError struct{}
 
-func (c Client) State() State {
-	return c.state
+func (c *Client) State() State {
+	return State(c.state.Load())
 }
-func (c *Client) setState(s State, server Server) {
+func (c *Client) setState(s State, server *Server) {
+	old := State(c.state.Load())
 	need_broadcast := false
 	switch s {
 	case HANDSHAKE, RECENTLY_DISCONNECTED:
-		need_broadcast = c.state == CONNECTED
+		need_broadcast = old == CONNECTED
 	case CONNECTED:
-		need_broadcast = c.state == HANDSHAKE || c.state == RECENTLY_DISCONNECTED
+		need_broadcast = old == HANDSHAKE || old == RECENTLY_DISCONNECTED
 	default:
 		log.Fatal("Unkown state in setState")
 	}
-	c.state = s
+	c.state.Store(int32(s))
 	if need_broadcast && s != RECENTLY_DISCONNECTED && c.replaceCandidates == nil {
 		server.BroadcastToConnectedClients("CLIENTS_UPDATE")
 	}
 }
 
-func (client Client) Name() string {
+func (client *Client) Name() string {
 	return client.userName
 }
 
-func (client Client) Nonce() string {
+func (client *Client) Nonce() string {
 	return client.nonce
 }
 
-func (client Client) Permissions() Permissions {
+func (client *Client) Permissions() Permissions {
 	return client.permissions
 }
 
-func (client Client) PendingLogin() *Client {
-	return client.pendingLogin
+func (client *Client) PendingLogin() *Client {
+	return client.pendingLogin.Load()
 }
 
 func (client *Client) setGame(game *Game, server *Server) {
-	if client.game == game {
+	if client.game.Load() == game {
 		return
 	}
 
-	if client.game != nil {
-		client.game.RemovePlayer(client.Name(), server)
-		client.game = nil
+	oldGame := client.game.Load()
+	// Detach locally first; CloseGame also detaches every other member still
+	// pointing at the terminated instance.
+	client.game.Store(nil)
+
+	closedOldRoom := false
+	if oldGame != nil {
+		if oldGame.Host() == client.Name() {
+			// The host leaving terminates the room, regardless of whether it is
+			// self-hosted or relay-backed. All three termination paths converge
+			// on Server.CloseGame, which removes the room, clears the room
+			// affiliation of the remaining players and broadcasts the updates.
+			closedOldRoom = server.CloseGame(oldGame)
+		} else {
+			oldGame.RemovePlayer(client.Name(), server)
+		}
 	}
 
 	if game != nil {
-		client.game = game
+		client.game.Store(game)
 		game.AddPlayer(client.Name())
 	}
-	server.BroadcastToConnectedClients("CLIENTS_UPDATE")
+
+	// CloseGame already emitted GAMES_UPDATE + CLIENTS_UPDATE for the terminated
+	// room (including this client's cleared affiliation). For ordinary joins
+	// and non-host leaves, emit the single client-list update here.
+	if !closedOldRoom {
+		server.BroadcastToConnectedClients("CLIENTS_UPDATE")
+	}
 }
 
-func (client Client) Game() *Game {
-	return client.game
+func (client *Client) Game() *Game {
+	return client.game.Load()
 }
 
 func (c *Client) TimeLastMessage() time.Time {
 	return c.timeLastMessage
 }
 
-func (client *Client) Disconnect(server Server) {
+func (client *Client) Disconnect(server *Server) {
 	client.conn.Close()
 	client.setState(RECENTLY_DISCONNECTED, server)
 }
 
-func (client *Client) Announce(server Server) {
-	time.Sleep(ANNOUNCE_DELAY * time.Second)
+func (client *Client) Announce(server *Server) {
+	time.Sleep(server.AnnounceDelay())
 	client.AnnounceNow(server)
 }
 
-func (client *Client) AnnounceNow(server Server) {
-	if client.wasAnnounced && !server.HasClientObject(client) {
-		// Client was connected but is no longer. Send "removed" messages
-		server.BroadcastToIrcFromUser(client.Name()+" has left the lobby", client.Name())
-		server.BroadcastToConnectedClients("CLIENTS_UPDATE")
-		client.wasAnnounced = false
-	} else if !client.wasAnnounced && server.HasClientObject(client) {
-		// Client was not connected but is now. Send "added" messages
-		server.BroadcastToIrc(client.Name() + " has joined the lobby.")
-		server.BroadcastToConnectedClients("CLIENTS_UPDATE")
-		client.wasAnnounced = true
+func (client *Client) AnnounceNow(server *Server) {
+	// The AddClient and RemoveClient paths each spawn an Announce goroutine;
+	// the CAS makes the join/leave broadcast exactly-once even if both fire.
+	if server.HasClientObject(client) {
+		if client.wasAnnounced.CompareAndSwap(false, true) {
+			// Client was not announced but is now in the list. Send "added".
+			server.BroadcastToIrc(client.Name() + " has joined the lobby.")
+			server.BroadcastToConnectedClients("CLIENTS_UPDATE")
+		}
+	} else {
+		if client.wasAnnounced.CompareAndSwap(true, false) {
+			// Client was announced but is no longer in the list. Send "removed".
+			server.BroadcastToIrcFromUser(client.Name()+" has left the lobby", client.Name())
+			server.BroadcastToConnectedClients("CLIENTS_UPDATE")
+		}
 	}
 	// All other cases: Nothing to do, it was only a short connect/disconnect
+	// or a duplicate announcement.
 }
 
 func (client *Client) SendPacket(data ...interface{}) {
@@ -224,7 +259,7 @@ func (client *Client) SendPacket(data ...interface{}) {
 
 func DealWithNewConnection(conn ReadWriteCloserWithIp, server *Server) {
 	client := newClient(conn)
-	go client.readingLoop(*server)
+	go client.readingLoop(server)
 
 	defer func() {
 		time.AfterFunc(server.ClientForgetTimeout(), func() {
@@ -237,39 +272,35 @@ func DealWithNewConnection(conn ReadWriteCloserWithIp, server *Server) {
 
 	client.startToPingTimer.Reset(server.PingCycleTime())
 	client.timeoutTimer.Reset(server.ClientSendingTimeout())
-	client.waitingForPong = false
+	client.waitingForPong.Store(false)
 
 	for {
 		select {
 		case pkg, ok := <-client.dataStream:
 			if !ok {
-				if client.state != RECENTLY_DISCONNECTED {
+				if client.State() != RECENTLY_DISCONNECTED {
 					log.Printf("Empty data stream for client %v. Will disconnect", client.Name())
 					client.failedPong(server)
 				}
 				// Else the receive failed due to a Disconnect() which is fine
 				return
 			}
-			client.waitingForPong = false
+			client.waitingForPong.Store(false)
 			client.startToPingTimer.Reset(server.PingCycleTime())
 			client.timeoutTimer.Reset(server.ClientSendingTimeout())
 
-			if client.pendingLogin != nil {
-				log.Printf("Dealing with pending login for client %v, new client is %v", client.Name(), client.pendingLogin.Name())
-				if client.pendingLogin.replaceCandidates == nil {
-					// legacy path
-					client.pendingLogin.SendPacket("ERROR", "RELOGIN", "CONNECTION_STILL_ALIVE")
-					client.pendingLogin.Disconnect(*server)
-				} else {
-					// replaceCandidates might be an empty list but won't be nil
-					client.pendingLogin.checkCandidates(server)
-				}
-				client.pendingLogin = nil
+			if pending := client.PendingLogin(); pending != nil {
+				log.Printf("Dealing with pending replacement probe for old client %v, newcomer is %v", client.Name(), pending.Name())
+				// Any packet from the probed connection proves it is still alive.
+				// The resolver delivers the verdict exactly once (atomic swap) and
+				// clears the relation so a late packet from the replaced connection
+				// can no longer reject or kick the successor.
+				server.ResolveReplacementProbe(client)
 			}
 
 			cmdName, err := pkg.ReadString()
 			if err != nil {
-				client.Disconnect(*server)
+				client.Disconnect(server)
 				return
 			}
 
@@ -288,11 +319,11 @@ func DealWithNewConnection(conn ReadWriteCloserWithIp, server *Server) {
 				case CriticalCmdPacketError:
 					log.Printf("Critical error while handling command %v for client %v: %v", cmdName, client.Name(), pkgErr.What)
 					client.SendPacket("ERROR", cmdName, pkgErr.What)
-					client.Disconnect(*server)
+					client.Disconnect(server)
 				case InvalidPacketError:
 					log.Printf("Error while handling invalid command %v from client %v", cmdName, client.Name())
 					client.SendPacket("ERROR", "GARBAGE_RECEIVED", "INVALID_CMD")
-					client.Disconnect(*server)
+					client.Disconnect(server)
 				default:
 					log.Fatal("Unknown error type returned by handler function")
 				}
@@ -301,10 +332,10 @@ func DealWithNewConnection(conn ReadWriteCloserWithIp, server *Server) {
 		case <-client.timeoutTimer.C:
 			log.Printf("Timeout of client %v", client.userName)
 			client.SendPacket("DISCONNECT", "CLIENT_TIMEOUT")
-			client.Disconnect(*server)
+			client.Disconnect(server)
 
 		case <-client.startToPingTimer.C:
-			if !client.waitingForPong {
+			if !client.waitingForPong.Load() {
 				client.restartPingLoop(server.PingCycleTime())
 			} else {
 				log.Printf("Client %v failed to PONG. Will disconnect", client.Name())
@@ -316,19 +347,17 @@ func DealWithNewConnection(conn ReadWriteCloserWithIp, server *Server) {
 
 func (client *Client) failedPong(server *Server) {
 	client.SendPacket("DISCONNECT", "CLIENT_TIMEOUT")
-	client.Disconnect(*server)
-	if client.pendingLogin != nil {
-		if client.pendingLogin.replaceCandidates == nil {
-			// legacy path
+	client.Disconnect(server)
+	// Atomically claim the pending relation exactly once.
+	pending := client.pendingLogin.Swap(nil)
+	if pending != nil {
+		if !pending.modernReplacement.Load() && pending.replaceCandidates == nil {
+			// Legacy RELOGIN path
 			log.Printf("Client %v has successfully relogged in", client.Name())
-			client.pendingLogin.successfulRelogin(server, client)
+			pending.successfulRelogin(server, client)
 		} else {
 			log.Printf("Client %v replaced old client with that name", client.Name())
-			pending := client.pendingLogin
-			pending.userName = client.userName
-			pending.game = client.game
-			server.RemoveClient(client)
-			pending.loginDone(server)
+			server.CompleteModernReplacement(client, pending)
 		}
 	}
 }
@@ -337,29 +366,28 @@ func newClient(r ReadWriteCloserWithIp) *Client {
 	client := &Client{
 		conn:              r,
 		dataStream:        make(chan *packet.Packet, 10),
-		state:             HANDSHAKE,
 		permissions:       UNREGISTERED,
 		startToPingTimer:  time.NewTimer(time.Hour * 1),
 		timeoutTimer:      time.NewTimer(time.Hour * 1),
 		replaceCandidates: nil,
-		wasAnnounced:      false,
 	}
+	// state zero value is HANDSHAKE and wasAnnounced zero is false.
 	return client
 }
 
 func NewIRCClient(nick string) *Client {
 	client := &Client{
-		state:        CONNECTED,
-		permissions:  IRC,
-		userName:     nick,
-		buildId:      "IRC",
-		nonce:        "irc",
-		wasAnnounced: true,
+		permissions: IRC,
+		userName:    nick,
+		buildId:     "IRC",
+		nonce:       "irc",
 	}
+	client.state.Store(int32(CONNECTED))
+	client.wasAnnounced.Store(true)
 	return client
 }
 
-func (client *Client) readingLoop(server Server) {
+func (client *Client) readingLoop(server *Server) {
 	defer close(client.dataStream)
 	for {
 		pkg, err := packet.Read(client.conn)
@@ -371,14 +399,14 @@ func (client *Client) readingLoop(server Server) {
 }
 
 func (client *Client) restartPingLoop(pingCycleTime time.Duration) {
-	if client.state == CONNECTED {
+	if client.State() == CONNECTED {
 		client.SendPacket("PING")
-		client.waitingForPong = true
+		client.waitingForPong.Store(true)
 	}
 	client.startToPingTimer.Reset(pingCycleTime)
 }
 
-func (client Client) remoteIp() string {
+func (client *Client) remoteIp() string {
 	host, _, err := net.SplitHostPort(client.conn.RemoteAddr().String())
 	if err != nil {
 		log.Fatalf("Client %v has no valid ip address", client.userName)
@@ -392,7 +420,7 @@ func (newClient *Client) successfulRelogin(server *Server, oldClient *Client) {
 
 	newClient.SendPacket("RELOGIN")
 	server.AddClient(newClient)
-	newClient.setState(CONNECTED, *server)
+	newClient.setState(CONNECTED, server)
 }
 
 func (client *Client) Handle_CHAT(server *Server, pkg *packet.Packet) CmdError {
@@ -402,8 +430,8 @@ func (client *Client) Handle_CHAT(server *Server, pkg *packet.Packet) CmdError {
 	}
 
 	if len(receiver) == 0 {
-		if !client.wasAnnounced {
-			client.AnnounceNow(*server)
+		if !client.wasAnnounced.Load() {
+			client.AnnounceNow(server)
 		}
 		server.BroadcastToConnectedClients("CHAT", client.Name(), message, "public")
 		server.BroadcastToIrc(client.Name() + ": " + message)
@@ -444,8 +472,9 @@ func (client *Client) Handle_CMD(server *Server, pkg *packet.Packet) CmdError {
 		recv_client := server.HasClient(params)
 		if recv_client != nil && recv_client.permissions != SUPERUSER {
 			server.AddKickedClient(recv_client)
-			recv_client.Disconnect(*server)
+			recv_client.Disconnect(server)
 			server.RemoveClient(recv_client)
+			server.BroadcastToConnectedClients("CLIENTS_UPDATE")
 			client.SendPacket("CHAT", "", "Kicked the user for 5 minutes.", "system")
 			return nil
 		}
@@ -478,8 +507,9 @@ func (client *Client) Handle_CMD(server *Server, pkg *packet.Packet) CmdError {
 				return nil
 			}
 			server.AddBannedClient(recv_client)
-			recv_client.Disconnect(*server)
+			recv_client.Disconnect(server)
 			server.RemoveClient(recv_client)
+			server.BroadcastToConnectedClients("CLIENTS_UPDATE")
 			client.SendPacket("CHAT", "", "Banning the IP of the user for 24 hours.", "system")
 			return nil
 		}
@@ -555,8 +585,11 @@ func (client *Client) Handle_DISCONNECT(server *Server, pkg *packet.Packet) CmdE
 
 	client.setGame(nil, server)
 
-	client.Disconnect(*server)
+	client.Disconnect(server)
 	server.RemoveClient(client)
+	// The client is gone from the active list now; tell the lobby immediately
+	// instead of waiting for the delayed announcement goroutine.
+	server.BroadcastToConnectedClients("CLIENTS_UPDATE")
 	return nil
 }
 
@@ -566,7 +599,7 @@ func (client *Client) Handle_PONG(server *Server, pkg *packet.Packet) CmdError {
 }
 
 func (c *Client) Handle_LOGIN(server *Server, pkg *packet.Packet) CmdError {
-	if c.state == CONNECTED {
+	if c.State() == CONNECTED {
 		// Client is already connected? Then LOGIN isn't permitted
 		return CriticalCmdPacketError{"ALREADY_LOGGED_IN"}
 	}
@@ -608,7 +641,7 @@ func (c *Client) Handle_LOGIN(server *Server, pkg *packet.Packet) CmdError {
 }
 
 func (c *Client) Handle_CHECK_PWD(server *Server, pkg *packet.Packet) CmdError {
-	if c.state == CONNECTED {
+	if c.State() == CONNECTED {
 		// Client is already connected? Then LOGIN isn't permitted
 		return CriticalCmdPacketError{"ALREADY_LOGGED_IN"}
 	}
@@ -630,7 +663,7 @@ func (c *Client) Handle_CHECK_PWD(server *Server, pkg *packet.Packet) CmdError {
 	if err := c.sendChallenge(server); err != nil {
 		return err
 	}
-	c.state = CHECK_PWD
+	c.state.Store(int32(CHECK_PWD))
 	return nil
 }
 
@@ -656,18 +689,18 @@ func (c *Client) Handle_PWD_CHALLENGE(server *Server, pkg *packet.Packet) CmdErr
 		return CriticalCmdPacketError{"WRONG_PASSWORD"}
 	}
 	// Password is fine
-	switch c.state {
+	switch c.State() {
 	case HANDSHAKE:
 		c.permissions = server.UserDb().Permissions(c.userName)
 		c.nonce = server.UserDb().GenerateDowngradedUserNonce(c.userName, c.userName)
 		return c.findReplaceCandidates(server, true)
 	case CHECK_PWD:
-		c.state = HANDSHAKE
+		c.state.Store(int32(HANDSHAKE))
 		permissions := server.UserDb().Permissions(c.userName)
 		c.SendPacket("PWD_OK", c.userName, permissions.String())
 	default:
 		c.SendPacket("ERROR", "PWD_CHALLENGE", "Invalid connection state")
-		c.Disconnect(*server)
+		c.Disconnect(server)
 	}
 	return nil
 }
@@ -677,6 +710,7 @@ func (c *Client) findReplaceCandidates(server *Server, isRegisteredOnServer bool
 	c.replaceCandidates = server.FindClientsToReplace(c.nonce, c.userName)
 	if len(c.replaceCandidates) == 0 {
 		// Noone connected with our nonce
+		c.replaceCandidates = nil
 		// TODO(Notabilis): Maybe do the ContainsName() check here case-insensitive?
 		//                  Having "Peter" and "peter" is quite strange. Same for HasClient().
 		if server.HasClient(c.userName) == nil && (isRegisteredOnServer || !server.UserDb().ContainsName(c.userName)) {
@@ -690,19 +724,28 @@ func (c *Client) findReplaceCandidates(server *Server, isRegisteredOnServer bool
 		c.findUnconnectedName(server)
 		return nil
 	}
+	// A nonce-matching connection exists: this is a modern LOGIN-based
+	// replacement attempt (as opposed to the legacy RELOGIN command).
+	c.modernReplacement.Store(true)
 	c.checkCandidates(server)
 	return nil
 }
 
 func (c *Client) loginDone(server *Server) CmdError {
-	if c.state != HANDSHAKE {
+	if c.State() != HANDSHAKE {
 		log.Printf("Told to finish login of client %v but client already is logged in. Disconnecting.", c.Name())
 		c.SendPacket("ERROR", "LOGIN", "ALREADY_LOGGED_IN")
-		c.Disconnect(*server)
+		c.Disconnect(server)
 		return nil
 	}
 
 	log.Printf("Client %v logged in (%v, version %v, %v)", c.userName, c.buildId, c.protocolVersion, c.permissions)
+
+	// The candidate search is finished (or this login is a direct one). Clear
+	// the marker before transitioning to CONNECTED so the state-change broadcast
+	// is emitted for the final identity exactly once.
+	c.replaceCandidates = nil
+	c.modernReplacement.Store(false)
 
 	c.SendPacket("LOGIN", c.userName, c.permissions.String())
 	if c.protocolVersion <= BUILD19 {
@@ -718,21 +761,20 @@ func (c *Client) loginDone(server *Server) CmdError {
 		c.SendPacket("CHAT", "", "https://www.widelands.org/wiki/ReportingBugs/", "system")
 	}
 	server.AddClient(c)
-	c.setState(CONNECTED, *server)
+	c.setState(CONNECTED, server)
 
 	if len(server.Motd()) != 0 {
 		c.SendPacket("CHAT", "", server.Motd(), "system")
 	}
-	c.replaceCandidates = nil
 	return nil
 
 }
 
 func (c *Client) checkCandidates(server *Server) {
-	if c.state != HANDSHAKE {
+	if c.State() != HANDSHAKE {
 		log.Printf("Told to check candidates for client %v but client already is logged in. Disconnecting.", c.Name())
 		c.SendPacket("ERROR", "LOGIN", "ALREADY_LOGGED_IN")
-		c.Disconnect(*server)
+		c.Disconnect(server)
 		return
 	}
 	log.Printf("Client %v checks for client to replace, %v found", c.userName, len(c.replaceCandidates))
@@ -742,27 +784,42 @@ func (c *Client) checkCandidates(server *Server) {
 	}
 	var oldClient *Client
 	oldClient, c.replaceCandidates = c.replaceCandidates[0], c.replaceCandidates[1:]
+	// Keep the remaining slice non-nil so the legacy-vs-modern discrimination
+	// (replaceCandidates == nil) stays reliable.
+	if len(c.replaceCandidates) == 0 {
+		c.replaceCandidates = []*Client{}
+	}
 	if oldClient.userName != c.userName && c.permissions != UNREGISTERED {
 		// TODO(Notabilis): This can probably done later when the oldClient really is replaced
 		// Other username: Drop permissions
 		c.nonce = server.UserDb().GenerateDowngradedUserNonce(c.userName, oldClient.userName)
 		c.permissions = UNREGISTERED
 	}
-	if oldClient.pendingLogin != nil {
+	if oldClient.PendingLogin() != nil {
 		// If there is a login pending, skip the old client
 		c.checkCandidates(server)
 		return
 	}
-	if oldClient.state == RECENTLY_DISCONNECTED {
-		// Already known as offline
+	if oldClient.State() == RECENTLY_DISCONNECTED {
+		// Already known as offline: take over its identity and room directly.
+		// Validate the inherited room against the live list; AddClient repeats
+		// the check under the server lock to close the close/takeover race.
 		c.userName = oldClient.userName
-		c.game = oldClient.game
+		oldGame := oldClient.Game()
+		if oldGame != nil && !oldGame.IsClosed() && server.HasGame(oldGame.Name()) == oldGame {
+			c.game.Store(oldGame)
+			oldGame.AddPlayer(c.userName)
+		}
+		// Detach the tombstone from the room so its late cleanup can never
+		// terminate the room the successor now owns.
+		oldClient.game.Store(nil)
+		oldClient.pendingLogin.Store(nil)
 		server.RemoveClient(oldClient)
 		c.loginDone(server)
 	} else {
 		// Start a fast ping and check whether the client is still active
-		oldClient.restartPingLoop(server.PingCycleTime() / 5)
-		oldClient.pendingLogin = c
+		oldClient.restartPingLoop(server.ReplacementProbeInterval())
+		oldClient.pendingLogin.Store(c)
 	}
 }
 
@@ -777,7 +834,7 @@ func (c *Client) findUnconnectedName(server *Server) {
 			// This code should never be reached but there is an unreproduced bug where this loop
 			// looped forever. See https://github.com/widelands/widelands-metaserver/issues/38
 			log.Printf("ERROR: Tried to find an unused name for client %v but failed 1000 times. This should not happen", baseName)
-			c.Disconnect(*server)
+			c.Disconnect(server)
 			return
 		}
 		// Generate new name
@@ -803,7 +860,7 @@ func (c *Client) findUnconnectedName(server *Server) {
 
 // Only for legacy clients
 func (client *Client) Handle_RELOGIN(server *Server, pkg *packet.Packet) CmdError {
-	if client.state != HANDSHAKE {
+	if client.State() != HANDSHAKE {
 		return CriticalCmdPacketError{"ALREADY_LOGGED_IN"}
 	}
 	var isRegisteredOnServer bool
@@ -852,19 +909,19 @@ func (client *Client) Handle_RELOGIN(server *Server, pkg *packet.Packet) CmdErro
 	client.permissions = oldClient.permissions
 	client.userName = oldClient.userName
 	client.buildId = oldClient.buildId
-	client.game = oldClient.game
+	client.game.Store(oldClient.Game())
 	client.nonce = oldClient.nonce
 
 	log.Printf("Client %v wants to reconnect.\n", client.Name())
-	if oldClient.state == RECENTLY_DISCONNECTED {
+	if oldClient.State() == RECENTLY_DISCONNECTED {
 		log.Printf(" Successfully immediately, because we had a recent disconnect")
 		client.successfulRelogin(server, oldClient)
 	} else {
 		log.Printf(" Send to handshaking first")
-		client.state = HANDSHAKE
+		client.state.Store(int32(HANDSHAKE))
 		// Force a quicker ping now, so that handshaking goes smoothly.
-		oldClient.restartPingLoop(server.PingCycleTime() / 3)
-		oldClient.pendingLogin = client
+		oldClient.restartPingLoop(server.ReplacementProbeInterval() * 3 / 2)
+		oldClient.pendingLogin.Store(client)
 	}
 	return nil
 }
@@ -902,7 +959,7 @@ func (client *Client) Handle_GAME_OPEN(server *Server, pkg *packet.Packet) CmdEr
 		if !success {
 			// Should not happen
 			log.Printf("Error: Failed to generate challenge/response for client %v when opening game on relay", client.userName)
-			client.Disconnect(*server)
+			client.Disconnect(server)
 			return nil
 		}
 		created := server.RelayCreateGame(gameName, response)
@@ -961,16 +1018,17 @@ func (client *Client) Handle_GAME_CONNECT(server *Server, pkg *packet.Packet) Cm
 }
 
 func (client *Client) Handle_GAME_START(server *Server, pkg *packet.Packet) CmdError {
-	if client.game == nil {
+	game := client.Game()
+	if game == nil {
 		return InvalidPacketError{}
 	}
 
-	if client.game.Host() != client.Name() {
+	if game.Host() != client.Name() {
 		return CmdPacketError{"DEFICIENT_PERMISSION"}
 	}
 
 	client.SendPacket("GAME_START")
-	client.game.SetState(*server, RUNNING)
+	game.SetState(server, RUNNING)
 	return nil
 }
 
@@ -992,7 +1050,7 @@ func (client *Client) Handle_CLIENTS(server *Server, pkg *packet.Packet) CmdErro
 			return
 		}
 		// Only list clients that have been announced
-		if !otherClient.wasAnnounced && otherClient != client {
+		if !otherClient.wasAnnounced.Load() && otherClient != client {
 			return
 		}
 		nrClients++
@@ -1006,13 +1064,13 @@ func (client *Client) Handle_CLIENTS(server *Server, pkg *packet.Packet) CmdErro
 		if client.protocolVersion == BUILD19 && otherClient.permissions == IRC {
 			return
 		}
-		if !otherClient.wasAnnounced && otherClient != client {
+		if !otherClient.wasAnnounced.Load() && otherClient != client {
 			return
 		}
 		data[n+0] = otherClient.userName
 		data[n+1] = otherClient.buildId
-		if otherClient.game != nil {
-			data[n+2] = otherClient.game.Name()
+		if g := otherClient.Game(); g != nil {
+			data[n+2] = g.Name()
 		} else {
 			data[n+2] = ""
 		}
@@ -1036,7 +1094,7 @@ func (client *Client) Handle_GAMES(server *Server, pkg *packet.Packet) CmdError 
 	releaseClient := isReleaseBuild(client.buildId)
 	versionsMatch := func(game *Game) bool {
 		// Its the same version? Of course that works
-		if (game.BuildId() == client.buildId) {
+		if game.BuildId() == client.buildId {
 			return true
 		}
 		// It might work if both are development clients
