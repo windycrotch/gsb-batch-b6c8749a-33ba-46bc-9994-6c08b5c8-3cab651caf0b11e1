@@ -15,9 +15,7 @@
 package casdoorsdk
 
 import (
-	"archive/zip"
 	"bytes"
-	"encoding/xml"
 	"fmt"
 	"io"
 	"mime"
@@ -32,70 +30,11 @@ import (
 func newTestXlsx(t *testing.T, rows [][]string) []byte {
 	t.Helper()
 
-	escape := func(s string) string {
-		var b bytes.Buffer
-		if err := xml.EscapeText(&b, []byte(s)); err != nil {
-			t.Fatalf("Failed to escape the cell: %v", err)
-		}
-		return b.String()
+	fileBytes, err := buildXlsx(rows)
+	if err != nil {
+		t.Fatalf("Failed to build the xlsx file: %v", err)
 	}
-
-	var sharedStrings, sheetRows strings.Builder
-	count := 0
-	for i, row := range rows {
-		fmt.Fprintf(&sheetRows, `<row r="%d">`, i+1)
-		for j, cell := range row {
-			fmt.Fprintf(&sheetRows, `<c r="%c%d" t="s"><v>%d</v></c>`, 'A'+j, i+1, count)
-			fmt.Fprintf(&sharedStrings, `<si><t>%s</t></si>`, escape(cell))
-			count++
-		}
-		sheetRows.WriteString(`</row>`)
-	}
-
-	files := []struct{ name, content string }{
-		{"[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-<Default Extension="xml" ContentType="application/xml"/>
-<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
-</Types>`},
-		{"_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>`},
-		{"xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
-</workbook>`},
-		{"xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
-</Relationships>`},
-		{"xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` + sheetRows.String() + `</sheetData></worksheet>`},
-		{"xl/sharedStrings.xml", fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="%d" uniqueCount="%d">%s</sst>`, count, count, sharedStrings.String())},
-	}
-
-	var buf bytes.Buffer
-	w := zip.NewWriter(&buf)
-	for _, file := range files {
-		f, err := w.Create(file.name)
-		if err != nil {
-			t.Fatalf("Failed to create %s in the xlsx file: %v", file.name, err)
-		}
-		if _, err = f.Write([]byte(file.content)); err != nil {
-			t.Fatalf("Failed to write %s in the xlsx file: %v", file.name, err)
-		}
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("Failed to close the xlsx file: %v", err)
-	}
-
-	return buf.Bytes()
+	return fileBytes
 }
 
 // TestUploadRequest checks the requests sent by the Upload*() functions against a fake
