@@ -1,0 +1,234 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    ":semanticCommits",
+    ":separateMultipleMajorReleases",
+    ":gitSignOff",
+    "schedule:weekdays"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "minimumReleaseAge": "7 days",
+  "platformAutomerge": false,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "description": "Don't track our own published app image",
+      "matchPackageNames": [
+        "ghcr.io/jesseheady/technician**"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Auto-merge all non-major updates once required checks pass; major bumps are reviewed manually",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pin",
+        "pinDigest",
+        "bump"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Group all patch updates into a single PR",
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "groupName": "patch updates",
+      "matchPackageNames": [
+        "!/^go\\.opentelemetry\\.io\\/otel/",
+        "!/^github\\.com\\/aws\\/aws-sdk-go-v2/"
+      ]
+    },
+    {
+      "description": "Group all minor updates into a single PR",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "groupName": "minor updates",
+      "matchPackageNames": [
+        "!/^go\\.opentelemetry\\.io\\/otel/",
+        "!/^github\\.com\\/aws\\/aws-sdk-go-v2/"
+      ]
+    },
+    {
+      "description": "Group all GitHub Actions updates. Actions are digest-pinned, so pin and digest carry nearly all of them and must be matched alongside minor and patch",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "pinDigest",
+        "digest"
+      ],
+      "groupName": "github actions"
+    },
+    {
+      "description": "Group all OpenTelemetry packages. Regex, not a glob: a glob star does not cross the path separator, so otel** would miss every otel submodule",
+      "matchPackageNames": [
+        "/^go\\.opentelemetry\\.io\\/otel/"
+      ],
+      "groupName": "opentelemetry"
+    },
+    {
+      "description": "Group all AWS SDK packages. Regex for the same reason as opentelemetry above",
+      "matchPackageNames": [
+        "/^github\\.com\\/aws\\/aws-sdk-go-v2/"
+      ],
+      "groupName": "aws-sdk-go-v2"
+    },
+    {
+      "description": "Group base image updates, weekly Monday. Covers docker-compose and the git hooks as well as the Dockerfile, since the observability stack images live in compose and the hooks run the same tools locally. Scoped by datasource because the regex managers carry Go tool pins too, and those are not images",
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose",
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "groupName": "docker base images",
+      "schedule": [
+        "before 9am on monday"
+      ]
+    },
+    {
+      "description": "Group the Go tools pinned in `go install` commands, so the workflows, hooks and Dockerfile move together",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "go"
+      ],
+      "groupName": "go tools"
+    },
+    {
+      "description": "Hold major bumps of those Go tools on the dependency dashboard instead of opening a PR. A regex manager substitutes the version string and nothing else, so it cannot add the /vN path segment a Go major requires: the PR it opens is unbuildable by construction. The dashboard still surfaces the major, and the path edit is made by hand",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "go"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Update the go.mod go directive and the golang builder image together, so the pinned toolchain and the base image never drift into a build break. Placed after the generic groups: later rules win on groupName",
+      "matchDepNames": [
+        "go",
+        "golang"
+      ],
+      "groupName": "go toolchain",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Go point releases carry stdlib security fixes that no vulnerability alert covers, so skip the release-age soak and the Monday schedule",
+      "matchDepNames": [
+        "go",
+        "golang"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "digest"
+      ],
+      "minimumReleaseAge": "0 days",
+      "schedule": [
+        "at any time"
+      ]
+    },
+    {
+      "description": "A new Go minor moves the supported release line, so it waits for review instead of automerging",
+      "matchDepNames": [
+        "go",
+        "golang"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "major"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Renovate leaves the go directive alone by default; bump it so the go toolchain group moves both halves",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepNames": [
+        "go"
+      ],
+      "matchDepTypes": [
+        "golang"
+      ],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "Update the playwright npm client and the playwright sidecar image together. In managed mode they are two ends of one connection: a mismatch fails the handshake and breaks every browser check, so they must never be bumped separately. Placed last for the same ordering reason as go toolchain",
+      "matchDepNames": [
+        "playwright",
+        "mcr.microsoft.com/playwright"
+      ],
+      "groupName": "playwright"
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": [
+      "security"
+    ],
+    "minimumReleaseAge": "0 days",
+    "dependencyDashboardApproval": false
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Docker images run by the git hooks. No standard manager reads shell scripts, so without this the digests pinned there would never be updated.",
+      "managerFilePatterns": [
+        "/^\\.githooks\\//"
+      ],
+      "matchStrings": [
+        "(?<depName>[a-z0-9]+(?:[._/-][a-z0-9]+)*):(?<currentValue>v?[0-9][^@\\s\"']*)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Go tools pinned in `go install` commands.",
+      "managerFilePatterns": [
+        "/^\\.github\\/workflows\\//",
+        "/^\\.githooks\\//",
+        "/(^|\\/)Dockerfile$/"
+      ],
+      "matchStrings": [
+        "go install \"?(?<depName>[^@\\s\"]+?)(?:\\/cmd\\/[^@\\s\"]+)?@(?:\\$\\{[A-Z_]+:-)?(?<currentValue>v[0-9][^\\s\"'}]*)"
+      ],
+      "datasourceTemplate": "go"
+    },
+    {
+      "customType": "regex",
+      "description": "go-licenses default version in the license script.",
+      "managerFilePatterns": [
+        "/^scripts\\/gen-licenses\\.sh$/"
+      ],
+      "matchStrings": [
+        "GOLICENSES_VERSION:-(?<currentValue>v[0-9][^}\"]*)"
+      ],
+      "depNameTemplate": "github.com/google/go-licenses/v2",
+      "datasourceTemplate": "go"
+    }
+  ]
+}

@@ -1,0 +1,647 @@
+# ── Anti-flap strategy ───────────────────────────────────────────
+#
+# Timing-based alerts smooth transient spikes with avg_over_time so a
+# single bad check cannot fire an alert — the rolling average must
+# exceed the threshold, combined with a `for` duration that requires
+# the condition to hold across multiple evaluation cycles.
+#
+# The window must span several check intervals or the average smooths
+# nothing. HTTP/TCP/DNS/ICMP/UDP checks run every 1–5 min, so [15m]
+# holds enough points. Browser (Web Vitals) checks are heavy and run
+# every 5–10 min (see docs/deployment-sizing.md), so they use [1h] with
+# for:15m — a 15m window there would hold 1–3 samples and report one bad
+# render as a sustained condition (#324).
+#
+# Critical alerts additionally require >50% of checks (regions) to
+# exceed the threshold (aggregate), so a single flapping region
+# cannot page on-call. In single-region setups this degrades
+# gracefully to per-check behavior.
+#
+# Alerts on inherently stable metrics (cert expiry, domain expiry,
+# packet loss percentage, NTP offset) use raw values — smoothing
+# would mask real state changes.
+
+groups:
+  - name: technician_recording
+    rules:
+      - record: technician:failure_ratio
+        expr: |
+          count by (name, type) (technician_check_healthy == 0)
+          / count by (name, type) (technician_check_healthy)
+
+      - record: technician:daily_availability
+        expr: |
+          avg_over_time((
+            sum by (name, type) (technician_check_healthy)
+            / count by (name, type) (technician_check_healthy)
+            > bool 0.5
+          )[1d:])
+
+      - record: technician:browser_lcp_p95
+        expr: quantile(0.95, technician_browser_lcp_ms) by (name)
+
+  # ── Data freshness / staleness grace period ──────────────────────
+  # After a data gap (process restart, connectivity loss, host
+  # downtime), the first check results carry inflated latencies —
+  # stale DNS caches, cold TCP connections, NTP clock drift — that
+  # spike the 15m rolling averages and trip the timing alerts before
+  # they re-stabilize (~10 min). These are artifacts, not real
+  # degradation.
+  #
+  # technician_last_run_timestamp_seconds advances only on recorded
+  # (non-infra) results, so it freezes during a total gap AND during a
+  # stretch of connectivity failures. seconds_since_last_run is small
+  # in steady state (the fastest check runs well under 5 min) and
+  # grows once results stop landing.
+  #
+  # TechnicianDataGap fires when a >5-min gap occurred anywhere in the
+  # last 10 minutes (max_over_time), so it stays firing through the
+  # post-resume stabilization window — not just during the gap itself.
+  # Alertmanager inhibits the latency/timing alert family while it
+  # fires (see prometheus/alertmanager.yml). It carries severity=none
+  # and is routed to a blackhole receiver, so it suppresses noise
+  # without generating any.
+  - name: technician_freshness
+    rules:
+      - record: technician:seconds_since_last_run
+        expr: time() - max(technician_last_run_timestamp_seconds)
+
+      - alert: TechnicianDataGap
+        expr: max_over_time(technician:seconds_since_last_run[10m]) > 300
+        for: 0m
+        labels:
+          severity: none
+          alert_class: freshness
+        annotations:
+          summary: "Technician data gap — timing alerts suppressed during stabilization"
+          description: "No check results were recorded for over 5 minutes within the last 10 minutes (process restart, connectivity loss, or host downtime). Rolling-average latency alerts are inhibited until the 15m averages re-stabilize."
+
+  # ── Check health ─────────────────────────────────────────────────
+  - name: technician_check_health
+    rules:
+      - alert: CheckFailing
+        expr: technician_check_healthy == 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.name }} failing from {{ $labels.region }}"
+          description: "Check {{ $labels.name }} ({{ $labels.type }}) has been failing from {{ $labels.region }} for 3 minutes."
+
+      - alert: HighErrorRateWarn
+        expr: |
+          sum by (name) (technician_check_healthy == 0)
+          / count by (name) (technician_check_healthy) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated error rate for {{ $labels.name }}"
+          description: "More than 25% of checks for {{ $labels.name }} are failing."
+
+      - alert: HighErrorRate
+        expr: |
+          sum by (name) (technician_check_healthy == 0)
+          / count by (name) (technician_check_healthy) > 0.5
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High error rate for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} are failing."
+
+      - alert: CheckInfraError
+        expr: technician_check_infra_error == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.name }} has infrastructure errors"
+          description: "Check {{ $labels.name }} ({{ $labels.type }}) has been failing due to infrastructure errors from {{ $labels.region }} for 5 minutes. The check is not testing its target — check logs for details (missing dependencies, network access, permissions)."
+
+      # An infra error keeps technician_check_healthy frozen at its last value
+      # (the target was never tested), so CheckFailing cannot fire for the checks
+      # that use it (BGP, domain expiry, Playwright). A brief blip is a warning
+      # (above); a *sustained* blind spot is a potential outage hiding behind
+      # "couldn't measure", so it escalates to a page. Inhibits the warning for
+      # the same check via the severity inhibit rule. See #333.
+      - alert: SustainedInfraError
+        expr: technician_check_infra_error == 1
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.name }} blind for 15m+ (infrastructure error)"
+          description: "Check {{ $labels.name }} ({{ $labels.type }}) has been unable to reach its data source or runtime for over 15 minutes, so the target's true state is unknown and check_healthy is frozen at its last value. Treat as a potential outage."
+
+      - alert: StatusStoreWriteFailing
+        expr: increase(technician_status_store_write_errors_total[10m]) >= 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Status store persistence failing"
+          description: "Technician has logged 5+ status-store write errors in the last 10 minutes. The /api/status page will be empty after the next restart and daily backups are not being produced. Most common cause: data volume owned by root after upgrading from a root-running image — fix with `docker compose exec --user root technician chown -R technician:technician /var/lib/technician`."
+
+  # ── Web Vitals ───────────────────────────────────────────────────
+  - name: technician_web_vitals
+    rules:
+      - alert: HighLCP
+        expr: avg_over_time(technician_browser_lcp_ms[1h]) > 2500
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High LCP for {{ $labels.name }}"
+          description: "LCP for {{ $labels.name }} is {{ $value | printf \"%.0f\" }}ms (1h avg, good ≤2500ms)."
+
+      - alert: HighLCPCritical
+        expr: |
+          count by (name) (avg_over_time(technician_browser_lcp_ms[1h]) > 4000)
+          / count by (name) (avg_over_time(technician_browser_lcp_ms[1h]))
+          > 0.5
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LCP critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have LCP above 4000ms (1h avg, Google 'poor' threshold)."
+
+      - alert: HighINP
+        expr: avg_over_time(technician_browser_inp_ms[1h]) > 200
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High INP for {{ $labels.name }}"
+          description: "INP for {{ $labels.name }} is {{ $value | printf \"%.0f\" }}ms (1h avg, good ≤200ms)."
+
+      - alert: HighINPCritical
+        expr: |
+          count by (name) (avg_over_time(technician_browser_inp_ms[1h]) > 500)
+          / count by (name) (avg_over_time(technician_browser_inp_ms[1h]))
+          > 0.5
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "INP critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have INP above 500ms (1h avg, Google 'poor' threshold)."
+
+      - alert: HighCLS
+        expr: avg_over_time(technician_browser_cls[1h]) > 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CLS for {{ $labels.name }}"
+          description: "CLS for {{ $labels.name }} is {{ $value | printf \"%.3f\" }} (1h avg, good ≤0.1)."
+
+      - alert: HighCLSCritical
+        expr: |
+          count by (name) (avg_over_time(technician_browser_cls[1h]) > 0.25)
+          / count by (name) (avg_over_time(technician_browser_cls[1h]))
+          > 0.5
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CLS critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have CLS above 0.25 (1h avg, Google 'poor' threshold)."
+
+  # ── HTTP timing ──────────────────────────────────────────────────
+  - name: technician_http_timing
+    rules:
+      - alert: HighTTFB
+        expr: avg_over_time(technician_http_ttfb_seconds[15m]) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High TTFB for {{ $labels.name }}"
+          description: "TTFB for {{ $labels.name }} is {{ $value | printf \"%.2f\" }}s (15m avg)."
+
+      - alert: HighTTFBCritical
+        expr: |
+          count by (name) (avg_over_time(technician_http_ttfb_seconds[15m]) > 5)
+          / count by (name) (avg_over_time(technician_http_ttfb_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TTFB critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have TTFB above 5s (15m avg)."
+
+      - alert: HighDNS
+        expr: avg_over_time(technician_http_dns_seconds[15m]) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High DNS latency for {{ $labels.name }}"
+          description: "DNS lookup for {{ $labels.name }} is {{ $value | printf \"%.3f\" }}s (15m avg, threshold 250ms)."
+
+      - alert: HighDNSCritical
+        expr: |
+          count by (name) (avg_over_time(technician_http_dns_seconds[15m]) > 1)
+          / count by (name) (avg_over_time(technician_http_dns_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DNS critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have DNS latency above 1s (15m avg)."
+
+      - alert: HighTLS
+        expr: avg_over_time(technician_http_tls_seconds[15m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High TLS latency for {{ $labels.name }}"
+          description: "TLS handshake for {{ $labels.name }} is {{ $value | printf \"%.3f\" }}s (15m avg, threshold 500ms)."
+
+      - alert: HighTLSCritical
+        expr: |
+          count by (name) (avg_over_time(technician_http_tls_seconds[15m]) > 1.5)
+          / count by (name) (avg_over_time(technician_http_tls_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TLS critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have TLS handshake above 1.5s (15m avg)."
+
+  # ── Resources ────────────────────────────────────────────────────
+  - name: technician_resources
+    rules:
+      - alert: HighResourceCount
+        expr: technician_browser_resource_count > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High resource count for {{ $labels.name }}"
+          description: "{{ $labels.name }} loaded {{ $value }} resources (threshold 100)."
+
+      - alert: HighResourceCountCritical
+        expr: technician_browser_resource_count > 200
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Resource count critical for {{ $labels.name }}"
+          description: "{{ $labels.name }} loaded {{ $value }} resources (threshold 200)."
+
+      - alert: BudgetViolation
+        expr: technician_budget_violation == 1
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Budget violation for {{ $labels.name }}"
+          description: "Metric {{ $labels.metric }} for check {{ $labels.name }} exceeds budget."
+
+  # ── TLS certificates ────────────────────────────────────────────
+  - name: technician_tls
+    rules:
+      - alert: TLSCertExpiringSoon
+        expr: technician_tls_cert_expiry_days < 30 and technician_tls_cert_expiry_days > 7
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TLS cert expiring soon for {{ $labels.name }}"
+          description: "Certificate for {{ $labels.name }} expires in {{ $value }} days."
+
+      - alert: TLSCertExpiryCritical
+        expr: technician_tls_cert_expiry_days <= 7
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TLS cert expiry critical for {{ $labels.name }}"
+          description: "Certificate for {{ $labels.name }} expires in {{ $value }} days."
+
+      - alert: TLSCertInvalid
+        expr: technician_tls_cert_valid == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TLS certificate invalid for {{ $labels.name }}"
+          description: "Certificate chain validation failed for {{ $labels.name }}."
+
+  # ── Domain expiry ────────────────────────────────────────────────
+  - name: technician_domain
+    rules:
+      - alert: DomainExpiringSoon
+        expr: technician_domain_expiry_days < 60 and technician_domain_expiry_days > 7
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Domain expiring soon for {{ $labels.name }}"
+          description: "Domain {{ $labels.name }} expires in {{ $value }} days."
+
+      - alert: DomainExpiryCritical
+        expr: technician_domain_expiry_days <= 7
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Domain expiry critical for {{ $labels.name }}"
+          description: "Domain {{ $labels.name }} expires in {{ $value }} days."
+
+      - alert: DomainNotRegistered
+        expr: technician_domain_registered == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Domain not registered for {{ $labels.name }}"
+          description: "Domain {{ $labels.name }} is not found in RDAP (may have expired or been dropped)."
+
+  # ── BGP ──────────────────────────────────────────────────────────
+  - name: technician_bgp
+    rules:
+      - alert: BGPPrefixNotVisible
+        expr: technician_bgp_prefix_visible == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "BGP prefix not visible for {{ $labels.name }}"
+          description: "Prefix monitored by {{ $labels.name }} is not visible in the global routing table."
+
+      - alert: BGPOriginMismatch
+        expr: technician_bgp_origin_match == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "BGP origin AS mismatch for {{ $labels.name }}"
+          description: "An AS that is not the expected origin announces the prefix monitored by {{ $labels.name }}, or announces a more-specific prefix inside it, or a more-specific prefix appeared that was not announced a moment ago even though its origin looks correct (possible hijack — a forged AS path can show the correct origin for a hijacked route). The check result names the AS and the prefix."
+
+      # RPKI says no ROA authorizes this announcement. This does not depend on
+      # expected_origin, so it still fires if that value is stale. -1 is
+      # "unknown" (no ROA published, or the RPKI query did not answer) and must
+      # not alert.
+      - alert: BGPRPKIInvalid
+        expr: technician_bgp_rpki_valid == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "BGP announcement is RPKI invalid for {{ $labels.name }}"
+          description: "No ROA authorizes the announcement of the prefix monitored by {{ $labels.name }} (possible hijack)."
+
+  # ── TCP ───────────────────────────────────────────────────────────
+  # Note: network/timing rules (TCP, DNS, ICMP, NTP, UDP) can produce
+  # false alerts after data gaps (process restart, connectivity loss,
+  # host downtime) as rolling averages include post-resume spikes.
+  # The TechnicianDataGap alert above detects these gaps and inhibits
+  # the timing alert family for ~10 minutes while averages re-stabilize
+  # (see the freshness group and prometheus/alertmanager.yml).
+  - name: technician_tcp
+    rules:
+      - alert: HighTCPConnect
+        expr: avg_over_time(technician_tcp_connect_seconds[15m]) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High TCP connect time for {{ $labels.name }}"
+          description: "TCP connect for {{ $labels.name }} is {{ $value | printf \"%.2f\" }}s (15m avg, threshold 1s)."
+
+      - alert: HighTCPConnectCritical
+        expr: |
+          count by (name) (avg_over_time(technician_tcp_connect_seconds[15m]) > 5)
+          / count by (name) (avg_over_time(technician_tcp_connect_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TCP connect critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have TCP connect above 5s (15m avg)."
+
+      - alert: HighTCPTLS
+        expr: avg_over_time(technician_tcp_tls_seconds[15m]) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High TCP TLS handshake for {{ $labels.name }}"
+          description: "TCP TLS handshake for {{ $labels.name }} is {{ $value | printf \"%.2f\" }}s (15m avg, threshold 1s)."
+
+      - alert: HighTCPTLSCritical
+        expr: |
+          count by (name) (avg_over_time(technician_tcp_tls_seconds[15m]) > 3)
+          / count by (name) (avg_over_time(technician_tcp_tls_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TCP TLS critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have TCP TLS handshake above 3s (15m avg)."
+
+  # ── DNS (check) ─────────────────────────────────────────────────
+  - name: technician_dns
+    rules:
+      - alert: HighDNSQuery
+        expr: avg_over_time(technician_dns_query_seconds[15m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High DNS query time for {{ $labels.name }}"
+          description: "DNS query for {{ $labels.name }} is {{ $value | printf \"%.3f\" }}s (15m avg, threshold 500ms)."
+
+      - alert: HighDNSQueryCritical
+        expr: |
+          count by (name) (avg_over_time(technician_dns_query_seconds[15m]) > 2)
+          / count by (name) (avg_over_time(technician_dns_query_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DNS query critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have DNS query time above 2s (15m avg)."
+
+  # ── ICMP ─────────────────────────────────────────────────────────
+  - name: technician_icmp
+    rules:
+      - alert: HighPacketLoss
+        expr: technician_icmp_packet_loss_percent > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Packet loss for {{ $labels.name }}"
+          description: "ICMP packet loss for {{ $labels.name }} is {{ $value | printf \"%.1f\" }}% (threshold 5%)."
+
+      - alert: HighPacketLossCritical
+        expr: technician_icmp_packet_loss_percent > 25
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Packet loss critical for {{ $labels.name }}"
+          description: "ICMP packet loss for {{ $labels.name }} is {{ $value | printf \"%.1f\" }}% (threshold 25%)."
+
+      - alert: HighICMPRTT
+        expr: avg_over_time(technician_icmp_avg_rtt_seconds[15m]) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High ICMP RTT for {{ $labels.name }}"
+          description: "ICMP RTT for {{ $labels.name }} is {{ $value | printf \"%.3f\" }}s (15m avg, threshold 200ms)."
+
+      - alert: HighICMPRTTCritical
+        expr: |
+          count by (name) (avg_over_time(technician_icmp_avg_rtt_seconds[15m]) > 1)
+          / count by (name) (avg_over_time(technician_icmp_avg_rtt_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ICMP RTT critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have ICMP RTT above 1s (15m avg)."
+
+  # ── NTP ──────────────────────────────────────────────────────────
+  - name: technician_ntp
+    rules:
+      - alert: HighNTPOffset
+        expr: abs(technician_ntp_offset_ms) > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High NTP offset for {{ $labels.name }}"
+          description: "NTP clock offset for {{ $labels.name }} is {{ $value | printf \"%.1f\" }}ms (threshold ±100ms)."
+
+      - alert: HighNTPOffsetCritical
+        expr: abs(technician_ntp_offset_ms) > 500
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "NTP offset critical for {{ $labels.name }}"
+          description: "NTP clock offset for {{ $labels.name }} is {{ $value | printf \"%.1f\" }}ms (threshold ±500ms). Clock drift at this level can break TLS, distributed consensus, and log correlation."
+
+  # ── UDP ──────────────────────────────────────────────────────────
+  - name: technician_udp
+    rules:
+      - alert: HighUDPRTT
+        expr: avg_over_time(technician_udp_rtt_seconds[15m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High UDP RTT for {{ $labels.name }}"
+          description: "UDP RTT for {{ $labels.name }} is {{ $value | printf \"%.3f\" }}s (15m avg, threshold 500ms)."
+
+      - alert: HighUDPRTTCritical
+        expr: |
+          count by (name) (avg_over_time(technician_udp_rtt_seconds[15m]) > 2)
+          / count by (name) (avg_over_time(technician_udp_rtt_seconds[15m]))
+          > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "UDP RTT critical for {{ $labels.name }}"
+          description: "More than 50% of checks for {{ $labels.name }} have UDP RTT above 2s (15m avg)."
+
+  # ── Prometheus self-monitoring ───────────────────────────────────
+  # Requires the "prometheus" scrape job in prometheus.yml.
+  - name: prometheus_storage
+    rules:
+      - alert: PrometheusStorageHigh
+        expr: |
+          (prometheus_tsdb_storage_blocks_bytes + prometheus_tsdb_wal_storage_size_bytes)
+          / (5 * 1024 * 1024 * 1024) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus storage above 80% of 5GB limit"
+          description: "Prometheus TSDB is using {{ $value | humanizePercentage }} of its 5GB retention limit. Consider pruning Docker resources or increasing --storage.tsdb.retention.size."
+
+      - alert: PrometheusStorageCritical
+        expr: |
+          (prometheus_tsdb_storage_blocks_bytes + prometheus_tsdb_wal_storage_size_bytes)
+          / (5 * 1024 * 1024 * 1024) > 0.95
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus storage above 95% of 5GB limit"
+          description: "Prometheus TSDB is using {{ $value | humanizePercentage }} of its 5GB retention limit. Immediate action needed — Prometheus may stop ingesting data."
+
+      - alert: PrometheusWALCorruptions
+        expr: increase(prometheus_tsdb_wal_corruptions_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus WAL corruption detected"
+          description: "WAL corruption events detected in the last hour. This often indicates disk I/O failures (full disk, failing storage)."
+
+      # ── Test alerts ─────────────────────────────────────────────
+      # Validates the full pipeline end to end:
+      #   Prometheus rule → Alertmanager routing → Discord / Pushover
+      #
+      # Fires immediately (expr: vector(1), for: 0m) with no real
+      # condition — uncomment the alert you want to test, reload
+      # Prometheus, then re-comment when done.
+      #
+      # How to run:
+      #   1. Uncomment ONE test alert below.
+      #   2. Reload Prometheus:
+      #      docker compose restart prometheus
+      #   3. Wait ~30-60s (group_wait) for Alertmanager to fire.
+      #   4. Verify the expected channels received the notification.
+      #   5. Re-comment the alert and reload again to resolve it.
+      #      The receivers should get a green "resolved" notification.
+      #
+      # Expected routing:
+      #   TestAlertWarn    (severity=warning)
+      #     → no category matcher hit → catch-all "chatops" receiver
+      #     → Discord chatops channel only
+      #
+      #   TestAlertCritical (severity=critical)
+      #     → severity=critical route → "pager" receiver (continue: true)
+      #       → Discord incidents channel + Pushover (emergency priority)
+      #     → falls through to catch-all → "chatops" receiver
+      #       → Discord chatops channel
+      #
+      # Suggested order: warn first (verify Discord), then critical
+      # (verify Discord + Pushover). This confirms the WARN → CRIT
+      # escalation path without risking a missed misconfiguration.
+      #
+      # - alert: TestAlertWarn
+      #   expr: vector(1)
+      #   for: 0m
+      #   labels:
+      #     severity: warning
+      #   annotations:
+      #     summary: "Test alert (warning) - pipeline validation"
+      #     description: "This is a test warning alert to verify Alertmanager routing. Safe to ignore."
+      #
+      # - alert: TestAlertCritical
+      #   expr: vector(1)
+      #   for: 0m
+      #   labels:
+      #     severity: critical
+      #   annotations:
+      #     summary: "Test alert (critical) - pipeline validation"
+      #     description: "This is a test critical alert to verify Alertmanager routing and Pushover paging. Safe to ignore."

@@ -1,0 +1,280 @@
+global:
+  resolve_timeout: 5m
+
+templates:
+  - '/etc/alertmanager/templates/*.tmpl'
+
+route:
+  group_by: ['alertname', 'name']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+  receiver: chatops
+  routes:
+    # ── Pager fan-out ───────────────────────────────────────────
+    # Critical alerts go to the pager AND continue to the category
+    # routes below, so on-call gets paged while the right channel
+    # also gets the notification.
+    - matchers:
+        - severity = critical
+      receiver: pager
+      repeat_interval: 15m
+      group_interval: 30s
+      continue: true
+      # Silence pager during deploys:
+      # mute_time_intervals: ['maintenance']
+
+    # ── Staleness grace period ──────────────────────────────────
+    # TechnicianDataGap exists only to drive the inhibit rule below
+    # (post-gap timing-spike suppression). It carries no useful
+    # payload for humans, so route it to a blackhole receiver — it
+    # still reaches Alertmanager for inhibition, just notifies nobody.
+    - matchers:
+        - alertname = TechnicianDataGap
+      receiver: blackhole
+
+    # ── Infrastructure ──────────────────────────────────────────
+    # Check failures, BGP hijacks, invalid certs, dropped domains,
+    # Prometheus WAL corruption.
+    - matchers:
+        - alertname =~ "CheckFailing|HighErrorRate|HighErrorRateWarn|TLSCertInvalid|BGPPrefixNotVisible|BGPOriginMismatch|DomainNotRegistered|PrometheusWALCorruptions|PrometheusStorageCritical"
+      receiver: infrastructure
+      repeat_interval: 30m
+
+    # ── Expiry ──────────────────────────────────────────────────
+    # TLS certificate and domain expiry warnings/criticals.
+    # Grouped by alertname only (one notification per expiry type).
+    - matchers:
+        - alertname =~ "TLSCertExpiringSoon|TLSCertExpiryCritical|DomainExpiringSoon|DomainExpiryCritical"
+      receiver: expiry
+      group_by: ['alertname']
+      repeat_interval: 12h
+
+    # ── Performance ─────────────────────────────────────────────
+    # Web vitals, HTTP timing, TCP, DNS, ICMP, UDP, NTP, resource
+    # counts, and budget violations.
+    - matchers:
+        - alertname =~ "High(LCP|INP|CLS|TTFB|DNS|TLS|TCPConnect|TCPTLS|DNSQuery|ICMPRTT|PacketLoss|NTPOffset|UDPRTT|ResourceCount)(Critical)?|BudgetViolation"
+      receiver: performance
+      repeat_interval: 4h
+
+    # ── Catch-all ───────────────────────────────────────────────
+    # Everything else (CheckInfraError, PrometheusStorageHigh, and
+    # any new rules not yet routed above).
+    - receiver: chatops
+      group_interval: 30s
+      # Only notify during work hours:
+      # active_time_intervals: ['business-hours']
+
+# ── Time intervals ────────────────────────────────────────────────
+# Named time windows for use in routes above. Reference them as:
+#   mute_time_intervals: ['maintenance']     — silence during this window
+#   active_time_intervals: ['business-hours'] — only notify during this window
+#
+# All times are UTC. Intervals have no effect until a route references them.
+time_intervals:
+  # Weekly maintenance / deploy window. Adjust day and times to suit.
+  - name: maintenance
+    time_intervals:
+      - weekdays: ['tuesday']
+        times:
+          - start_time: '02:00'
+            end_time: '04:00'
+
+  # Weekends (Saturday and Sunday, all day).
+  - name: weekends
+    time_intervals:
+      - weekdays: ['saturday', 'sunday']
+
+  # Business hours (weekdays 09:00–18:00 UTC).
+  - name: business-hours
+    time_intervals:
+      - weekdays: ['monday:friday']
+        times:
+          - start_time: '09:00'
+            end_time: '18:00'
+
+# ── Receivers ─────────────────────────────────────────────────────
+# All channels ship commented out. To enable:
+#   1. Copy this file to config/alertmanager.yml.
+#   2. Uncomment the *_configs blocks you need.
+#   3. Set the env vars in .env (see .env.example for details).
+#   4. Mount via docker-compose.override.yml and restart.
+# ${VAR} values are substituted automatically at container start.
+receivers:
+  - name: chatops
+    # discord_configs:
+    #   - webhook_url: '${DISCORD_WEBHOOK_CHATOPS}'
+    #     title: '{{ template "technician.discord.title" . }}'
+    #     message: '{{ template "technician.discord.message" . }}'
+    #     send_resolved: true
+    # slack_configs:
+    #   - api_url: '${SLACK_WEBHOOK_CHATOPS}'
+    #     channel: '${SLACK_CHANNEL_CHATOPS}'
+    #     title: '{{ template "technician.slack.title" . }}'
+    #     text: '{{ template "technician.slack.text" . }}'
+    #     send_resolved: true
+    # telegram_configs:
+    #   - bot_token: '${TELEGRAM_BOT_TOKEN}'
+    #     chat_id: ${TELEGRAM_CHAT_ID}
+    #     parse_mode: HTML
+    #     send_resolved: true
+    # msteams_configs:
+    #   - webhook_url: '${MSTEAMS_WEBHOOK_URL}'
+    #     send_resolved: true
+    # email_configs:
+    #   - to: '${SMTP_TO}'
+    #     from: '${SMTP_FROM}'
+    #     smarthost: '${SMTP_SMARTHOST}'
+    #     auth_username: '${SMTP_AUTH_USERNAME}'
+    #     auth_password: '${SMTP_PASSWORD}'
+    #     headers:
+    #       Subject: '{{ template "technician.email.subject" . }}'
+    #     html: '{{ template "technician.email.html" . }}'
+    #     send_resolved: true
+    # webhook_configs:
+    #   - url: '${WEBHOOK_URL}'
+    #     send_resolved: true
+
+  - name: pager
+    # pushover_configs:
+    #   - user_key: '${PUSHOVER_USER_KEY}'
+    #     token: '${PUSHOVER_API_TOKEN}'
+    #     title: '{{ template "technician.pushover.title" . }}'
+    #     message: '{{ template "technician.pushover.message" . }}'
+    #     priority: '{{ if eq .Status "firing" }}2{{ else }}0{{ end }}'
+    #     retry: 30s
+    #     expire: 1h
+    #     send_resolved: true
+    # discord_configs:
+    #   - webhook_url: '${DISCORD_WEBHOOK_INCIDENTS}'
+    #     title: '{{ template "technician.discord.title" . }}'
+    #     message: '{{ template "technician.discord.message" . }}'
+    #     send_resolved: true
+    # slack_configs:
+    #   - api_url: '${SLACK_WEBHOOK_INCIDENTS}'
+    #     channel: '${SLACK_CHANNEL_INCIDENTS}'
+    #     title: '{{ template "technician.slack.title" . }}'
+    #     text: '{{ template "technician.slack.text" . }}'
+    #     send_resolved: true
+    # pagerduty_configs:
+    #   - service_key: '${PAGERDUTY_SERVICE_KEY}'
+    #     severity: '{{ if eq .Status "firing" }}critical{{ else }}info{{ end }}'
+    #     send_resolved: true
+    # opsgenie_configs:
+    #   - api_key: '${OPSGENIE_API_KEY}'
+    #     priority: '{{ if eq .Status "firing" }}P1{{ else }}P5{{ end }}'
+    #     send_resolved: true
+    # victorops_configs:
+    #   - api_key: '${VICTOROPS_API_KEY}'
+    #     routing_key: 'technician'
+    #     send_resolved: true
+
+  - name: infrastructure
+    # discord_configs:
+    #   - webhook_url: '${DISCORD_WEBHOOK_INFRA}'
+    #     title: '{{ template "technician.discord.title" . }}'
+    #     message: '{{ template "technician.discord.message" . }}'
+    #     send_resolved: true
+    # slack_configs:
+    #   - api_url: '${SLACK_WEBHOOK_INFRA}'
+    #     channel: '${SLACK_CHANNEL_INFRA}'
+    #     title: '{{ template "technician.slack.title" . }}'
+    #     text: '{{ template "technician.slack.text" . }}'
+    #     send_resolved: true
+
+  - name: expiry
+    # discord_configs:
+    #   - webhook_url: '${DISCORD_WEBHOOK_EXPIRY}'
+    #     title: '{{ template "technician.discord.title" . }}'
+    #     message: '{{ template "technician.discord.message" . }}'
+    #     send_resolved: true
+    # slack_configs:
+    #   - api_url: '${SLACK_WEBHOOK_EXPIRY}'
+    #     channel: '${SLACK_CHANNEL_EXPIRY}'
+    #     title: '{{ template "technician.slack.title" . }}'
+    #     text: '{{ template "technician.slack.text" . }}'
+    #     send_resolved: true
+
+  - name: performance
+    # discord_configs:
+    #   - webhook_url: '${DISCORD_WEBHOOK_PERF}'
+    #     title: '{{ template "technician.discord.title" . }}'
+    #     message: '{{ template "technician.discord.message" . }}'
+    #     send_resolved: true
+    # slack_configs:
+    #   - api_url: '${SLACK_WEBHOOK_PERF}'
+    #     channel: '${SLACK_CHANNEL_PERF}'
+    #     title: '{{ template "technician.slack.title" . }}'
+    #     text: '{{ template "technician.slack.text" . }}'
+    #     send_resolved: true
+
+  # Blackhole — receives alerts that exist only to drive inhibit rules
+  # (e.g. TechnicianDataGap). No configs: notifies nobody by design.
+  - name: blackhole
+
+# ── Acknowledging / silencing alerts ─────────────────────────────
+#
+# repeat_interval (above) limits re-notification, but to fully silence
+# an alert while investigating, use Alertmanager silences:
+#
+#   UI:  http://localhost:9093/#/silences  (create silence with matchers)
+#   CLI: amtool silence add alertname=CheckFailing name=myprobe --duration=2h
+#   API: POST /api/v2/silences (for chatops bot integration)
+#
+# PagerDuty/OpsGenie ACKs stop escalation on their side but do NOT
+# silence Alertmanager — it will re-send at the next repeat_interval.
+# To silence both, create an Alertmanager silence as well.
+#
+# For chatops-driven silencing (e.g. react-to-silence in Slack/Discord),
+# see karma (https://github.com/prymitive/karma) or build a bot that
+# calls the Alertmanager silence API.
+
+inhibit_rules:
+  # ── Severity suppression ──────────────────────────────────────
+  # Critical alerts suppress warning alerts for the same check.
+  - source_matchers:
+      - severity = critical
+    target_matchers:
+      - severity = warning
+    equal: ['name']
+
+  # Aggregate error rate warning suppresses individual check failure warnings.
+  - source_matchers:
+      - alertname = HighErrorRateWarn
+    target_matchers:
+      - alertname = CheckFailing
+    equal: ['name']
+
+  # ── Invalid / gone suppression ────────────────────────────────
+  # When a cert is invalid or a domain is unregistered, expiry alerts
+  # are noise — including critical-tier expiry that the broad severity
+  # rule above doesn't cover (both source and target are critical).
+
+  # Invalid cert suppresses all expiry alerts.
+  - source_matchers:
+      - alertname = TLSCertInvalid
+    target_matchers:
+      - alertname =~ "TLSCertExpiringSoon|TLSCertExpiryCritical"
+    equal: ['name']
+
+  # Unregistered domain suppresses all expiry alerts.
+  - source_matchers:
+      - alertname = DomainNotRegistered
+    target_matchers:
+      - alertname =~ "DomainExpiringSoon|DomainExpiryCritical"
+    equal: ['name']
+
+  # ── Staleness grace period ────────────────────────────────────
+  # After a data gap, rolling-average latency metrics carry cold-start
+  # spikes (stale DNS, cold TCP, NTP drift) for ~10 min. TechnicianDataGap
+  # stays firing across that window (see prometheus/rules.yml) and
+  # suppresses the timing alert family so the artifacts don't fire.
+  # No `equal:` — the gap is global, so it inhibits these alerts across
+  # every check and region. Non-timing alerts (check down, cert/domain
+  # expiry, BGP, budgets, resource counts) are intentionally not listed:
+  # a data gap does not make those false, so they still fire.
+  - source_matchers:
+      - alertname = TechnicianDataGap
+    target_matchers:
+      - alertname =~ "High(LCP|INP|CLS|TTFB|DNS|TLS|TCPConnect|TCPTLS|DNSQuery|ICMPRTT|PacketLoss|NTPOffset|UDPRTT)(Critical)?"

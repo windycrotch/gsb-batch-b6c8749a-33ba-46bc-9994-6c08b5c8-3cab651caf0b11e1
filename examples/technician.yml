@@ -1,0 +1,124 @@
+service: technician
+hostname: monitor.example.com
+
+origins:
+  - id: local
+    city: Local
+    country: US
+
+    platform: docker
+  - id: us-east-1
+    city: N. Virginia
+    country: US
+
+    platform: aws
+  - id: us-west-2
+    city: Oregon
+    country: US
+
+    platform: aws
+
+metrics:
+  prometheus:
+    listen: ":9590"
+    # Caps distinct check names recorded as Prometheus labels; new names beyond
+    # the limit are dropped with a warning. Raise it if you run more checks than
+    # this and need metrics for all of them (default 500).
+    max_check_cardinality: 500
+    # Remote write: push technician_* metrics to a Prometheus-compatible endpoint
+    # (AMP, Grafana Cloud, Mimir, Thanos) on a timer, for deployments Prometheus
+    # can't scrape (Lambda, Workers, locked-down VPCs). Empty URL disables it.
+    #   remote_write_url: "https://aps-workspaces.us-east-1.amazonaws.com/workspaces/ws-xxxx/api/v1/remote_write"
+    #   remote_write_interval: 15s          # default 15s
+    #   remote_write_sigv4: true            # AWS SigV4 (AMP); uses the default credential chain
+    #   remote_write_region: us-east-1
+    #   remote_write_headers:               # auth/tenancy for non-AMP backends (${ENV} expanded)
+    #     Authorization: "Bearer ${RW_TOKEN}"
+    #     X-Scope-OrgID: "tenant-1"
+    remote_write_url: ""
+  otel:
+    # OTLP/HTTP endpoint for traces (and metrics, if enabled below). Empty
+    # disables OTLP entirely. The scheme picks the transport: http:// exports in
+    # plaintext (typical for a local or sidecar collector), https:// over TLS. A
+    # bare "host:port" is treated as TLS. A collector accepts traces and metrics
+    # on the same endpoint (different default paths).
+    #   endpoint: "http://localhost:4318"
+    endpoint: ""
+    # Export the same technician_* metrics via OTLP, in addition to /metrics.
+    # Opt-in (traces are enabled by endpoint alone). Useful for OTel-native
+    # backends or AMP-over-OTLP without a Prometheus scrape.
+    metrics: false
+
+logging:
+  # format: json emits one JSON object per line for Loki-native parsing;
+  # text (the default) is human-readable for local dev.
+  format: text
+  # Log level: debug, info, warn, error (default info). The --log-level flag
+  # overrides this when set.
+  level: info
+
+# Optional long-term history in an embedded SQLite DB at
+# ${TECHNICIAN_DATA_DIR}/results.db, beyond the in-memory ring buffer. Off by
+# default. Written asynchronously from the hot path; pruned to `retention`.
+persistence:
+  enabled: false
+  retention: 720h   # 30d (default when enabled)
+
+artifacts:
+  # The local driver is for dev/inspection. /tmp is ephemeral (not on the
+  # technician_data volume in Docker), so artifacts here do not survive a
+  # container restart. Use driver: s3 for retention in production.
+  driver: local
+  path: /tmp/technician/artifacts
+  retention: 72h
+
+playwright:
+  # managed connects to the playwright service in docker-compose.yml. Use local
+  # to launch Chromium in-process when running the binary without that service.
+  mode: ${PLAYWRIGHT_MODE:-local}
+  server_url: ${PLAYWRIGHT_SERVER_URL:-}
+  # max_browsers: 2
+
+# Check filter (optional). Run only a subset of the checks/ directory, so one
+# check config can serve many deployment targets from a single per-target
+# technician.yml. Each dimension is a set of allowed values: a check must match
+# every dimension listed (AND), and any value within a dimension (OR). Omit a
+# dimension for no restriction; omit the whole block to run everything.
+# Matching is case-insensitive. CLI equivalents override per dimension:
+#   technician worker --types http,dns   --groups Infrastructure   --tags browser
+#
+# check_filter:
+#   types: [http, dns]        # valid: http, tcp, udp, dns, icmp, grpc, ntp,
+#                             #        tls, smtp, traceroute, bgp,
+#                             #        domain_expiry, playwright
+#   groups: [Infrastructure]  # matches the `group:` field on checks
+#   tags: [critical]          # matches any of the `tags:` on a check
+
+# Native webhook notifications (optional).
+# Technician sends notifications directly — no Alertmanager or Grafana needed.
+# For richer alerting (silencing, grouping, escalation, alert history),
+# use Grafana alerting instead (see docs/alerting.md).
+#
+# Events:    check_down, check_up, budget_violation, cert_expiring
+# Severities: warning, critical (omit to receive all)
+#
+# webhooks:
+#   # Slack channel for all warnings + critical (informational)
+#   - url: https://hooks.slack.com/services/T.../B.../xxx
+#     type: slack
+#     events: [check_down, check_up, cert_expiring, budget_violation]
+#     cooldown: 5m
+#
+#   # Discord for warnings only (cert expiry heads-up, budget alerts)
+#   - url: https://discord.com/api/webhooks/ID/TOKEN
+#     type: discord
+#     events: [cert_expiring, budget_violation]
+#     severities: [warning]
+#     cooldown: 5m
+#
+#   # PagerDuty / opsgenie for critical only (pages on-call)
+#   - url: https://your-endpoint.example.com/alerts
+#     type: generic
+#     events: [check_down, cert_expiring]
+#     severities: [critical]
+#     cooldown: 10m

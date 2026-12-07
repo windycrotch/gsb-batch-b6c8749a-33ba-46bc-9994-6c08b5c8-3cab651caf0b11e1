@@ -1,0 +1,36 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Alertmanager routing. Change target to use an external Alertmanager:
+#   - alertmanager.your-company.com:9093
+# Or remove this section entirely if using Grafana-managed alerting.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+rule_files:
+  - rules.yml
+
+# To push metrics to a remote Prometheus (AMP, Grafana Cloud, Mimir):
+# remote_write:
+#   - url: https://prometheus-prod.grafana.net/api/prom/push
+#     basic_auth:
+#       username: '<id>'
+#       password: '<api_key>'
+
+scrape_configs:
+  - job_name: technician
+    static_configs:
+      - targets:
+          - technician:9590
+    scrape_interval: 15s
+
+  # Self-monitoring — exposes prometheus_tsdb_* metrics for storage alerts.
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090
+    scrape_interval: 30s

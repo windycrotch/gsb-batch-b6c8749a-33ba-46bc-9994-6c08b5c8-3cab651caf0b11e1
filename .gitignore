@@ -1,0 +1,41 @@
+# Binaries
+/technician
+/dist/
+
+# Generated at build/release time, never committed (see scripts/gen-licenses.sh)
+/THIRD_PARTY_LICENSES*.txt
+/technician-*.tar.gz
+
+# IDE
+.idea/
+.vscode/
+.cursor/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test artifacts
+/tmp/
+*.har
+*.webm
+
+# Local/production configs (may contain webhook URLs, API keys, etc.)
+# Copy from examples/ and customise: cp -r examples/ config/
+/config/
+
+# Internal docs (comparison with internal projects, decision logs, cost analysis)
+/docs/internal/
+
+# Playwright local install (npm artifacts)
+internal/playwright/scripts/node_modules/
+
+# Docker Compose local overrides
+docker-compose.override.yml
+
+# Environment
+.env
+.env.*
+!.env.example

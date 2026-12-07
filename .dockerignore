@@ -1,0 +1,12 @@
+.git
+.github
+.gitignore
+.dockerignore
+docs
+dashboards
+scripts/*
+!scripts/gen-licenses.sh
+config
+examples
+*.md
+technician

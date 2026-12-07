@@ -1,0 +1,268 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      playwright: ${{ steps.filter.outputs.playwright }}
+      docker: ${{ steps.filter.outputs.docker }}
+      renovate: ${{ steps.filter.outputs.renovate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect relevant changes
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          # Fail safe: if the diff base is unknown, run the full suite.
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "playwright=true" >> "$GITHUB_OUTPUT"
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            echo "renovate=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null); then
+            echo "Could not diff $BASE_SHA..$HEAD_SHA; running the full suite to be safe."
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "playwright=true" >> "$GITHUB_OUTPUT"
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            echo "renovate=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # code: any change outside docs/config -> build / test / lint / validate
+          if echo "$changed" | grep -qvE '^(docs|dashboards|scripts)/|\.md$|^LICENSE$|^renovate\.json$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          # playwright: prober or example configs -> browser validation
+          if echo "$changed" | grep -qE '^(internal/playwright/|examples/)'; then
+            echo "playwright=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "playwright=false" >> "$GITHUB_OUTPUT"
+          fi
+          # docker: image inputs -> build the container image on PRs too, so a
+          # broken Dockerfile fails before merge instead of only on main push.
+          if echo "$changed" | grep -qE '^(Dockerfile|\.dockerignore|internal/playwright/scripts/|scripts/gen-licenses\.sh)'; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+          fi
+          # renovate: the Renovate config -> validate it before Renovate reads it from main
+          if echo "$changed" | grep -qx 'renovate\.json'; then
+            echo "renovate=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "renovate=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build binary
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o technician .
+
+      - name: Upload binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: technician-binary
+          path: technician
+          retention-days: 1
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        run: go test -race -coverprofile=coverage.out ./...
+
+      # Coverage floor as a safety net, held with headroom — not a per-PR ratchet.
+      # Don't bump on every PR; never lower just to green a build; raise only when
+      # coverage has climbed well clear. CI measures ~1% under local (ICMP tests
+      # skip without raw sockets), so set MIN from the CI number.
+      # ponytail: go's own tooling + one awk, no Codecov account or token.
+      - name: Coverage gate
+        run: |
+          MIN=62.0
+          total=$(go tool cover -func=coverage.out | awk '/^total:/{print substr($3, 1, length($3)-1)}')
+          echo "total coverage: ${total}% (floor: ${MIN}%)"
+          awk -v t="$total" -v m="$MIN" 'BEGIN { if (t+0 < m+0) { printf "coverage %.1f%% is below floor %.1f%%\n", t, m; exit 1 } }'
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage
+          path: coverage.out
+          retention-days: 7
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+
+      - name: golangci-lint
+        run: golangci-lint run --timeout=5m ./...
+
+  renovate-config:
+    name: Renovate config
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.renovate == 'true'
+    container:
+      image: ghcr.io/renovatebot/renovate:44.222.5@sha256:8a4c49ef19bb71bedf4eaa4d1087a31a1793bd53de41478753d2d648e53eed19
+      options: --user root
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Validate
+        run: renovate-config-validator --strict renovate.json
+
+  validate:
+    name: Validate checks + budgets
+    runs-on: ubuntu-latest
+    needs: [changes, build]
+    if: needs.changes.outputs.code == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: technician-binary
+
+      - name: Make binary executable
+        run: chmod +x technician
+
+      - name: Validate (non-browser checks)
+        run: ./technician validate --config examples/technician.yml --budget examples/budgets.yml --output gha --exclude-type playwright --fail-on-error --fail-on-budget=false
+
+  validate-playwright:
+    name: Validate Playwright checks
+    runs-on: ubuntu-latest
+    needs: [build, changes]
+    if: needs.changes.outputs.playwright == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26
+
+      - name: Install Playwright + Chromium
+        run: |
+          cd internal/playwright/scripts
+          npm ci
+          npx playwright install chromium
+
+      - name: Download binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: technician-binary
+
+      - name: Make binary executable
+        run: chmod +x technician
+
+      - name: Validate Playwright checks
+        run: ./technician validate --config examples/technician.yml --budget examples/budgets.yml --output gha --check-type playwright --fail-on-error --fail-on-budget=false
+        env:
+          NODE_PATH: internal/playwright/scripts/node_modules
+
+      - name: Upload HAR artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: playwright-artifacts
+          path: /tmp/technician/artifacts/
+          retention-days: 7
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    needs: changes
+    # On main pushes when code changed, and on any PR that touches image inputs
+    # so a broken Dockerfile is caught before merge (feeds the CI Passed gate).
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.code == 'true')
+      || needs.changes.outputs.docker == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        env:
+          DOCKER_BUILD_SUMMARY: false
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          push: false
+          tags: technician:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
+
+  ci-passed:
+    name: CI Passed
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [changes, build, test, lint, renovate-config, validate, validate-playwright, docker]
+    steps:
+      - name: Check results
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [[ "$FAILED" == "true" ]]; then
+            echo "A required job failed or was cancelled"
+            exit 1
+          fi
